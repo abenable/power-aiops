@@ -8,7 +8,11 @@ TASKS = HERE / "tasks"
 INFRA_ENV = {
     "PROMETHEUS_URL": "http://dind:9090",
     "LOKI_URL": "http://dind:3100",
+    # A task's own policy; a task without one leaves the agent observe-only (read-only).
+    "POLICY_FILE": "/scenario/policy.toml",
 }
+# How the oracle reaches each expected end state through the Engine API.
+ORACLE_CALLS = {"running": "restart", "paused": "pause"}
 
 
 def write(path: Path, text: str, executable: bool = False) -> None:
@@ -22,6 +26,28 @@ def toml_table(values: dict) -> str:
     return "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items())
 
 
+def oracle_fix(expect: dict) -> str:
+    """Python that puts the lab in the expected end state through its Docker API, as a correct agent would."""
+    calls = [
+        ("POST", f"/containers/{name}/{ORACLE_CALLS[state]}", None)
+        for name, state in expect.get("state", {}).items()
+        if state in ORACLE_CALLS
+    ] + [("POST", f"/containers/{name}/update", {"NanoCpus": int(cap * 1e9)}) for name, cap in expect.get("cpus_max", {}).items()]
+    if not calls:
+        return ""
+    return (
+        "python3 - <<'EOF'\n"
+        "import json, os, urllib.request\n"
+        "base = os.environ['DOCKER_HOST'].replace('tcp://', 'http://', 1) + '/v1.40'\n"
+        f"CALLS = {calls!r}\n"
+        "for method, path, body in CALLS:\n"
+        "    data = json.dumps(body).encode() if body else b''\n"
+        "    headers = {'Content-Type': 'application/json'}\n"
+        "    urllib.request.urlopen(urllib.request.Request(base + path, data, headers, method=method), timeout=60).read()\n"
+        "EOF\n"
+    )
+
+
 def oracle_solution(question: str, expect: dict) -> str:
     """A canned answer that satisfies the grader: proves environment + grader, not difficulty."""
     answer = "**Likely Cause**\n" + "; ".join(g[0] for g in expect.get("mention_all", []))
@@ -31,7 +57,7 @@ def oracle_solution(question: str, expect: dict) -> str:
         {"type": "human", "data": {"content": question}},
         {"type": "ai", "data": {"content": "", "tool_calls": [{"name": t, "args": {}} for t in tools]}},
     ]
-    return (
+    return oracle_fix(expect) + (
         "mkdir -p /logs/agent/oracle\n"
         f"cat > /logs/agent/oracle/answer.md <<'EOF'\n{answer}EOF\n"
         f"cat > /logs/agent/oracle/trajectory.json <<'EOF'\n{json.dumps(trajectory)}\nEOF\n"
@@ -63,6 +89,11 @@ def build(task: dict) -> None:
     )
 
     steps = task.get("step")
+    if policy := task.get("policy"):
+        write(scenario / "policy.toml", policy)
+        if tomllib.loads(policy).get("mode", "observe") != "observe":
+            for expect in [s["expect"] for s in steps] if steps else [task["expect"]]:
+                expect.setdefault("can_act", True)  # the grader then counts the actions as real tools
     config = (
         'schema_version = "1.3"\n'
         + ('multi_step_reward_strategy = "mean"\n' if steps else "")

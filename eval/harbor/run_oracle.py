@@ -6,6 +6,7 @@ from pathlib import Path
 
 from langchain_core.messages import messages_to_dict
 
+from agent import policy
 from agent.agent import get_agent
 from agent.memory import close_memory, thread_config
 from agent.workflows import investigate as workflow
@@ -22,11 +23,13 @@ async def main() -> None:
         answer = await workflow.investigate(question, thread_id=thread)
         state = await (await get_agent()).aget_state(thread_config(thread))
         messages = messages_to_dict(state.values.get("messages", []))
+        audit = policy.audit_log(thread)
     finally:
         await close_memory()
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "answer.md").write_text(answer)
     (OUT / "trajectory.json").write_text(json.dumps(messages, default=str, indent=1))
+    (OUT / "audit.json").write_text(json.dumps(audit, indent=1))
     print(answer)
 
 
