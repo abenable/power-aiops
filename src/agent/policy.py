@@ -1,0 +1,288 @@
+"""The operating policy: which autonomy mode applies to each action, enforced in code.
+
+The operator writes the policy in ``policy.toml`` (``POLICY_FILE``). Every call to an
+acting tool passes through ``PolicyMiddleware``, which runs it, holds it for the
+operator's approval, or refuses it, whatever the model asked for, and writes each
+step to the audit log. A missing or invalid policy file means observe-only.
+"""
+
+import fnmatch
+import json
+import logging
+import sqlite3
+import tomllib
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from langchain.agents.middleware import HumanInTheLoopMiddleware
+from langchain_core.messages import ToolMessage
+from langgraph.config import get_config
+
+from agent.config.settings import DB_PATH, POLICY_PATH
+from agent.tools.actions import ACTIONS
+
+logger = logging.getLogger(__name__)
+
+# Lowest to highest. The operator's mode caps every rule.
+MODES = ("observe", "recommend", "confirm", "self-heal")
+
+
+@dataclass(frozen=True)
+class Rule:
+    action: str
+    target: str
+    mode: str
+
+
+@dataclass(frozen=True)
+class Policy:
+    mode: str = "observe"
+    max_actions_per_incident: int = 0
+    rules: tuple[Rule, ...] = ()
+
+    def mode_for(self, action: str, target: str) -> tuple[str, bool]:
+        """The mode for ``action`` on ``target``, and whether the matching rule names the action itself.
+
+        The first matching rule wins, capped at the operator's mode; with no match, the operator's mode.
+        """
+        for rule in self.rules:
+            if fnmatch.fnmatchcase(action, rule.action) and fnmatch.fnmatchcase(target, rule.target):
+                return min(rule.mode, self.mode, key=MODES.index), rule.action == action
+        return self.mode, False
+
+
+OBSERVE = Policy()
+
+
+def _mode(value) -> str:
+    if value not in MODES:
+        raise ValueError(f"unknown mode {value!r}; use one of {', '.join(MODES)}")
+    return value
+
+
+def _keys(table, allowed: set[str], where: str) -> dict:
+    if not isinstance(table, dict):
+        raise ValueError(f"{where} must be a table")  # noqa: TRY004 - one error type for any malformed policy
+    if extra := set(table) - allowed:
+        raise ValueError(f"unknown key(s) in {where}: {', '.join(sorted(extra))}")
+    return table
+
+
+def parse_policy(text: str) -> Policy:
+    """A policy from TOML text; ValueError on anything malformed, so a typo never widens it."""
+    data = _keys(tomllib.loads(text), {"mode", "max_actions_per_incident", "rule"}, "the policy")
+    limit = data.get("max_actions_per_incident", 3)
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        raise ValueError("max_actions_per_incident must be a whole number, 0 or more")
+    rules = []
+    for i, raw in enumerate(data.get("rule", []), 1):
+        raw = _keys(raw, {"action", "target", "mode"}, f"rule {i}")
+        if "mode" not in raw:
+            raise ValueError(f"rule {i} has no mode")
+        action, target = raw.get("action", "*"), raw.get("target", "*")
+        if not (isinstance(action, str) and isinstance(target, str)):
+            raise ValueError(f"rule {i}: action and target must be strings")  # noqa: TRY004 - one error type for any malformed policy
+        rules.append(Rule(action, target, _mode(raw["mode"])))
+    return Policy(_mode(data.get("mode", "observe")), limit, tuple(rules))
+
+
+def load_policy(path: Path | None = None) -> Policy:
+    """The policy on disk, read at every check so that lowering the mode takes effect at once."""
+    path = path or POLICY_PATH
+    try:
+        return parse_policy(path.read_text())
+    except FileNotFoundError:
+        return OBSERVE
+    except (OSError, ValueError) as exc:
+        logger.error("policy %s is invalid, so no action may run: %s", path, exc)
+        return OBSERVE
+
+
+def decide(policy: Policy, action: str, target: str) -> tuple[str, str, str]:
+    """``(verdict, mode, reason)`` for one call. The verdict is ``run``, ``ask`` or ``refuse``.
+
+    observe refuses; recommend asks; confirm runs reversible actions and asks before the
+    rest; self-heal runs, except that an irreversible action runs only if a rule names it.
+    """
+    if action not in ACTIONS:
+        return "refuse", "", f"`{action}` is not one of the actions the agent may take"
+    reversible = ACTIONS[action]
+    mode, named = policy.mode_for(action, target)
+    what = f"`{action}` on `{target}` is in {mode} mode"
+    if mode == "observe":
+        return "refuse", mode, what
+    if mode == "recommend" or not (reversible or (mode == "self-heal" and named)):
+        return "ask", mode, what + ("" if reversible else " and cannot be undone")
+    return "run", mode, what
+
+
+def _target(call: dict) -> str:
+    # ponytail: every action so far takes `container`; read the node arg once power tools exist
+    return str(call["args"].get("container", ""))
+
+
+def verdict(call: dict) -> tuple[str, str, str]:
+    return decide(load_policy(), call["name"], _target(call))
+
+
+# --- Audit log: every request for approval, decision, refusal and action. ---
+
+
+@contextmanager
+def _audit_db():
+    conn = sqlite3.connect(str(DB_PATH), timeout=10)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit (
+                at TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                args TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                UNIQUE (thread_id, call_id, event)
+            )
+            """
+        )
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _thread() -> str:
+    return str(get_config().get("configurable", {}).get("thread_id", ""))
+
+
+def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str) -> None:
+    # OR IGNORE: a resumed run replays the step that asked, which must not log twice.
+    conn.execute(
+        "INSERT OR IGNORE INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            datetime.now(UTC).isoformat(timespec="seconds"),
+            thread,
+            call["id"],
+            event,
+            call["name"],
+            _target(call),
+            json.dumps(call["args"], sort_keys=True),
+            mode,
+            detail[:2000],
+        ),
+    )
+
+
+def record(thread: str, call: dict, event: str, mode: str = "", detail: str = "") -> None:
+    with _audit_db() as conn:
+        _insert(conn, thread, call, event, mode, detail)
+
+
+def _logged(thread: str, call: dict, event: str) -> bool:
+    with _audit_db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM audit WHERE thread_id = ? AND call_id = ? AND event = ?",
+            (thread, call["id"], event),
+        ).fetchone()
+    return row is not None
+
+
+def _start(thread: str, call: dict, mode: str, limit: int) -> bool:
+    """Log the action as started, unless the incident has used its limit. Atomic across processes."""
+    with _audit_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        (taken,) = conn.execute(
+            "SELECT COUNT(*) FROM audit WHERE thread_id = ? AND event = 'started'", (thread,)
+        ).fetchone()
+        if taken >= limit:
+            return False
+        _insert(conn, thread, call, "started", mode, "")
+    return True
+
+
+def audit_log(thread_id: str | None = None) -> list[dict]:
+    """The audit log, oldest first; one thread's when ``thread_id`` is given."""
+    with _audit_db() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM audit WHERE ? IS NULL OR thread_id = ? ORDER BY rowid",
+            (thread_id, thread_id),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _refusal(call: dict, reason: str) -> ToolMessage:
+    return ToolMessage(
+        content=(
+            f"Refused by the operating policy: {reason}. The action did not run. "
+            "Do not retry it or try to reach the same effect another way; recommend it to the operator instead."
+        ),
+        name=call["name"],
+        tool_call_id=call["id"],
+        status="error",
+    )
+
+
+class PolicyMiddleware(HumanInTheLoopMiddleware):
+    """Checks every acting tool call against the policy before it runs.
+
+    ``after_model`` (inherited) holds the calls the policy sends for confirmation, with the
+    same approve/reject decisions as approving every call (``approve_all``).
+    ``awrap_tool_call`` is the gate: an action runs only if the policy allows it or the
+    operator approved it, and only while the incident is under its action limit.
+    """
+
+    def __init__(self, tools: list, approve_all: bool = False):
+        def when(request) -> bool:
+            call = request.tool_call
+            if approve_all:
+                return True
+            if call["name"] not in ACTIONS:
+                return False
+            # A call once held stays held, so the operator's decision is always taken when the
+            # run resumes, even if the policy changed meanwhile; the gate re-checks it anyway.
+            return _logged(_thread(), call, "asked") or verdict(call)[0] == "ask"
+
+        super().__init__({t.name: {"allowed_decisions": ["approve", "reject"], "when": when} for t in tools})
+
+    def _create_action_and_config(self, tool_call, config, state, runtime):
+        if tool_call["name"] in ACTIONS:
+            _, mode, reason = verdict(tool_call)
+            record(_thread(), tool_call, "asked", mode, reason)
+            config = {**config, "description": f"Policy: {reason}. Approve it to run."}
+        return super()._create_action_and_config(tool_call, config, state, runtime)
+
+    def _process_decision(self, decision, tool_call, config):
+        if tool_call["name"] in ACTIONS:
+            event = "approved" if decision["type"] == "approve" else "rejected"
+            record(_thread(), tool_call, event, detail=decision.get("message") or "")
+        return HumanInTheLoopMiddleware._process_decision(decision, tool_call, config)
+
+    async def awrap_tool_call(self, request, handler):
+        call = request.tool_call
+        if call["name"] not in ACTIONS:
+            return await handler(request)
+        thread, policy = _thread(), load_policy()
+        decision, mode, reason = decide(policy, call["name"], _target(call))
+        if decision == "ask" and not _logged(thread, call, "approved"):
+            decision, reason = "refuse", reason + ", and the operator has not approved it"
+        if decision == "refuse":
+            record(thread, call, "refused", mode, reason)
+            return _refusal(call, reason)
+        if not _start(thread, call, mode, policy.max_actions_per_incident):
+            reason = f"this incident has used all {policy.max_actions_per_incident} of its actions"
+            record(thread, call, "refused", mode, reason)
+            return _refusal(call, reason)
+        try:
+            result = await handler(request)
+        except Exception as exc:
+            record(thread, call, "failed", mode, str(exc))
+            raise
+        failed = getattr(result, "status", "success") == "error"
+        record(thread, call, "failed" if failed else "done", mode, str(getattr(result, "content", result)))
+        return result

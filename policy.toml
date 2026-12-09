@@ -1,0 +1,52 @@
+# Operating policy: which autonomy mode applies to each action the agent may take.
+# src/agent/policy.py checks every action against this file before it runs, so the
+# model cannot get round it. A missing or invalid file means observe.
+#
+# Modes, lowest to highest:
+#   observe    no action runs; the agent reports and recommends
+#   recommend  every action waits for the operator's approval
+#   confirm    reversible actions run; irreversible ones wait for approval
+#   self-heal  actions run, but an irreversible one runs without approval only
+#              if a rule below names that action (not a pattern)
+#
+# `mode` is the operator's setting. It applies to any action no rule covers, and no
+# rule can go above it. Lowering it takes effect at the next action. Raising it from
+# observe needs a restart, because the acting tools are given to the agent at start-up.
+mode = "observe"
+
+# The most actions the agent may start in one incident (one conversation thread).
+max_actions_per_incident = 3
+
+# Rules are checked in order; the first match wins. `action` and `target` are shell
+# patterns and default to "*". A target is a container's full name as list_services
+# gives it: `node/container` on a multi-node cluster.
+#
+# Actions: restart_container (irreversible), pause_container, unpause_container and
+# set_cpu_limit (reversible).
+
+# Never act on the agent itself or on the monitoring it depends on.
+[[rule]]
+target = "*marconi-agent*"
+mode = "observe"
+
+[[rule]]
+target = "*prometheus"
+mode = "observe"
+
+[[rule]]
+target = "*loki"
+mode = "observe"
+
+[[rule]]
+target = "*grafana"
+mode = "observe"
+
+# Example: with mode = "self-heal" above, let the agent restart the lab's services on
+# its own, and only recommend anything else.
+# [[rule]]
+# action = "restart_container"
+# target = "*/lab-*"
+# mode = "self-heal"
+#
+# [[rule]]
+# mode = "recommend"

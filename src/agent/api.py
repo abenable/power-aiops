@@ -11,6 +11,7 @@ from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
 from agent.tools import (
+    ACTION_TOOLS,
     DOCKER_TOOLS,
     NODE_TOOLS,
     PROMETHEUS_TOOLS,
@@ -175,6 +176,8 @@ async def tools() -> dict:
     def backend(tool) -> str:
         if tool in NODE_TOOLS:
             return "nodes"
+        if tool in ACTION_TOOLS:
+            return "actions"
         return "docker" if tool in DOCKER_TOOLS else "prometheus" if tool in PROMETHEUS_TOOLS else "loki"
 
     return {

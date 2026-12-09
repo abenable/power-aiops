@@ -21,7 +21,8 @@ src/agent/
   memory.py         SQLite checkpointer, thread_config
   normalize.py      separator-agnostic name matching, AmbiguousName
   config/settings.py  pydantic-settings, DB paths, provider env export
-  tools/            the 10 read-only tools: docker, prometheus, loki
+  tools/            read tools (docker, nodes, prometheus, loki) and actions.py
+  policy.py         the operating policy: verdicts, PolicyMiddleware, audit log
   workflows/        investigate, report, nl: question in, answer out
   api.py            the HTTP API (optional second entry point)
   bot/              slash commands, mentions, monitor, digests, status, client
@@ -89,7 +90,9 @@ The dict exists for exactly that.
   provider quirk, or the bug that motivated a line.
 - Prefer the framework's mechanism over a hand-rolled one. The middleware stack
   replaced a custom loop, budget, and trimmer.
-- Read-only stays read-only. A mutating tool would make this a different system.
+- Every action goes through the policy. A new acting tool goes in
+  `tools/actions.py`, with its reversibility in `ACTIONS`, so that
+  `PolicyMiddleware` gates it. Nothing else may give the model a mutating call.
 
 ## Adding a tool
 

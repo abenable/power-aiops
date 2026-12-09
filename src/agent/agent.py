@@ -2,7 +2,6 @@
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
-    HumanInTheLoopMiddleware,
     ModelRetryMiddleware,
     SummarizationMiddleware,
     ToolCallLimitMiddleware,
@@ -13,7 +12,9 @@ from langchain.chat_models import init_chat_model
 
 from agent.config.settings import settings
 from agent.memory import checkpointer
+from agent.policy import PolicyMiddleware
 from agent.tools import ALL_TOOLS, configured_tools
+from agent.tools.actions import ACTIONS
 
 _LLM_TIMEOUT = 30.0
 
@@ -43,6 +44,29 @@ If a user asks about topics outside of Marconi lab infrastructure, briefly decli
 - Conclusion: End every investigation with exactly two brief sections: **Likely Cause** and **Recommended Action** (directing a human operator on what to do).
 """
 
+# With acting tools bound, the prompt drops its read-only claims; the policy, not the prompt, limits them.
+_READ_ONLY = (
+    ("terse, read-only infrastructure-operations", "terse infrastructure-operations"),
+    (
+        "3. Read-Only: You cannot mutate state. Never claim you can restart, modify, or fix services.",
+        (
+            "3. Act: You can change the cluster only through the acting tools provided, and only when the "
+            "evidence supports it. An operating policy decides whether each action runs, waits for the "
+            "operator's approval, or is refused; a refusal is final, so do not retry it or work around it. "
+            "Report what you did, and what you recommend for anything the policy did not let you do."
+        ),
+    ),
+)
+
+
+def system_prompt(tools: list) -> str:
+    prompt = _SYSTEM_PROMPT
+    if any(t.name in ACTIONS for t in tools):
+        for old, new in _READ_ONLY:
+            prompt = prompt.replace(old, new)
+    return prompt
+
+
 _AGENT: tuple | None = None
 
 
@@ -52,24 +76,21 @@ async def _tool_error(exc: Exception, request) -> str:
 
 
 def _build_agent(saver, tools: list, approval: bool = False):
-    # Approval pauses the run before any tool executes until a person approves or rejects each call.
-    approve = (
-        [HumanInTheLoopMiddleware({t.name: {"allowed_decisions": ["approve", "reject"]} for t in tools})]
-        if approval
-        else []
-    )
+    # The policy pauses the run before an action it sends for confirmation; ``approval``
+    # pauses it before every tool call. Either way a person approves or rejects each call.
     return create_agent(
         model=init_chat_model(settings.model_id, timeout=_LLM_TIMEOUT),
         tools=tools,
-        system_prompt=_SYSTEM_PROMPT,
+        system_prompt=system_prompt(tools),
         middleware=[
-            *approve,
+            PolicyMiddleware(tools, approve_all=approval),
             ModelRetryMiddleware(max_retries=2),
             ToolCallLimitMiddleware(
                 run_limit=settings.max_tool_steps,
                 exit_behavior="end",
             ),
-            ToolRetryMiddleware(max_retries=1),
+            # Reads only: retrying an action could run it twice.
+            ToolRetryMiddleware(max_retries=1, tools=[t for t in tools if t.name not in ACTIONS]),
             ToolErrorMiddleware(aon_error=_tool_error),
             SummarizationMiddleware(
                 model=init_chat_model(settings.summarizer_model_id, timeout=_LLM_TIMEOUT),
@@ -85,7 +106,7 @@ async def get_agent(tools: list | None = None, approval: bool = False):
     """The Oracle agent: real system prompt, middleware, model, and checkpointer.
 
     ``tools`` narrows it to those tools (names or tool objects); ``approval`` makes every
-    tool call wait for a person's decision. Either builds a fresh agent; the default is cached.
+    tool call wait for a person's decision, on top of the actions the policy holds. Either builds a fresh agent; the default is cached.
     """
     global _AGENT
     saver = await checkpointer()

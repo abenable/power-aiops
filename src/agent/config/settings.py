@@ -98,6 +98,9 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite:///data/agent.db"
 
+    # The operating policy (agent/policy.py). Relative to the repo root; missing means observe-only.
+    policy_file: str = "policy.toml"
+
     @model_validator(mode="before")
     @classmethod
     def _blank_env_to_empty_string(cls, data):
@@ -124,6 +127,10 @@ if not DB_PATH.is_absolute():
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 MEMORY_DB_PATH = DB_PATH.with_name("memory.db")
+
+POLICY_PATH = Path(settings.policy_file)
+if not POLICY_PATH.is_absolute():
+    POLICY_PATH = Path(__file__).resolve().parents[3] / POLICY_PATH
 
 
 def _export_provider_env() -> None:

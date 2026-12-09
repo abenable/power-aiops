@@ -1,0 +1,262 @@
+"""The policy layer: every mode and kind of action gets exactly the verdict the policy states,
+and the agent runs, holds or refuses each action accordingly, logging every step."""
+
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+
+from agent import agent as agent_mod
+from agent import policy
+from agent.policy import MODES, OBSERVE, Policy, Rule, decide, load_policy, parse_policy
+from agent.tools import actions, configured_tools
+from agent.tools.actions import ACTIONS, restart_container, set_cpu_limit
+from agent.workflows import investigate
+from tests.conftest import QueueLLM, use_fake_llm
+
+# (mode, reversible, a rule names the action) -> verdict
+EXPECTED = {
+    ("observe", False, False): "refuse",
+    ("observe", False, True): "refuse",
+    ("observe", True, False): "refuse",
+    ("observe", True, True): "refuse",
+    ("recommend", False, False): "ask",
+    ("recommend", False, True): "ask",
+    ("recommend", True, False): "ask",
+    ("recommend", True, True): "ask",
+    ("confirm", False, False): "ask",
+    ("confirm", False, True): "ask",
+    ("confirm", True, False): "run",
+    ("confirm", True, True): "run",
+    ("self-heal", False, False): "ask",
+    ("self-heal", False, True): "run",
+    ("self-heal", True, False): "run",
+    ("self-heal", True, True): "run",
+}
+
+
+@pytest.mark.parametrize("action", sorted(ACTIONS))
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("named", [False, True])
+def test_every_action_in_every_mode_gets_the_stated_verdict(action, mode, named):
+    rules = (Rule(action, "*", mode),) if named else ()
+    verdict, applied, _ = decide(Policy(mode, 3, rules), action, "pi1/lab-api")
+    assert verdict == EXPECTED[(mode, ACTIONS[action], named)]
+    assert applied == mode
+
+
+@pytest.mark.parametrize("action", ["docker_exec", "docker_logs", "rm -rf /", ""])
+def test_anything_outside_the_bounded_set_is_refused(action):
+    assert decide(Policy("self-heal", 3, (Rule("*", "*", "self-heal"),)), action, "x")[0] == "refuse"
+
+
+def test_the_operators_mode_caps_every_rule():
+    capped = Policy("recommend", 3, (Rule("restart_container", "*", "self-heal"),))
+    assert decide(capped, "restart_container", "pi1/lab-api")[:2] == ("ask", "recommend")
+
+
+def test_the_first_matching_rule_wins_and_targets_are_patterns():
+    p = Policy("self-heal", 3, (
+        Rule("*", "*marconi-agent*", "observe"),
+        Rule("restart_container", "pi1/*", "self-heal"),
+    ))
+    assert decide(p, "restart_container", "ctl/marconi-agent-api")[0] == "refuse"
+    assert decide(p, "restart_container", "pi1/lab-api")[0] == "run"
+    assert decide(p, "restart_container", "pi2/lab-api")[0] == "ask"  # no rule names it there
+
+
+def test_a_pattern_does_not_approve_an_irreversible_action():
+    everything = Policy("self-heal", 3, (Rule("*", "*", "self-heal"),))
+    assert decide(everything, "restart_container", "pi1/lab-api")[0] == "ask"
+    assert decide(everything, "pause_container", "pi1/lab-api")[0] == "run"
+
+
+def test_the_shipped_policy_is_observe_only_and_protects_the_agent():
+    shipped = parse_policy((Path(__file__).parents[1] / "policy.toml").read_text())
+    assert shipped.mode == "observe"
+    raised = Policy("self-heal", shipped.max_actions_per_incident, shipped.rules)
+    for target in ("ctl/marconi-agent-api", "ctl/prometheus", "loki", "ctl/grafana"):
+        assert decide(raised, "pause_container", target)[0] == "refuse", target
+
+
+@pytest.mark.parametrize("text", [
+    'mode = "yolo"',
+    'mod = "self-heal"',
+    'mode = "self-heal"\n[[rule]]\naction = "restart_container"',
+    'mode = "self-heal"\n[[rule]]\nmode = "self-heal"\ntargets = "*"',
+    'max_actions_per_incident = -1',
+    'max_actions_per_incident = true',
+    'mode = self-heal',
+])
+def test_a_malformed_policy_is_rejected(text):
+    with pytest.raises(ValueError):
+        parse_policy(text)
+
+
+def test_a_missing_or_broken_policy_file_means_observe(tmp_path):
+    assert load_policy(tmp_path / "absent.toml") == OBSERVE
+    broken = tmp_path / "broken.toml"
+    broken.write_text('mode = "self-heal"\nmod = "x"')
+    assert load_policy(broken) == OBSERVE
+    (tmp_path / "dir.toml").mkdir()  # what Docker leaves when the mounted file is missing
+    assert load_policy(tmp_path / "dir.toml") == OBSERVE
+
+
+# --- Through the agent: a scripted model asks for actions; the policy decides. ---
+
+def _call(container="pi1/lab-api", call_id="call-r"):
+    return {"name": "restart_container", "args": {"container": container}, "id": call_id, "type": "tool_call"}
+
+
+def _set_policy(text: str) -> None:
+    policy.POLICY_PATH.write_text(text)
+
+
+SELF_HEAL = 'mode = "self-heal"\n[[rule]]\naction = "restart_container"\ntarget = "pi1/*"\nmode = "self-heal"\n'
+
+
+def _agent_asks_for(monkeypatch, *calls) -> list[str]:
+    ran: list[str] = []
+
+    @tool
+    async def restart_container(container: str) -> str:
+        """Restart a container."""
+        ran.append(container)
+        return f"Restarted `{container}`."
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "restart_container", restart_container)
+    use_fake_llm(monkeypatch, QueueLLM([
+        *(AIMessage(content="", tool_calls=[c]) for c in calls),
+        AIMessage(content="Done."),
+    ]))
+    return ran
+
+
+def _events(question, thread_id, **kw):
+    async def collect():
+        return [e async for e in investigate.stream_investigation(question, thread_id, **kw)]
+
+    return asyncio.run(collect())
+
+
+def _audit(thread_id):
+    return [r["event"] for r in policy.audit_log(thread_id)]
+
+
+def test_observe_gives_the_agent_no_actions_and_keeps_the_read_only_prompt():
+    assert not {t.name for t in configured_tools()} & set(ACTIONS)
+    _set_policy('mode = "recommend"')
+    assert set(ACTIONS) <= {t.name for t in configured_tools()}
+    assert "read-only" not in agent_mod.system_prompt(configured_tools())
+
+
+def test_self_heal_runs_a_named_action_and_logs_it(monkeypatch):
+    _set_policy(SELF_HEAL)
+    ran = _agent_asks_for(monkeypatch, _call())
+    events = _events("lab-api is down", "heal")
+    assert [name for name, _ in events] == ["tool_call", "tool_result", "token", "done"]
+    assert ran == ["pi1/lab-api"]
+    assert _audit("heal") == ["started", "done"]
+    entry = policy.audit_log("heal")[-1]
+    assert (entry["action"], entry["target"], entry["mode"]) == ("restart_container", "pi1/lab-api", "self-heal")
+
+
+def test_recommend_holds_the_action_until_the_operator_approves(monkeypatch):
+    _set_policy('mode = "recommend"')
+    ran = _agent_asks_for(monkeypatch, _call())
+    paused = _events("lab-api is down", "rec")
+    assert [name for name, _ in paused] == ["tool_call", "approval_required", "done"]
+    assert ran == [] and _audit("rec") == ["asked"]
+
+    _events(None, "rec", decisions={"call-r": True})
+    assert ran == ["pi1/lab-api"]
+    assert _audit("rec") == ["asked", "approved", "started", "done"]
+
+
+def test_a_rejected_action_never_runs(monkeypatch):
+    _set_policy('mode = "recommend"')
+    ran = _agent_asks_for(monkeypatch, _call())
+    _events("lab-api is down", "rej")
+    _events(None, "rej", decisions={"call-r": False})
+    assert ran == [] and _audit("rej") == ["asked", "rejected"]
+
+
+def test_lowering_the_mode_stops_an_action_already_approved(monkeypatch):
+    _set_policy('mode = "recommend"')
+    ran = _agent_asks_for(monkeypatch, _call())
+    _events("lab-api is down", "kill")
+    _set_policy('mode = "observe"')
+    resumed = _events(None, "kill", decisions={"call-r": True})
+    assert dict(resumed)["tool_result"]["content"].startswith("Refused by the operating policy")
+    assert ran == [] and _audit("kill") == ["asked", "approved", "refused"]
+
+
+def test_raising_the_mode_does_not_run_an_action_the_operator_rejected(monkeypatch):
+    _set_policy('mode = "recommend"')
+    ran = _agent_asks_for(monkeypatch, _call())
+    _events("lab-api is down", "raise")
+    _set_policy(SELF_HEAL)
+    _events(None, "raise", decisions={"call-r": False})
+    assert ran == [] and _audit("raise") == ["asked", "rejected"]
+
+
+def test_a_protected_target_is_refused_without_asking(monkeypatch):
+    _set_policy('mode = "self-heal"\n[[rule]]\ntarget = "*marconi-agent*"\nmode = "observe"\n')
+    ran = _agent_asks_for(monkeypatch, _call("ctl/marconi-agent-api"))
+    events = _events("restart yourself", "self")
+    assert "approval_required" not in dict(events)
+    assert ran == [] and _audit("self") == ["refused"]
+
+
+def test_an_incident_stops_at_its_action_limit(monkeypatch):
+    _set_policy("max_actions_per_incident = 1\n" + SELF_HEAL)
+    ran = _agent_asks_for(monkeypatch, _call(call_id="c1"), _call(call_id="c2"))
+    _events("lab-api keeps dying", "limit")
+    assert ran == ["pi1/lab-api"]
+    assert _audit("limit") == ["started", "done", "refused"]
+    assert "used all 1" in policy.audit_log("limit")[-1]["detail"]
+
+
+def test_a_held_action_is_reported_where_no_one_can_approve_it(monkeypatch):
+    _set_policy('mode = "recommend"')
+    _agent_asks_for(monkeypatch, _call())
+    answer = asyncio.run(investigate.investigate("lab-api is down", thread_id="discord-1"))
+    assert "Waiting for the operator's approval" in answer
+    assert "restart_container" in answer and "discord-1" in answer
+
+
+# --- The acting tools themselves ---
+
+LAB_API = {"Id": "abc", "Names": ["/lab-api"], "Node": "pi1", "State": "running"}
+
+
+def test_actions_need_the_exact_name_the_policy_matched():
+    calls = AsyncMock(return_value=None)
+    with patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=[LAB_API])), \
+            patch.object(actions, "_call", new=calls):
+        assert "no container named exactly" in asyncio.run(restart_container.ainvoke({"container": "lab_api"}))
+        calls.assert_not_called()
+        assert "cannot be undone" in asyncio.run(restart_container.ainvoke({"container": "pi1/lab-api"}))
+    assert calls.call_args.args[1:3] == ("POST", "/containers/abc/restart")
+
+
+def test_set_cpu_limit_reports_how_to_undo_it():
+    calls = AsyncMock(side_effect=[{"HostConfig": {"NanoCpus": 1_500_000_000}}, None])
+    with patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=[LAB_API])), \
+            patch.object(actions, "_call", new=calls):
+        out = asyncio.run(set_cpu_limit.ainvoke({"container": "pi1/lab-api", "cpus": 0.5}))
+    assert calls.call_args.kwargs["json"] == {"NanoCpus": 500_000_000}
+    assert "was 1.5" in out and 'set_cpu_limit(container="pi1/lab-api", cpus=1.5)' in out
+
+
+def test_lifting_a_cpu_cap_allows_every_cpu_on_the_node():
+    # Docker ignores NanoCpus=0 in an update, so 0 has to become the node's CPU count.
+    calls = AsyncMock(side_effect=[{"HostConfig": {"NanoCpus": 500_000_000}}, {"NCPU": 4}, None])
+    with patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=[LAB_API])), \
+            patch.object(actions, "_call", new=calls):
+        out = asyncio.run(set_cpu_limit.ainvoke({"container": "pi1/lab-api", "cpus": 0}))
+    assert calls.call_args.kwargs["json"] == {"NanoCpus": 4_000_000_000}
+    assert "to 4.0 (was 0.5)" in out

@@ -12,7 +12,7 @@ agent/bot/          slash.py · nl.py · client.py
 agent/workflows/    investigate.py · report.py
   │  question + thread_id
   ▼
-agent/agent.py      ONE create_agent instance ── agent/tools/  (10 read-only tools)
+agent/agent.py      ONE create_agent instance ── agent/tools/  (reads; actions gated by agent/policy.py)
   │                                          └── agent/memory.py (SQLite checkpointer)
   ▼
 answer, Discord-formatted
@@ -111,7 +111,7 @@ read or delete a stored thread.
 
 ## Tools
 
-Ten tools, plus two node tools on a multi-node cluster, grouped by backend, all read-only. Each carries a description telling
+Ten read tools, plus two node tools on a multi-node cluster, grouped by backend, and four actions that run only as the policy allows (below). Each carries a description telling
 the model when to reach for it and which discovery call to make first.
 
 | Backend | Tools |
@@ -147,14 +147,36 @@ the tool reports the candidates rather than guessing.
 Range queries and log limits are clamped to `RANGE_MAX_HOURS` and
 `LOKI_MAX_LIMIT` so one question cannot pull an unbounded window.
 
-### Read-only by design
+### Actions and the operating policy
 
-No tool mutates anything. There is no restart, stop, scale, or delete, and the
-system prompt tells the model to recommend actions for a human operator rather
-than claim it can take them. The guarantee is the tool surface, not a
-permission flag. `docker.sock` is mounted `:ro` in Compose, but that only makes
-the socket *file* read only. The Engine API behind it is still writable, and
-socket access is root-equivalent on the host.
+The agent has four actions in `tools/actions.py`: `restart_container`, which
+cannot be undone, and `pause_container`, `unpause_container` and
+`set_cpu_limit`, which can. `ACTIONS` records which is which, and a reversible
+action's result says how to undo it. Actions take a container's exact name, as
+`list_services` gives it, because the policy matches its rules on that name.
+
+`policy.toml` (`POLICY_FILE`) sets the autonomy mode for each action and target.
+Observe refuses. Recommend asks the operator every time. Confirm runs reversible
+actions and asks before the rest. Self-heal runs them, but an irreversible
+action runs unasked only if a rule names it. The file's `mode` caps every rule,
+and `max_actions_per_incident` caps the actions started in one thread. A missing
+or invalid file means observe.
+
+`PolicyMiddleware` in `agent/policy.py` enforces it. Its `after_model` step
+holds the calls the policy sends for confirmation, using the same approve and
+reject decisions as the web chat's approve-every-call option. Its tool-call
+wrapper is the gate: it reads the policy again and runs an action only if the
+policy allows it or the operator approved it, so lowering the mode stops even an
+approved action. A call that was held stays held when the run resumes, so the
+operator's decision is never skipped. Each step goes to the `audit` table in the
+agent database as `asked`, `approved`, `rejected`, `refused`, `started`, `done`
+or `failed`. Actions are never retried, because a retry could run one twice.
+
+At observe the acting tools are not offered and the system prompt is the
+read-only one. `docker.sock` is mounted `:ro` in Compose, but that only makes
+the socket *file* read only. The Engine API behind it is writable and
+root-equivalent on the host, so the policy is the only limit on what the agent
+can change.
 
 ## Workflows
 

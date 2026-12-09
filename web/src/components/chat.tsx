@@ -328,7 +328,7 @@ function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPa
   )
 }
 
-const BACKENDS = { docker: 'Docker', nodes: 'Nodes', prometheus: 'Prometheus', loki: 'Loki' } as const
+const BACKENDS = { docker: 'Docker', nodes: 'Nodes', prometheus: 'Prometheus', loki: 'Loki', actions: 'Actions' } as const
 const TOOLS_KEY = 'oracle.tools'
 
 function initialTools(tools: Array<AgentTool>) {

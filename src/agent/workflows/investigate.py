@@ -48,15 +48,14 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
     """Answer a free-form ops question."""
     started = time.monotonic()
     logger.info("investigating [thread=%s]: %s", thread_id or "-", question[:200])
+    config = thread_config(thread_id)
     try:
         agent = await get_agent()
         final = await asyncio.wait_for(
-            agent.ainvoke(
-                {"messages": [HumanMessage(content=question)]},
-                thread_config(thread_id),
-            ),
+            agent.ainvoke({"messages": [HumanMessage(content=question)]}, config),
             timeout=_INVESTIGATION_TIMEOUT,
         )
+        waiting = _awaiting(await agent.aget_state(config))
     except TimeoutError:
         logger.warning(
             "investigation timed out after %.0fs [thread=%s]",
@@ -67,6 +66,13 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
     except Exception as exc:
         logger.exception("investigation failed")
         return f"Investigation failed: {exc}"
+    if waiting:
+        # Only the web chat can approve, and it lists every thread, this one included.
+        held = ", ".join(f"`{c['name']}` on `{c['args'].get('container', '?')}`" for c in waiting)
+        return discordify(
+            f"Waiting for the operator's approval: {held}. Approve or reject it in the web chat, "
+            f"conversation `{config['configurable']['thread_id']}`."
+        )
     answer = _text(final["messages"][-1].content)
     logger.info(
         "investigation done in %.1fs [thread=%s] tools=%s answer=%d chars",

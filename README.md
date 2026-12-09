@@ -1,8 +1,8 @@
 # Marconi Infrastructure Operations Agent
 
 A Discord bot that answers questions about the Marconi lab's Docker services by
-actually looking. It reads container state, logs, and metrics with read-only
-tools, then says what it found.
+actually looking. It reads container state, logs, and metrics, then says what
+it found.
 
 Ask it `why is loki down?` in a channel and it will check the container, read
 the logs, query Prometheus, and answer with evidence. It also watches the
@@ -63,11 +63,15 @@ weekly summaries.
 `agent api` serves the same workflows over HTTP for anything that is not Discord
 — see [docs/api.md](docs/api.md).
 
-## Read-only by design
+## Read-only unless the policy says otherwise
 
-Every tool the model can call is a read. Nothing restarts, scales, or deletes
-anything. The agent recommends actions for a human operator and cannot carry
-them out. See [docs/architecture.md](docs/architecture.md#read-only-by-design).
+The agent has four actions: restart, pause or resume a container, and cap its
+CPU. `policy.toml` decides, for each action and container, whether it runs,
+waits for an operator's approval in the web chat, or is refused, and
+`agent/policy.py` enforces that in code before any action runs. The shipped
+policy is `observe`, so out of the box every tool is a read and the agent only
+recommends. Every request, decision and action is written to an audit log. See
+[docs/architecture.md](docs/architecture.md#actions-and-the-operating-policy).
 
 ## Documentation
 

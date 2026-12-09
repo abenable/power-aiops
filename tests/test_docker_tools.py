@@ -84,12 +84,13 @@ def test_unconfigured_backends_are_left_out_of_the_tool_set(monkeypatch):
     """A tool that cannot work is not offered: the model would read its failure
     as the backend being down rather than never configured."""
     from agent.config.settings import settings
-    from agent.tools import ALL_TOOLS, configured_tools
+    from agent.tools import ACTION_TOOLS, ALL_TOOLS, configured_tools
 
     monkeypatch.setattr(settings, "prometheus_url", "http://prom:9090")
     monkeypatch.setattr(settings, "loki_url", "http://loki:3100")
     monkeypatch.setattr(settings, "nodes", "ctl=unix:///var/run/docker.sock")
-    assert configured_tools() == ALL_TOOLS
+    # Observe-only (no policy file): every backend, but no acting tools.
+    assert configured_tools() == [t for t in ALL_TOOLS if t not in ACTION_TOOLS]
     monkeypatch.setattr(settings, "nodes", "")
 
     monkeypatch.setattr(settings, "loki_url", "")

@@ -42,6 +42,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
 | `RANGE_MAX_HOURS` | `6` | Hard cap on the window of any range query. |
+| `POLICY_FILE` | `policy.toml` | The operating policy: which actions may run, on which containers, in which autonomy mode. Relative paths resolve against the repo root. Missing or invalid means observe, and no action runs. See [architecture.md](architecture.md#actions-and-the-operating-policy). |
 
 ## Data sources
 

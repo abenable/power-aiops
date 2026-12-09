@@ -45,9 +45,12 @@ MONITORED_ENDPOINTS=prometheus=http://localhost:9090/-/healthy,loki=http://local
 host containers.
 
 `:ro` on that mount makes the socket *file* read only. It does not restrict the
-Engine API behind it, and socket access is root-equivalent on the host. The
-read-only guarantee comes from the tool surface, since `agent/tools/` exposes no
-mutating call. It does not come from the flag.
+Engine API behind it, and socket access is root-equivalent on the host. What
+the agent may change is set by `policy.toml`, which Compose mounts read only
+into both containers, and enforced by `agent/policy.py`. It does not come from
+the flag. Lowering the mode in `policy.toml` takes effect at the next action.
+Raising it from `observe` needs `docker compose restart bot api`, because the
+acting tools are given to the agent when it starts.
 
 ### Other nodes
 

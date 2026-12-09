@@ -7,8 +7,10 @@ services:
     network_mode: host
     volumes:
       - ./data:/app/data
-      # `:ro` restricts the socket file, not the Engine API behind it. Read-only
-      # is guaranteed by agent/tools/ exposing no mutating call, not by this flag.
+      # Mounted, not built in: lowering its mode takes effect without a rebuild.
+      - ./policy.toml:/app/policy.toml:ro
+      # `:ro` restricts the socket file, not the Engine API behind it. What the agent
+      # may change is set by policy.toml and enforced in agent/policy.py, not by this flag.
       - /var/run/docker.sock:/var/run/docker.sock:ro
     command: ["python", "-m", "agent", "bot"]
     restart: unless-stopped
@@ -21,6 +23,7 @@ services:
     network_mode: host
     volumes:
       - ./data:/app/data
+      - ./policy.toml:/app/policy.toml:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       # Loopback by default: host networking binds the port on every interface,

@@ -1,6 +1,7 @@
-"""Read-only LangChain tools the LLM can call during an investigation, grouped by backend: docker, prometheus, loki."""
+"""LangChain tools the LLM can call, grouped by backend: docker, nodes, prometheus, loki, and the acting tools the policy gates."""
 
 from agent.config.settings import settings
+from agent.tools.actions import ACTION_TOOLS
 from agent.tools.docker import docker_logs, docker_status, list_services
 from agent.tools.loki import get_loki_label_values, query_loki, query_loki_range
 from agent.tools.nodes import list_nodes, node_status
@@ -16,24 +17,28 @@ PROMETHEUS_TOOLS = [query_prometheus, list_metric_names, get_label_values, query
 LOKI_TOOLS = [get_loki_label_values, query_loki, query_loki_range]
 NODE_TOOLS = [list_nodes, node_status]
 
-ALL_TOOLS = [*DOCKER_TOOLS, *NODE_TOOLS, *PROMETHEUS_TOOLS, *LOKI_TOOLS]
+ALL_TOOLS = [*DOCKER_TOOLS, *NODE_TOOLS, *PROMETHEUS_TOOLS, *LOKI_TOOLS, *ACTION_TOOLS]
 
 
 def configured_tools() -> list:
-    """``ALL_TOOLS`` minus any backend without a URL.
+    """``ALL_TOOLS`` minus any backend without a URL, and minus the acting tools while the policy is observe-only.
 
     A tool that cannot work is worse than an absent one: called, it fails, and
     the model reads that failure as "the backend is down" rather than "it was
     never configured" — which is a wrong diagnosis, not a missing one.
     """
+    from agent.policy import load_policy  # here: policy imports the tools package
+
     return [
         *DOCKER_TOOLS,
         *(NODE_TOOLS if settings.nodes else []),
         *(PROMETHEUS_TOOLS if settings.prometheus_url else []),
         *(LOKI_TOOLS if settings.loki_url else []),
+        *(ACTION_TOOLS if load_policy().mode != "observe" else []),
     ]
 
 __all__ = [
+    "ACTION_TOOLS",
     "ALL_TOOLS",
     "DOCKER_TOOLS",
     "LOKI_TOOLS",

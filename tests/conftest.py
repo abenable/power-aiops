@@ -96,13 +96,16 @@ def use_fake_llm(monkeypatch, llm):
 
 @pytest.fixture(autouse=True)
 def tmp_database(tmp_path, monkeypatch):
-    """Point the repository and the conversation checkpointer at a temp file."""
+    """Point the repository, the audit log, the policy and the checkpointer at temp files."""
     import agent.watchlist.repository as repo
-    from agent import memory
+    from agent import memory, policy
     from agent import agent as agent_mod
 
     test_path = tmp_path / "agent.db"
     monkeypatch.setattr(repo, "DB_PATH", test_path)
+    monkeypatch.setattr(policy, "DB_PATH", test_path)
+    # No policy file: observe-only, whatever the checkout's policy.toml says.
+    monkeypatch.setattr(policy, "POLICY_PATH", tmp_path / "policy.toml")
     monkeypatch.setattr(memory, "MEMORY_DB_PATH", tmp_path / "memory.db")
     monkeypatch.setattr(memory, "_CHECKPOINTER", InMemorySaver())
     monkeypatch.setattr(agent_mod, "_AGENT", None)
