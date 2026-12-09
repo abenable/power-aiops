@@ -9,7 +9,7 @@ import { listNodes } from '@/server/functions'
 
 export const Route = createFileRoute('/nodes')({
   loader: () => listNodes(),
-  head: () => ({ meta: [{ title: 'Nodes · Oracle' }] }),
+  head: () => ({ meta: [{ title: 'Nodes · power-aiops' }] }),
   component: Nodes,
 })
 

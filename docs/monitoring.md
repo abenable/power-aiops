@@ -72,7 +72,7 @@ Watched containers are always in monitoring scope whatever `DOCKER_NAME_FILTER`
 says, which is the point of the list. `/unwatch` removes, `/watchlist` shows.
 
 Names are stored as their real Docker names; lookups are separator-agnostic, so
-`/unwatch agent_api` removes `marconi-agent-api`.
+`/unwatch aiops_api` removes `power-aiops-api`.
 
 ## The event log
 
@@ -94,8 +94,8 @@ The weekly one also posts on `WEEKLY_REPORT_WEEKDAY`. It covers
 counts and total downtime:
 
 ```
-- `marconi-agent-loki` — down 3×, total 2h45m
-- `marconi-agent-api` — down 1×, total 18m, still down
+- `loki` — down 3×, total 2h45m
+- `power-aiops-api` — down 1×, total 18m, still down
 ```
 
 An outage with no matching recovery counts as still down, measured to now.

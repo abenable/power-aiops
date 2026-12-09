@@ -40,10 +40,10 @@ def test_daily_reports_no_changes_when_nothing_happened(quiet_infra):
 
 
 def test_daily_lists_transitions_from_the_last_day(quiet_infra):
-    record_event("marconi-agent-api", "container", "down")
-    record_event("marconi-agent-api", "container", "up")
+    record_event("lab-agent-api", "container", "down")
+    record_event("lab-agent-api", "container", "up")
     body = asyncio.run(digest.build_daily())
-    assert body.count("`marconi-agent-api`") == 2
+    assert body.count("`lab-agent-api`") == 2
     assert "down" in body and "up" in body
 
 
@@ -77,8 +77,8 @@ def test_weekly_counts_an_unclosed_outage_as_still_down():
 
 def test_weekly_asks_the_agent_about_a_flapping_target(quiet_infra, monkeypatch):
     for _ in range(digest._FLAP_THRESHOLD):
-        record_event("marconi-agent-api", "container", "down")
-        record_event("marconi-agent-api", "container", "up")
+        record_event("lab-agent-api", "container", "down")
+        record_event("lab-agent-api", "container", "up")
 
     asked: list[str] = []
 
@@ -91,11 +91,11 @@ def test_weekly_asks_the_agent_about_a_flapping_target(quiet_infra, monkeypatch)
 
     assert "**Why**" in body
     assert "It runs out of memory." in body
-    assert "marconi-agent-api" in asked[0]
+    assert "lab-agent-api" in asked[0]
 
 
 def test_weekly_skips_the_narrative_when_nothing_flapped(quiet_infra):
-    record_event("marconi-agent-api", "container", "down")
+    record_event("lab-agent-api", "container", "down")
     body = asyncio.run(digest.build_weekly())
     assert "**Why**" not in body
     assert "down 1×" in body

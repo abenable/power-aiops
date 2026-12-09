@@ -38,7 +38,7 @@ services:
     depends_on:
       setup: {condition: service_healthy}
     # /scenario holds the task's policy.toml (POLICY_FILE); the agent has no file tools.
-    volumes: ["/tmp/oracle-uv-cache:/root/.cache/uv", "./scenario:/scenario:ro"]
+    volumes: ["/tmp/power-aiops-uv-cache:/root/.cache/uv", "./scenario:/scenario:ro"]
 
 networks:
   # Pull-through cache, see docs/evaluation-plan.md (Image pulls).

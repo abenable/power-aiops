@@ -31,7 +31,7 @@ export const Route = createFileRoute('/conversations')({
   search: { middlewares: [stripSearchParams({ source: 'all', page: 1 })] },
   loaderDeps: ({ search: { q, source, page } }) => ({ q, source, page }),
   loader: ({ deps }) => listThreads({ data: deps }),
-  head: () => ({ meta: [{ title: 'Oracle · Conversations' }] }),
+  head: () => ({ meta: [{ title: 'power-aiops · Conversations' }] }),
   component: Conversations,
 })
 

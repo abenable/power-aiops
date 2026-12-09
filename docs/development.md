@@ -6,7 +6,7 @@
 uv sync                    # includes the dev group (pytest)
 cp .env.example .env
 uv run pytest              # 107 tests, ~5s
-uv run agent bot
+uv run power-aiops bot
 ```
 
 Python 3.13+. Packaging is setuptools with `package-dir = {"" = "src"}`; the

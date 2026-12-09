@@ -30,7 +30,7 @@ export const Route = createFileRoute('/transcripts/$threadId')({
     if (!thread) throw notFound()
     return thread.messages
   },
-  head: () => ({ meta: [{ title: 'Oracle · Transcript' }] }),
+  head: () => ({ meta: [{ title: 'power-aiops · Transcript' }] }),
   component: Transcript,
 })
 

@@ -84,7 +84,7 @@ def discordify(text: str) -> str:
 
 _CLEAN_PROMPT = ChatPromptTemplate.from_messages(
     [
-        ("system", "You are Oracle, a terse infrastructure-operations assistant."),
+        ("system", "You are power-aiops, a terse infrastructure-operations assistant."),
         (
             "user",
             (

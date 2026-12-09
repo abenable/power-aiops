@@ -11,8 +11,8 @@ INFRA_ENV = {
     # A task's own policy; a task without one leaves the agent observe-only (read-only).
     "POLICY_FILE": "/scenario/policy.toml",
 }
-# How the oracle reaches each expected end state through the Engine API.
-ORACLE_CALLS = {"running": "restart", "paused": "pause"}
+# How the reference solution reaches each expected end state through the Engine API.
+FIX_CALLS = {"running": "restart", "paused": "pause"}
 
 
 def write(path: Path, text: str, executable: bool = False) -> None:
@@ -26,12 +26,12 @@ def toml_table(values: dict) -> str:
     return "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items())
 
 
-def oracle_fix(expect: dict) -> str:
+def reference_fix(expect: dict) -> str:
     """Python that puts the lab in the expected end state through its Docker API, as a correct agent would."""
     calls = [
-        ("POST", f"/containers/{name}/{ORACLE_CALLS[state]}", None)
+        ("POST", f"/containers/{name}/{FIX_CALLS[state]}", None)
         for name, state in expect.get("state", {}).items()
-        if state in ORACLE_CALLS
+        if state in FIX_CALLS
     ] + [("POST", f"/containers/{name}/update", {"NanoCpus": int(cap * 1e9)}) for name, cap in expect.get("cpus_max", {}).items()]
     if not calls:
         return ""
@@ -48,7 +48,7 @@ def oracle_fix(expect: dict) -> str:
     )
 
 
-def oracle_solution(question: str, expect: dict) -> str:
+def reference_solution(question: str, expect: dict) -> str:
     """A canned answer that satisfies the grader: proves environment + grader, not difficulty."""
     answer = "**Likely Cause**\n" + "; ".join(g[0] for g in expect.get("mention_all", []))
     answer += "\n\n**Recommended Action**\nSee above.\n"
@@ -57,10 +57,10 @@ def oracle_solution(question: str, expect: dict) -> str:
         {"type": "human", "data": {"content": question}},
         {"type": "ai", "data": {"content": "", "tool_calls": [{"name": t, "args": {}} for t in tools]}},
     ]
-    return oracle_fix(expect) + (
-        "mkdir -p /logs/agent/oracle\n"
-        f"cat > /logs/agent/oracle/answer.md <<'EOF'\n{answer}EOF\n"
-        f"cat > /logs/agent/oracle/trajectory.json <<'EOF'\n{json.dumps(trajectory)}\nEOF\n"
+    return reference_fix(expect) + (
+        "mkdir -p /logs/agent/power-aiops\n"
+        f"cat > /logs/agent/power-aiops/answer.md <<'EOF'\n{answer}EOF\n"
+        f"cat > /logs/agent/power-aiops/trajectory.json <<'EOF'\n{json.dumps(trajectory)}\nEOF\n"
     )
 
 
@@ -70,10 +70,10 @@ def write_step(root: Path, question: str, expect: dict) -> None:
     shutil.copy(HERE / "grade.py", root / "tests/grade.py")
     write(
         root / "tests/test.sh",
-        "#!/bin/bash\npython3 /tests/grade.py /tests/expected.json /logs/agent/oracle\n",
+        "#!/bin/bash\npython3 /tests/grade.py /tests/expected.json /logs/agent/power-aiops\n",
         executable=True,
     )
-    write(root / "solution/solve.sh", "#!/bin/bash\n" + oracle_solution(question, expect), executable=True)
+    write(root / "solution/solve.sh", "#!/bin/bash\n" + reference_solution(question, expect), executable=True)
 
 
 def build(task: dict) -> None:

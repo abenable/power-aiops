@@ -27,7 +27,7 @@ agent/bot/digest.py    daily/weekly reports ──────────> #rep
                        status snapshot every 2h ──────> #status-updates
 ```
 
-A second entry point, `agent api`, serves the same workflows over HTTP; see
+A second entry point, `power-aiops api`, serves the same workflows over HTTP; see
 [api.md](api.md). Compose runs it alongside the bot, bound to loopback. The
 bot and the API import the same loop, tool layer, and stores rather than talking
 to each other, so neither is a client of the other and there is still one
@@ -42,7 +42,7 @@ and cached.
 create_agent(
     model=init_chat_model(settings.model_id, timeout=_LLM_TIMEOUT),   # 30s
     tools=[_TOOLS_BY_NAME[t.name] for t in configured_tools()],
-    system_prompt=_SYSTEM_PROMPT,            # the Oracle persona
+    system_prompt=_SYSTEM_PROMPT,            # the power-aiops persona
     middleware=[
         ModelRetryMiddleware(max_retries=2),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_steps, exit_behavior="end"),
@@ -139,8 +139,8 @@ names. `list_services` returns real container names; `list_metric_names` and
 `get_label_values` return what Prometheus actually holds;
 `get_loki_label_values` returns Loki's labels, which are not Prometheus's.
 
-**Name matching is separator-agnostic** (`agent/normalize.py`): `agent_api`,
-`agent-api`, and `AGENT.API` all resolve to `marconi-agent-api`. An exact match
+**Name matching is separator-agnostic** (`agent/normalize.py`): `aiops_api`,
+`aiops-api`, and `AIOPS.API` all resolve to `power-aiops-api`. An exact match
 always beats a substring, and an ambiguous partial raises `AmbiguousName` so
 the tool reports the candidates rather than guessing.
 

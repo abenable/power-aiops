@@ -9,17 +9,17 @@ from agent.tools.docker import docker_logs, docker_status
 def _fake_container():
     return {
         "Id": "abc123",
-        "Names": ["/marconi-agent-api"],
+        "Names": ["/lab-agent-api"],
         "State": "running",
         "Status": "Up 5 minutes",
-        "Image": "marconi/agent:latest",
+        "Image": "lab/agent:latest",
     }
 
 
 def test_docker_status_returns_state():
     with patch("agent.tools.docker.find_container", new=AsyncMock(return_value=_fake_container())):
         out = asyncio.run(docker_status.ainvoke({"container": "agent_api"}))
-    assert "marconi-agent-api" in out
+    assert "lab-agent-api" in out
     assert "running" in out
     assert "Up 5 minutes" in out
 

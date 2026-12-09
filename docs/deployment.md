@@ -8,13 +8,14 @@ docker compose up -d
 docker compose logs -f bot
 ```
 
-Two services come up from one image, `marconi-agent:latest`, built from the
-local `Dockerfile`:
+Three containers come up. `bot` and `api` share one image, `power-aiops:latest`,
+built from the local `Dockerfile`; `web` is built from `web/`:
 
 | Service | Container | Runs |
 |---|---|---|
-| `bot` | `marconi-agent-bot` | The Discord bot: `python -m agent bot` |
-| `api` | `marconi-agent-api` | The HTTP API: `python -m agent api`, see [api.md](api.md) |
+| `bot` | `power-aiops-bot` | The Discord bot: `python -m agent bot` |
+| `api` | `power-aiops-api` | The HTTP API: `python -m agent api`, see [api.md](api.md) |
+| `web` | `power-aiops` | The web chat, on `WEB_HOST:WEB_PORT` (default `127.0.0.1:3000`) |
 
 The API binds `127.0.0.1` unless `API_HOST` is set, because host networking
 would otherwise expose it on every interface. It has a Compose healthcheck

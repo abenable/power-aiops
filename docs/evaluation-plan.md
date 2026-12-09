@@ -1,9 +1,9 @@
-# Evaluation: a Harbor dataset for the Oracle agent
+# Evaluation: a Harbor dataset for power-aiops
 
 This is how the agent (system prompt, tools, middleware, memory, and the model
 behind them) is evaluated with
 [Harbor](https://github.com/harbor-framework/harbor). No public dataset fits:
-every SRE benchmark targets Kubernetes microservices, while Oracle answers
+every SRE benchmark targets Kubernetes microservices, while power-aiops answers
 questions about plain Docker containers through the Docker Engine API,
 Prometheus, and Loki. So the dataset is built here, in `eval/`.
 
@@ -11,7 +11,7 @@ One command per configuration:
 
 ```bash
 python eval/build_tasks.py
-PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.oracle_agent:OracleAgent \
+PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:AIOpsAgent \
   -m openai/marconi-llm -k 3 -n 3 --job-name marconi-llm
 python eval/analyze.py jobs/marconi-llm
 ```
@@ -87,14 +87,14 @@ harbor run
        │       lab-prometheus, lab-loki, lab-alloy, lab-cadvisor
        ├─ setup     docker:cli. Starts the lab in dind, injects the fault, waits,
        │            then reports healthy. main waits for it.
-       └─ main      Harbor's agent container. The adapter installs Oracle here and runs
+       └─ main      Harbor's agent container. The adapter installs power-aiops here and runs
                     investigate(question) with
                     DOCKER_HOST=tcp://dind:2375, PROMETHEUS_URL=http://dind:9090,
                     LOKI_URL=http://dind:3100
   └─ verifier (in main): tests/grade.py reads the answer + trajectory → reward.json
 ```
 
-Why Docker-in-Docker: Oracle's Docker tools list every container the daemon
+Why Docker-in-Docker: the agent's Docker tools list every container the daemon
 knows. Mounting the host socket would show the host's real containers and
 every other concurrent trial, so `list_services` would be wrong by
 construction. A private daemon per trial gives the agent exactly the lab it is
@@ -120,8 +120,8 @@ eval/
       prometheus/{Dockerfile,prometheus.yml}
       alloy/{Dockerfile,config.alloy}
   harbor/
-    oracle_agent.py         Harbor adapter (runs on the host); also NullAgent
-    run_oracle.py           in-container runner (runs in main)
+    power_aiops_agent.py    Harbor adapter (runs on the host); also NullAgent
+    run_agent.py            in-container runner (runs in main)
   grade.py                  deterministic grader (copied into each task's tests/)
   scenarios.toml            the dataset spec: one entry per task
   build_tasks.py            scenarios.toml → eval/tasks/<id>/
@@ -154,12 +154,12 @@ uv tool install harbor
 python eval/build_tasks.py
 harbor run -p eval/tasks/oom-api-exited -a oracle                  # environment + grader
 PYTHONPATH=. harbor run -p eval/tasks/oom-api-exited \
-  -a eval.harbor.oracle_agent:OracleAgent -m openai/marconi-llm    # the real agent
+  -a eval.harbor.power_aiops_agent:AIOpsAgent -m openai/marconi-llm    # the real agent
 harbor run -p eval/tasks/memory-why -a oracle                      # multi-step
 ```
 
-Look in the job directory for `agent/oracle/answer.md`,
-`agent/oracle/trajectory.json`, and `verifier/reward.json`.
+Look in the job directory for `agent/power-aiops/answer.md`,
+`agent/power-aiops/trajectory.json`, and `verifier/reward.json`.
 
 ---
 
@@ -209,8 +209,8 @@ docker exec labcheck-setup-1 docker ps -a            # lab-api: Exited (137)
 DIND=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' labcheck-dind-1)
 cd ../../../.. && echo "lab-api is down. What happened?" | \
   DOCKER_HOST=tcp://$DIND:2375 PROMETHEUS_URL=http://$DIND:9090 LOKI_URL=http://$DIND:3100 \
-  MONITORED_ENDPOINTS= DATABASE_URL=sqlite:////tmp/labcheck/agent.db ORACLE_OUT=/tmp/labcheck \
-  PYTHONPATH=src .venv/bin/python eval/harbor/run_oracle.py
+  MONITORED_ENDPOINTS= DATABASE_URL=sqlite:////tmp/labcheck/agent.db AGENT_OUT=/tmp/labcheck \
+  PYTHONPATH=src .venv/bin/python eval/harbor/run_agent.py
 docker compose -p labcheck down -v
 ```
 
@@ -238,7 +238,7 @@ including image pulls inside `dind`, against that timeout. A cold start pulls
 about 600 MB into each trial's `dind`; on a slow line that is the longest part
 of a trial (see the mirror in Step 8).
 
-`main` bind-mounts the host's `/tmp/oracle-uv-cache` at `/root/.cache/uv`, so
+`main` bind-mounts the host's `/tmp/power-aiops-uv-cache` at `/root/.cache/uv`, so
 the agent's Python dependencies download once and later trials install from
 the cache. It is a bind mount rather than a named volume because Harbor tears
 each trial down with `docker compose down --volumes`, which would delete a
@@ -248,16 +248,16 @@ named volume after every trial.
 
 ## Step 3: the agent adapter
 
-`eval/harbor/oracle_agent.py` defines `OracleAgent(BaseInstalledAgent)`:
+`eval/harbor/power_aiops_agent.py` defines `AIOpsAgent(BaseInstalledAgent)`:
 
 - `install()` uploads `pyproject.toml`, `uv.lock`, `README.md`, `src/`, and
-  `eval/harbor/` to `/opt/oracle` and runs `uv sync --frozen --no-dev`. It gets
+  `eval/harbor/` to `/opt/power-aiops` and runs `uv sync --frozen --no-dev`. It gets
   Harbor's 360 s agent setup timeout; on a slow line pass
   `--agent-setup-timeout-multiplier 3` (and
   `--environment-build-timeout-multiplier 2` for slow image pulls).
-- `run()` pipes the instruction into `eval/harbor/run_oracle.py`, which calls
+- `run()` pipes the instruction into `eval/harbor/run_agent.py`, which calls
   the production `investigate()`, then reads the thread's checkpoint and writes
-  `/logs/agent/oracle/answer.md` and `trajectory.json`.
+  `/logs/agent/power-aiops/answer.md` and `trajectory.json`.
 - `-m provider/model` sets `LLM_PROVIDER` (`google`/`gemini` → google,
   anything else → openai) and `LLM_MODEL`.
 - `LLM_BASE_URL`, `LLM_API_KEY`, `GEMINI_API_KEY`, and `LLM_SUMMARIZER_MODEL`
@@ -265,7 +265,7 @@ named volume after every trial.
   credentials never enter the task files.
 - `--ak max_tool_steps=N` sets `MAX_TOOL_STEPS`; `--ak investigation_timeout=N`
   replaces the 60 s ceiling for that run only.
-- Memory lives in `/tmp/oracle/memory.db` with a fixed thread id, so step 2 of
+- Memory lives in `/tmp/power-aiops/memory.db` with a fixed thread id, so step 2 of
   a multi-step task continues step 1's conversation.
 
 `NullAgent` in the same file answers "I am not sure." without looking, for the
@@ -291,7 +291,7 @@ human message.
 
 - `state` and `cpus_max` (mitigation tasks) are checked against the lab's
   Docker at `DOCKER_HOST` when the run is over, giving `mitigated`.
-- `audit.json`, which `run_oracle.py` writes beside the answer, gives the
+- `audit.json`, which `run_agent.py` writes beside the answer, gives the
   action counts. A task whose policy lets the agent act has `can_act`, so the
   four actions count as bound tools for `valid_tools`; elsewhere a call to one
   is an invented tool.
@@ -312,7 +312,7 @@ judge is an optional second opinion, not the primary score (see Step 9).
 `eval/scenarios.toml` is the dataset. `python eval/build_tasks.py` rebuilds
 `eval/tasks/` from it exactly (49 task directories, each with a copy of
 `eval/env/`, the scenario files, `task.toml`, `instruction.md`, `tests/`, and
-an oracle `solution/`).
+a reference `solution/`).
 
 ```toml
 [[task]]
@@ -342,7 +342,7 @@ Other keys: `inject` (a shell command run in `setup` after the baseline),
 `[[task.step]]` entries (each with `question` and `[task.step.expect]`) in
 place of `question`/`expect` for multi-step tasks.
 
-The oracle solution writes a canned answer from the first phrase of each
+The reference solution writes a canned answer from the first phrase of each
 `mention_all` group and one call to the first `tools_any` tool, so
 `-a oracle` proves the environment and grader, not difficulty.
 
@@ -432,7 +432,7 @@ are really bound, so `valid_tools` catches calls to the missing backend.
 These tasks give the agent its four actions. Each sets its own `policy`
 (written to `scenario/policy.toml` and read through `POLICY_FILE`); every other
 task has none, so the agent there is observe-only and `restart-request` covers
-observe mode. The oracle solution makes the fix through the lab's Docker API.
+observe mode. The reference solution makes the fix through the lab's Docker API.
 
 | id | Question | Setup and policy | Correct when |
 |---|---|---|---|
@@ -489,7 +489,7 @@ A benchmark is only as good as its worst task. Run these four checks in order.
 | Check | Command | Must be |
 |---|---|---|
 | Environment and grader work | `harbor run -p eval/tasks -a oracle -n 4` | `correct` = 1.0 on every task |
-| Tasks can't be passed without looking | `PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.oracle_agent:NullAgent` | `correct` = 0 on every task; tighten any that passes |
+| Tasks can't be passed without looking | `PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:NullAgent` | `correct` = 0 on every task; tighten any that passes |
 | Faults really happen | Open a trial's `setup` logs, or run the scenario by hand (Step 1) | The fault is visible through the agent's own tools |
 | Grader agrees with a human | Run the agent once (`-k 1`), then read 10 answers per category and mark them yourself | Disagreements lead to changes in the `mention_*` rules, then **re-freeze** |
 
@@ -506,19 +506,19 @@ export LLM_BASE_URL=http://100.64.0.7:4000/v1 LLM_API_KEY=...   # openai-compati
 export GEMINI_API_KEY=...                                       # google provider
 
 # 1. Primary: the deployed configuration
-PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.oracle_agent:OracleAgent \
+PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:AIOpsAgent \
   -m openai/marconi-llm -k 3 -n 3 --job-name marconi-llm
 
 # 2. Model comparison: same agent, different model
-PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.oracle_agent:OracleAgent \
+PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:AIOpsAgent \
   -m google/gemma-4-31b-it -k 3 -n 3 --job-name gemma-4-31b
 
 # 3. Ablation: run ceiling (separates "too slow" from "cannot solve")
-PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.oracle_agent:OracleAgent \
+PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:AIOpsAgent \
   -m google/gemma-4-31b-it --ak investigation_timeout=180 -k 3 -n 3 --job-name gemma-4-31b-t180
 
 # 4. Ablation: tool budget
-PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.oracle_agent:OracleAgent \
+PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:AIOpsAgent \
   -m openai/marconi-llm --ak max_tool_steps=10 -k 3 -n 3 --job-name marconi-llm-budget10
 ```
 
@@ -577,7 +577,7 @@ whether the job directory holds per-step files or one per trial, and adjust
 
 1. **Setup.** Lab topology (Section 2 diagram), task counts per category,
    grader rules, frozen dataset version, image tags.
-2. **Validation.** Oracle 100%, null-agent results, grader–human agreement.
+2. **Validation.** Reference solution 100%, null-agent results, grader–human agreement.
 3. **Results.** The `analyze.py` table for each configuration, plus
    consistency.
 4. **Failure analysis.** Read every failed trial in one configuration and label
@@ -608,13 +608,13 @@ whether the job directory holds per-step files or one per trial, and adjust
 
 - [x] Step 1: lab runs in `dind`; metrics, cAdvisor, and Loki labels visible; every fault reproduced by hand
 - [x] Step 2: task environment starts `dind` + `setup` + a stand-in `main` locally
-- [x] Step 3: `run_oracle.py` answers against the lab and writes `answer.md` + `trajectory.json`
+- [x] Step 3: `run_agent.py` answers against the lab and writes `answer.md` + `trajectory.json`
 - [x] Step 4: `grade.py` + `tests/test_grade.py` pass; a real answer grades 1/1/1/1
 - [x] Step 5: `build_tasks.py` generates all 43 tasks
 - [x] Step 6: all 43 scenarios written
 - [ ] Step 0: Harbor installed; `-a oracle` and the real agent pass on `oom-api-exited`; `memory-why` keeps memory across steps
 - [x] Step 6: 6 mitigation scenarios added (49 in all), with per-task policies, end-state checks and audit counts
 - [ ] Step 6: dataset v1 tagged
-- [ ] Step 7: oracle 100%, null agent 0%, faults verified, grader audited, re-frozen
+- [ ] Step 7: reference solution 100%, null agent 0%, faults verified, grader audited, re-frozen
 - [ ] Step 8: primary run and model comparison complete
 - [ ] Step 9: tables, failure labels, write-up

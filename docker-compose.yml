@@ -1,7 +1,7 @@
 services:
   bot:
-    container_name: marconi-agent-bot
-    image: marconi-agent:latest
+    container_name: power-aiops-bot
+    image: power-aiops:latest
     build: .
     env_file: .env
     network_mode: host
@@ -16,8 +16,8 @@ services:
     restart: unless-stopped
 
   api:
-    container_name: marconi-agent-api
-    image: marconi-agent:latest
+    container_name: power-aiops-api
+    image: power-aiops:latest
     build: .
     env_file: .env
     network_mode: host
@@ -46,7 +46,7 @@ services:
       retries: 3
 
   web:
-    container_name: marconi-agent-web
+    container_name: power-aiops
     build: ./web
     network_mode: host
     environment:

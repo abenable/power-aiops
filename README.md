@@ -1,4 +1,4 @@
-# Marconi Infrastructure Operations Agent
+# power-aiops: the Power-Aware AIOps Agent
 
 A Discord bot that answers questions about the Marconi lab's Docker services by
 actually looking. It reads container state, logs, and metrics, then says what
@@ -9,14 +9,14 @@ the logs, query Prometheus, and answer with evidence. It also watches the
 services on its own and posts an alert when one stops.
 
 ```
-you   > @oracle why did the api container restart?
-oracle> tool call: list_services()
-        tool call: docker_status(container="marconi-agent-api")
-        tool call: query_loki_range(logql='{container="marconi-agent-api"}', minutes=30)
+you         > @power-aiops why did the api container restart?
+power-aiops > tool call: list_services()
+              tool call: docker_status(container="power-aiops-api")
+              tool call: query_loki_range(logql='{container="power-aiops-api"}', minutes=30)
 
-        **What happened** — `marconi-agent-api` restarted 12 minutes ago...
-        **Likely cause** — OOM: the log shows `MemoryError` immediately before exit.
-        **Next steps** — raise the container memory limit, or cap the batch size.
+              **What happened** — `power-aiops-api` restarted 12 minutes ago...
+              **Likely cause** — OOM: the log shows `MemoryError` immediately before exit.
+              **Next steps** — raise the container memory limit, or cap the batch size.
 ```
 
 ## Quick start
@@ -30,7 +30,7 @@ Or without Docker:
 
 ```bash
 uv sync
-uv run agent bot
+uv run power-aiops bot
 ```
 
 Compose builds one image and runs two services from it: the bot, and the HTTP
@@ -60,7 +60,7 @@ stops, an endpoint stops answering, or a configured PromQL rule starts firing; a
 status snapshot posts every two hours; and a scheduled digest posts daily and
 weekly summaries.
 
-`agent api` serves the same workflows over HTTP for anything that is not Discord
+`power-aiops api` serves the same workflows over HTTP for anything that is not Discord
 — see [docs/api.md](docs/api.md).
 
 ## Read-only unless the policy says otherwise

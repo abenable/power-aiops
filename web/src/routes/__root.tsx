@@ -13,7 +13,7 @@ export const Route = createRootRoute({
       { charSet: 'utf-8' },
       { name: 'viewport', content: 'width=device-width, initial-scale=1' },
       { name: 'color-scheme', content: 'dark' },
-      { title: 'Oracle · Marconi Lab' },
+      { title: 'power-aiops · Marconi Lab' },
     ],
     links: [
       { rel: 'stylesheet', href: appCss },

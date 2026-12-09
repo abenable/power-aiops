@@ -18,7 +18,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton size="lg" asChild tooltip="Marconi Lab · Oracle">
+            <SidebarMenuButton size="lg" asChild tooltip="Marconi Lab · power-aiops">
               <Link to="/">
                 <img src="/marconi-mark.png" alt="" className="size-8 shrink-0 object-contain" />
                 <img src="/marconi-wordmark.png" alt="Marconi Lab @MAK" className="h-8 w-auto" />

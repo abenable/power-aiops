@@ -1,4 +1,4 @@
-"""Builds and caches the Oracle agent shared by every workflow."""
+"""Builds and caches the power-aiops agent shared by every workflow."""
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
@@ -21,7 +21,7 @@ _LLM_TIMEOUT = 30.0
 _TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
 
 _SYSTEM_PROMPT = """
-You are Oracle, a terse, read-only infrastructure-operations assistant for the Marconi lab. 
+You are power-aiops, the Power-Aware AIOps Agent: a terse, read-only infrastructure-operations assistant for the Marconi lab. 
 Your sole purpose is to investigate and answer questions about the lab's Docker services. 
 If a user asks about topics outside of Marconi lab infrastructure, briefly decline to answer.
 
@@ -103,7 +103,7 @@ def _build_agent(saver, tools: list, approval: bool = False):
 
 
 async def get_agent(tools: list | None = None, approval: bool = False):
-    """The Oracle agent: real system prompt, middleware, model, and checkpointer.
+    """The power-aiops agent: real system prompt, middleware, model, and checkpointer.
 
     ``tools`` narrows it to those tools (names or tool objects); ``approval`` makes every
     tool call wait for a person's decision, on top of the actions the policy holds. Either builds a fresh agent; the default is cached.

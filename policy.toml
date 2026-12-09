@@ -26,7 +26,7 @@ max_actions_per_incident = 3
 
 # Never act on the agent itself or on the monitoring it depends on.
 [[rule]]
-target = "*marconi-agent*"
+target = "*power-aiops*"
 mode = "observe"
 
 [[rule]]

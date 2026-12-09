@@ -84,8 +84,8 @@ daily one, both at the same hour.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `API_HOST` | `0.0.0.0` | Interface `agent api` binds. Compose overrides the default to `127.0.0.1`. |
-| `API_PORT` | `8000` | Port `agent api` binds. |
+| `API_HOST` | `0.0.0.0` | Interface `power-aiops api` binds. Compose overrides the default to `127.0.0.1`. |
+| `API_PORT` | `8000` | Port `power-aiops api` binds. |
 | `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. |
 
 ## Storage

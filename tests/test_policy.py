@@ -60,10 +60,10 @@ def test_the_operators_mode_caps_every_rule():
 
 def test_the_first_matching_rule_wins_and_targets_are_patterns():
     p = Policy("self-heal", 3, (
-        Rule("*", "*marconi-agent*", "observe"),
+        Rule("*", "*power-aiops*", "observe"),
         Rule("restart_container", "pi1/*", "self-heal"),
     ))
-    assert decide(p, "restart_container", "ctl/marconi-agent-api")[0] == "refuse"
+    assert decide(p, "restart_container", "ctl/power-aiops-api")[0] == "refuse"
     assert decide(p, "restart_container", "pi1/lab-api")[0] == "run"
     assert decide(p, "restart_container", "pi2/lab-api")[0] == "ask"  # no rule names it there
 
@@ -78,7 +78,7 @@ def test_the_shipped_policy_is_observe_only_and_protects_the_agent():
     shipped = parse_policy((Path(__file__).parents[1] / "policy.toml").read_text())
     assert shipped.mode == "observe"
     raised = Policy("self-heal", shipped.max_actions_per_incident, shipped.rules)
-    for target in ("ctl/marconi-agent-api", "ctl/prometheus", "loki", "ctl/grafana"):
+    for target in ("ctl/power-aiops-api", "ctl/prometheus", "loki", "ctl/grafana"):
         assert decide(raised, "pause_container", target)[0] == "refuse", target
 
 
@@ -204,8 +204,8 @@ def test_raising_the_mode_does_not_run_an_action_the_operator_rejected(monkeypat
 
 
 def test_a_protected_target_is_refused_without_asking(monkeypatch):
-    _set_policy('mode = "self-heal"\n[[rule]]\ntarget = "*marconi-agent*"\nmode = "observe"\n')
-    ran = _agent_asks_for(monkeypatch, _call("ctl/marconi-agent-api"))
+    _set_policy('mode = "self-heal"\n[[rule]]\ntarget = "*power-aiops*"\nmode = "observe"\n')
+    ran = _agent_asks_for(monkeypatch, _call("ctl/power-aiops-api"))
     events = _events("restart yourself", "self")
     assert "approval_required" not in dict(events)
     assert ran == [] and _audit("self") == ["refused"]

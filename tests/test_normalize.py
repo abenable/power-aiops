@@ -14,11 +14,11 @@ def test_normalize_collapses_separators():
     assert normalize("agent-api") == "agentapi"
     assert normalize("agent api") == "agentapi"
     assert normalize("AGENT.API") == "agentapi"
-    assert normalize("marconi-agent-api") == "marconiagentapi"
+    assert normalize("lab-agent-api") == "labagentapi"
 
 
 def test_find_container_matches_across_separators():
-    fake = [{"Id": "x", "Names": ["/marconi-agent-api"], "State": "running"}]
+    fake = [{"Id": "x", "Names": ["/lab-agent-api"], "State": "running"}]
     with patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=fake)):
         result = asyncio.run(docker.find_container("agent_api"))
     assert result is not None
@@ -32,20 +32,20 @@ def test_find_container_returns_none_when_no_match():
 
 def test_find_container_rejects_an_ambiguous_partial_name():
     fake = [
-        {"Id": "b", "Names": ["/marconi-api-gateway"], "State": "running"},
-        {"Id": "a", "Names": ["/marconi-agent-api"], "State": "running"},
+        {"Id": "b", "Names": ["/lab-api-gateway"], "State": "running"},
+        {"Id": "a", "Names": ["/lab-agent-api"], "State": "running"},
     ]
     with (
         patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=fake)),
         pytest.raises(AmbiguousName) as caught,
     ):
         asyncio.run(docker.find_container("api"))
-    assert caught.value.matches == ["marconi-agent-api", "marconi-api-gateway"]
+    assert caught.value.matches == ["lab-agent-api", "lab-api-gateway"]
 
 
 def test_find_container_prefers_an_exact_name_over_a_substring():
     fake = [
-        {"Id": "long", "Names": ["/marconi-agent-api-worker"], "State": "running"},
+        {"Id": "long", "Names": ["/lab-agent-api-worker"], "State": "running"},
         {"Id": "exact", "Names": ["/agent_api"], "State": "running"},
     ]
     with patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=fake)):
@@ -55,13 +55,13 @@ def test_find_container_prefers_an_exact_name_over_a_substring():
 
 def test_docker_status_reports_ambiguity_instead_of_guessing():
     fake = [
-        {"Id": "a", "Names": ["/marconi-agent-api"], "State": "running"},
-        {"Id": "b", "Names": ["/marconi-api-gateway"], "State": "exited"},
+        {"Id": "a", "Names": ["/lab-agent-api"], "State": "running"},
+        {"Id": "b", "Names": ["/lab-api-gateway"], "State": "exited"},
     ]
     with patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=fake)):
         out = asyncio.run(docker.docker_status.ainvoke({"container": "api"}))
     assert "matches 2 containers" in out
-    assert "marconi-agent-api" in out and "marconi-api-gateway" in out
+    assert "lab-agent-api" in out and "lab-api-gateway" in out
 
 
 def test_watch_list_lookup_rejects_an_ambiguous_partial_name(tmp_database):
@@ -71,12 +71,12 @@ def test_watch_list_lookup_rejects_an_ambiguous_partial_name(tmp_database):
         remove_watched_container,
     )
 
-    add_watched_container("marconi-agent-api")
-    add_watched_container("marconi-api-gateway")
+    add_watched_container("lab-agent-api")
+    add_watched_container("lab-api-gateway")
 
     with pytest.raises(AmbiguousName) as caught:
         find_watched_container("api")
-    assert caught.value.matches == ["marconi-agent-api", "marconi-api-gateway"]
+    assert caught.value.matches == ["lab-agent-api", "lab-api-gateway"]
 
-    assert find_watched_container("gateway") == "marconi-api-gateway"
-    assert remove_watched_container("marconi-agent-api") is True
+    assert find_watched_container("gateway") == "lab-api-gateway"
+    assert remove_watched_container("lab-agent-api") is True

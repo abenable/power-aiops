@@ -1,12 +1,12 @@
 # The HTTP API
 
-`agent api` starts a FastAPI service over the same workflows the Discord bot
+`power-aiops api` starts a FastAPI service over the same workflows the Discord bot
 runs. It exists so the agent is reachable from something that is not Discord —
 a script, a dashboard, a CI job — without a second implementation of anything.
 
 ```bash
-agent api                      # binds API_HOST:API_PORT
-agent api --host 127.0.0.1 --port 8080
+power-aiops api                # binds API_HOST:API_PORT
+power-aiops api --host 127.0.0.1 --port 8080
 ```
 
 Interactive docs are at `/docs`, the schema at `/openapi.json`.

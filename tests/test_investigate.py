@@ -101,10 +101,10 @@ def test_report_uses_incident_template(monkeypatch):
     seen = []
     use_fake_llm(monkeypatch, RecordingLLM(seen, reply="**Summary** all healthy.", flat=True))
 
-    out = asyncio.run(report("marconi-agent-api"))
+    out = asyncio.run(report("lab-agent-api"))
 
     assert "healthy" in out
-    assert any("incident report" in s and "marconi-agent-api" in s for s in seen)
+    assert any("incident report" in s and "lab-agent-api" in s for s in seen)
 
 
 def test_thread_id_keeps_history_and_isolates_threads(monkeypatch):

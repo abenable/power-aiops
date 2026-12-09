@@ -185,7 +185,7 @@ function ChatMessage({ message, animating, onApprove }: { message: UIMessage; an
       <RoleAvatar role={message.role} />
       <Message from={message.role} className="min-w-0">
       <MessageContent>
-        <span className="sr-only">{message.role === 'user' ? 'You said:' : 'Oracle said:'}</span>
+        <span className="sr-only">{message.role === 'user' ? 'You said:' : 'power-aiops said:'}</span>
         {message.parts.map((part, i) => {
           if (part.type === 'text') {
             return message.role === 'user' ? (
@@ -241,7 +241,7 @@ function MessageInput({ pending }: { pending: boolean }) {
   const { textInput } = usePromptInputController()
   return (
     <PromptInputTextarea
-      aria-label="Message Oracle"
+      aria-label="Message power-aiops"
       placeholder={pending ? 'Approve or deny the pending tool calls first' : 'Ask about a container, or type / for commands'}
       maxLength={2000}
       onKeyDown={(e) => {
@@ -266,7 +266,7 @@ function Intro({ onPick }: { onPick: (text: string) => void }) {
           <SparklesIcon />
         </EmptyMedia>
         <EmptyTitle className="font-heading text-3xl tracking-tight">
-          <h2>Ask Oracle about the lab</h2>
+          <h2>Ask power-aiops about the lab</h2>
         </EmptyTitle>
         <EmptyDescription>
           It reads Docker, Prometheus, and Loki to answer, and never changes anything. Type <Kbd>/</Kbd> for commands.
@@ -292,7 +292,7 @@ function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPa
       <AlertDialogContent className="sm:max-w-lg">
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Allow Oracle to run {pending.length === 1 ? 'this tool' : `these ${pending.length} tools`}?
+            Allow power-aiops to run {pending.length === 1 ? 'this tool' : `these ${pending.length} tools`}?
           </AlertDialogTitle>
           <AlertDialogDescription>Nothing runs until you decide. You can also answer from the chat.</AlertDialogDescription>
         </AlertDialogHeader>
@@ -329,7 +329,7 @@ function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPa
 }
 
 const BACKENDS = { docker: 'Docker', nodes: 'Nodes', prometheus: 'Prometheus', loki: 'Loki', actions: 'Actions' } as const
-const TOOLS_KEY = 'oracle.tools'
+const TOOLS_KEY = 'power-aiops.tools'
 
 function initialTools(tools: Array<AgentTool>) {
   try {

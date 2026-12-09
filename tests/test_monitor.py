@@ -39,7 +39,7 @@ def test_poll_containers_alerts_on_filtered_container_stopping(monkeypatch):
     _use_settings(
         monkeypatch,
         docker_monitor=True,
-        docker_name_filter="marconi-",
+        docker_name_filter="lab-",
         discord_alert_channel_id=1,
         discord_status_channel_id=2,
     )
@@ -47,21 +47,21 @@ def test_poll_containers_alerts_on_filtered_container_stopping(monkeypatch):
     monitor._container_state.clear()
 
     bot = MagicMock()
-    running = [{"Names": ["/marconi-agent-prometheus"], "State": "running", "Status": "Up 1h"}]
+    running = [{"Names": ["/lab-agent-prometheus"], "State": "running", "Status": "Up 1h"}]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=running))
     monkeypatch.setattr(monitor.discord_alert, "send_alert", AsyncMock())
 
     asyncio.run(monitor._poll_containers(bot))
     monitor.discord_alert.send_alert.assert_not_awaited()
 
-    stopped = [{"Names": ["/marconi-agent-prometheus"], "State": "exited", "Status": "Exited"}]
+    stopped = [{"Names": ["/lab-agent-prometheus"], "State": "exited", "Status": "Exited"}]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=stopped))
     asyncio.run(monitor._poll_containers(bot))
     monitor.discord_alert.send_alert.assert_awaited_once()
     args, kwargs = monitor.discord_alert.send_alert.await_args
     assert args[0] == 1
     assert kwargs["severity"] == "critical"
-    assert "marconi-agent-prometheus" in args[1]
+    assert "lab-agent-prometheus" in args[1]
 
 
 def test_poll_containers_no_alert_on_first_poll_after_restart(monkeypatch):
@@ -70,7 +70,7 @@ def test_poll_containers_no_alert_on_first_poll_after_restart(monkeypatch):
     monkeypatch.setattr(monitor, "list_watched_containers", list)
     monitor._container_state.clear()
 
-    already_down = [{"Names": ["/marconi-agent-prometheus"], "State": "exited", "Status": "Exited"}]
+    already_down = [{"Names": ["/lab-agent-prometheus"], "State": "exited", "Status": "Exited"}]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=already_down))
     monkeypatch.setattr(monitor.discord_alert, "send_alert", AsyncMock())
 
@@ -81,15 +81,15 @@ def test_poll_containers_no_alert_on_first_poll_after_restart(monkeypatch):
 def test_poll_containers_recovery_alert_to_status_channel(monkeypatch):
     """A not-running -> running transition posts a recovery note to #status-updates."""
     _use_settings(
-        monkeypatch, docker_monitor=True, docker_name_filter="marconi-",
+        monkeypatch, docker_monitor=True, docker_name_filter="lab-",
         discord_alert_channel_id=1, discord_status_channel_id=2,
     )
     monkeypatch.setattr(monitor, "list_watched_containers", list)
     monitor._container_state.clear()
-    monitor._container_state["marconi-agent-api"] = "exited"
+    monitor._container_state["lab-agent-api"] = "exited"
 
     bot = MagicMock()
-    back_up = [{"Names": ["/marconi-agent-api"], "State": "running", "Status": "Up"}]
+    back_up = [{"Names": ["/lab-agent-api"], "State": "running", "Status": "Up"}]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=back_up))
     send_alert = AsyncMock()
     monkeypatch.setattr(monitor.discord_alert, "send_alert", send_alert)
@@ -99,7 +99,7 @@ def test_poll_containers_recovery_alert_to_status_channel(monkeypatch):
     args, kwargs = send_alert.await_args
     assert args[0] == 2
     assert kwargs["severity"] == "info"
-    assert "marconi-agent-api" in args[1]
+    assert "lab-agent-api" in args[1]
 
 
 def test_poll_containers_tracks_filtered_and_watched(monkeypatch):
@@ -107,7 +107,7 @@ def test_poll_containers_tracks_filtered_and_watched(monkeypatch):
     _use_settings(
         monkeypatch,
         docker_monitor=True,
-        docker_name_filter="marconi-",
+        docker_name_filter="lab-",
         discord_alert_channel_id=2,
         discord_status_channel_id=3,
     )
@@ -115,8 +115,8 @@ def test_poll_containers_tracks_filtered_and_watched(monkeypatch):
     monitor._container_state.clear()
 
     containers = [
-        {"Names": ["/marconi-agent-api"], "State": "running", "Status": "Up 1 hour"},
-        {"Names": ["/marconi-agent-db"], "State": "running", "Status": "Up 1 hour"},
+        {"Names": ["/lab-agent-api"], "State": "running", "Status": "Up 1 hour"},
+        {"Names": ["/lab-agent-db"], "State": "running", "Status": "Up 1 hour"},
         {"Names": ["/extra-app"], "State": "running", "Status": "Up 1 hour"},
         {"Names": ["/untracked-sidecar"], "State": "exited", "Status": "Exited"},
     ]
@@ -126,14 +126,14 @@ def test_poll_containers_tracks_filtered_and_watched(monkeypatch):
     asyncio.run(monitor._poll_containers(MagicMock()))
     assert "untracked-sidecar" not in monitor._container_state
     assert monitor._container_state == {
-        "marconi-agent-api": "running",
-        "marconi-agent-db": "running",
+        "lab-agent-api": "running",
+        "lab-agent-db": "running",
         "extra-app": "running",
     }
 
     stopped = [
-        {"Names": ["/marconi-agent-api"], "State": "exited", "Status": "Exited"},
-        {"Names": ["/marconi-agent-db"], "State": "running", "Status": "Up 1 hour"},
+        {"Names": ["/lab-agent-api"], "State": "exited", "Status": "Exited"},
+        {"Names": ["/lab-agent-db"], "State": "running", "Status": "Up 1 hour"},
         {"Names": ["/extra-app"], "State": "running", "Status": "Up 1 hour"},
     ]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=stopped))
@@ -141,7 +141,7 @@ def test_poll_containers_tracks_filtered_and_watched(monkeypatch):
     monkeypatch.setattr(monitor.discord_alert, "send_alert", send_alert)
     asyncio.run(monitor._poll_containers(MagicMock()))
     send_alert.assert_awaited_once()
-    assert "marconi-agent-api" in send_alert.await_args.args[1]
+    assert "lab-agent-api" in send_alert.await_args.args[1]
 
 
 def test_poll_containers_empty_filter_tracks_all(monkeypatch):
@@ -160,19 +160,19 @@ def test_poll_containers_empty_filter_tracks_all(monkeypatch):
 
 def test_poll_containers_prunes_out_of_scope_state(monkeypatch):
     _use_settings(
-        monkeypatch, docker_monitor=True, docker_name_filter="marconi-", discord_alert_channel_id=2
+        monkeypatch, docker_monitor=True, docker_name_filter="lab-", discord_alert_channel_id=2
     )
     monkeypatch.setattr(monitor, "list_watched_containers", list)
     monitor._container_state.clear()
-    monitor._container_state.update({"marconi-agent-api": "running", "old": "running"})
+    monitor._container_state.update({"lab-agent-api": "running", "old": "running"})
 
-    containers = [{"Names": ["/marconi-agent-api"], "State": "running", "Status": "Up 1 hour"}]
+    containers = [{"Names": ["/lab-agent-api"], "State": "running", "Status": "Up 1 hour"}]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=containers))
     monkeypatch.setattr(monitor.discord_alert, "send_alert", AsyncMock())
 
     asyncio.run(monitor._poll_containers(MagicMock()))
     assert "old" not in monitor._container_state
-    assert monitor._container_state == {"marconi-agent-api": "running"}
+    assert monitor._container_state == {"lab-agent-api": "running"}
 
 
 def test_poll_endpoints_alerts_on_down_then_recovery(monkeypatch):
@@ -269,17 +269,17 @@ def test_poll_containers_logs_transitions_but_not_the_baseline(monkeypatch):
     monitor._container_state.clear()
     since = datetime.now(UTC) - timedelta(minutes=1)
 
-    running = [{"Names": ["/marconi-agent-api"], "State": "running", "Status": "Up 1h"}]
+    running = [{"Names": ["/lab-agent-api"], "State": "running", "Status": "Up 1h"}]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=running))
     asyncio.run(monitor._poll_containers(MagicMock()))
     assert events_since(since) == []
 
-    stopped = [{"Names": ["/marconi-agent-api"], "State": "exited", "Status": "Exited"}]
+    stopped = [{"Names": ["/lab-agent-api"], "State": "exited", "Status": "Exited"}]
     monkeypatch.setattr(monitor.docker, "list_containers", AsyncMock(return_value=stopped))
     asyncio.run(monitor._poll_containers(MagicMock()))
 
     logged = events_since(since)
     assert [(e["target"], e["kind"], e["state"]) for e in logged] == [
-        ("marconi-agent-api", "container", "down")
+        ("lab-agent-api", "container", "down")
     ]
     monitor.discord_alert.send_alert.assert_not_awaited()

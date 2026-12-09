@@ -9,7 +9,7 @@ from agent import api
 from agent.watchlist.repository import add_watched_container, record_event
 
 CONTAINERS = [
-    {"Names": ["/marconi-agent-bot"], "State": "running", "Status": "Up 2 hours", "Image": "agent-bot"},
+    {"Names": ["/lab-agent-bot"], "State": "running", "Status": "Up 2 hours", "Image": "agent-bot"},
     {"Names": ["/loki"], "State": "exited", "Status": "Exited (1) 5m ago", "Image": "loki"},
 ]
 
@@ -34,12 +34,12 @@ def test_status_separates_up_from_down(client):
     body = client.get("/status").json()
     assert body["containers_down"] == ["loki"]
     assert body["endpoints_down"] == []
-    assert {c["name"] for c in body["containers"]} == {"marconi-agent-bot", "loki"}
+    assert {c["name"] for c in body["containers"]} == {"lab-agent-bot", "loki"}
 
 
 def test_services_lists_names_and_endpoints(client):
     body = client.get("/services").json()
-    assert set(body["containers"]) == {"marconi-agent-bot", "loki"}
+    assert set(body["containers"]) == {"lab-agent-bot", "loki"}
     assert body["endpoints"] == {"prom": "http://p/-/healthy"}
 
 
@@ -75,10 +75,10 @@ def test_events_window_is_bounded(client):
 
 
 def test_watchlist_add_then_remove(client):
-    assert client.post("/watchlist", json={"container": "marconi-agent-bot"}).status_code == 201
-    assert "marconi-agent-bot" in client.get("/watchlist").json()["containers"]
+    assert client.post("/watchlist", json={"container": "lab-agent-bot"}).status_code == 201
+    assert "lab-agent-bot" in client.get("/watchlist").json()["containers"]
     # separator-agnostic, the same rule the slash command uses
-    assert client.delete("/watchlist/marconi_agent_bot").json()["removed"] is True
+    assert client.delete("/watchlist/lab_agent_bot").json()["removed"] is True
     assert client.get("/watchlist").json()["containers"] == []
 
 

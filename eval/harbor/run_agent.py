@@ -11,13 +11,13 @@ from agent.agent import get_agent
 from agent.memory import close_memory, thread_config
 from agent.workflows import investigate as workflow
 
-OUT = Path(os.environ.get("ORACLE_OUT", "/logs/agent/oracle"))
+OUT = Path(os.environ.get("AGENT_OUT", "/logs/agent/power-aiops"))
 
 
 async def main() -> None:
     question = sys.stdin.read().strip()
-    thread = os.environ.get("ORACLE_THREAD", "harbor")
-    if timeout := os.environ.get("ORACLE_TIMEOUT"):
+    thread = os.environ.get("AGENT_THREAD", "harbor")
+    if timeout := os.environ.get("AGENT_TIMEOUT"):
         workflow._INVESTIGATION_TIMEOUT = float(timeout)
     try:
         answer = await workflow.investigate(question, thread_id=thread)

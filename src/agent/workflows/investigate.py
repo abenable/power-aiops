@@ -1,4 +1,4 @@
-"""Free-form ops investigation: a question put to the Oracle agent."""
+"""Free-form ops investigation: a question put to the power-aiops agent."""
 
 import asyncio
 import logging

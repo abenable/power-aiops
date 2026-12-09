@@ -1,7 +1,7 @@
 [project]
-name = "agent"
+name = "power-aiops"
 version = "0.1.0"
-description = "Infrastructure operations agent MVP with Discord interface and self-hosted LLM integration"
+description = "power-aiops, the Power-Aware AIOps Agent: investigates and operates a cluster within an operator-set policy, through Discord, an HTTP API and a web chat"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.scripts]
-agent = "agent.__main__:main"
+power-aiops = "agent.__main__:main"
 
 [dependency-groups]
 dev = [

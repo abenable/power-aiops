@@ -74,7 +74,7 @@ def test_loki_label_values_rejects_invalid_label():
 
 
 def test_container_name_strips_leading_slash():
-    assert container_name({"Names": ["/marconi-agent-api"]}) == "marconi-agent-api"
+    assert container_name({"Names": ["/lab-agent-api"]}) == "lab-agent-api"
     assert container_name({"Names": [], "Id": "abcdef1234567890"}) == "abcdef123456"
 
 

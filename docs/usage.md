@@ -5,7 +5,7 @@
 DM the bot, or `@mention` it in any channel it can see:
 
 ```
-@oracle why is the api container restarting?
+@power-aiops why is the api container restarting?
 ```
 
 It investigates and replies with what it found. Follow-ups work, because each
@@ -30,8 +30,8 @@ error message: the bot never goes silent.
 | `/watchlist` | What is on the watch list. |
 | `/help` | The list above, in Discord. |
 
-Container and service names are matched loosely, so `agent_api`, `agent-api`,
-and `AGENT.API` all find `marconi-agent-api`. A partial name matching more than
+Container and service names are matched loosely, so `aiops_api`, `aiops-api`,
+and `AIOPS.API` all find `power-aiops-api`. A partial name matching more than
 one container comes back as ambiguous, listing the candidates instead of
 picking one.
 
@@ -44,10 +44,10 @@ The agent starts from discovery and works toward evidence:
 
 ```
 tool call: list_services()
-tool call: docker_status(container="marconi-agent-loki")
-tool call: query_loki_range(logql='{container="marconi-agent-loki"}', minutes=30)
+tool call: docker_status(container="loki")
+tool call: query_loki_range(logql='{container="loki"}', minutes=30)
 
-**What happened** — `marconi-agent-loki` exited 4 minutes ago...
+**What happened** — `loki` exited 4 minutes ago...
 **Evidence** — `level=error msg="failed to flush chunks"` ×17
 **Likely cause** — the chunk directory is full.
 **Next steps** — free space on the Loki volume, then restart the container.

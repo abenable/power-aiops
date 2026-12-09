@@ -40,7 +40,7 @@ async def require_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 app = FastAPI(
-    title="Marconi Infrastructure Operations Agent",
+    title="power-aiops (Power-Aware AIOps Agent)",
     description="Read-only HTTP access to the agent's status, investigation, and reporting workflows.",
     version="1.0.0",
 )

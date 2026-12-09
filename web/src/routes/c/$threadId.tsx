@@ -26,7 +26,7 @@ export const Route = createFileRoute('/c/$threadId')({
   },
   head: ({ loaderData }) => {
     const title = loaderData && threadTitle(loaderData.messages)
-    return { meta: [{ title: title ? `${title.slice(0, 60)} · Oracle` : 'New conversation · Oracle' }] }
+    return { meta: [{ title: title ? `${title.slice(0, 60)} · power-aiops` : 'New conversation · power-aiops' }] }
   },
   pendingComponent: ChatSkeleton,
   component: ChatRoute,

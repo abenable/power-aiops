@@ -9,7 +9,7 @@ load_env()
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="agent", description="Marconi Infrastructure Operations Agent")
+    parser = argparse.ArgumentParser(prog="power-aiops", description="power-aiops, the Power-Aware AIOps Agent")
     sub = parser.add_subparsers(dest="command")
 
     bot = sub.add_parser("bot", help="Run the Discord bot")
