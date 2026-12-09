@@ -139,8 +139,8 @@ names. `list_services` returns real container names; `list_metric_names` and
 `get_label_values` return what Prometheus actually holds;
 `get_loki_label_values` returns Loki's labels, which are not Prometheus's.
 
-**Name matching is separator-agnostic** (`agent/normalize.py`): `aiops_api`,
-`aiops-api`, and `AIOPS.API` all resolve to `power-aiops-api`. An exact match
+**Name matching is separator-agnostic** (`agent/normalize.py`): `node_exporter`,
+`NODE.EXPORTER`, and `nodeexporter` all resolve to `node-exporter`. An exact match
 always beats a substring, and an ambiguous partial raises `AmbiguousName` so
 the tool reports the candidates rather than guessing.
 

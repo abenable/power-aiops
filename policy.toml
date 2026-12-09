@@ -24,9 +24,30 @@ max_actions_per_incident = 3
 # Actions: restart_container (irreversible), pause_container, unpause_container and
 # set_cpu_limit (reversible).
 
-# Never act on the agent itself or on the monitoring it depends on.
+# Never act on the agent itself (its containers bot, api and web, bare on one node and
+# node/name on a cluster) or on the monitoring it depends on.
 [[rule]]
-target = "*power-aiops*"
+target = "bot"
+mode = "observe"
+
+[[rule]]
+target = "*/bot"
+mode = "observe"
+
+[[rule]]
+target = "api"
+mode = "observe"
+
+[[rule]]
+target = "*/api"
+mode = "observe"
+
+[[rule]]
+target = "web"
+mode = "observe"
+
+[[rule]]
+target = "*/web"
 mode = "observe"
 
 [[rule]]

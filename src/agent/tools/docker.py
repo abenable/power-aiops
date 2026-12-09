@@ -243,7 +243,7 @@ async def list_services() -> str:
 
 @tool
 async def docker_status(container: str) -> str:
-    """Return the state of a Docker container (read-only): state, status, image. Use a container name returned by list_services. Matching is separator-agnostic so 'aiops_api' matches 'power-aiops-api'."""
+    """Return the state of a Docker container (read-only): state, status, image. Use a container name returned by list_services. Matching is separator-agnostic so 'node_exporter' matches 'node-exporter'."""
     try:
         target = await find_container(container)
     except AmbiguousName as exc:

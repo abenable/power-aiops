@@ -11,10 +11,10 @@ services on its own and posts an alert when one stops.
 ```
 you         > @power-aiops why did the api container restart?
 power-aiops > tool call: list_services()
-              tool call: docker_status(container="power-aiops-api")
-              tool call: query_loki_range(logql='{container="power-aiops-api"}', minutes=30)
+              tool call: docker_status(container="api")
+              tool call: query_loki_range(logql='{container="api"}', minutes=30)
 
-              **What happened** — `power-aiops-api` restarted 12 minutes ago...
+              **What happened** — `api` restarted 12 minutes ago...
               **Likely cause** — OOM: the log shows `MemoryError` immediately before exit.
               **Next steps** — raise the container memory limit, or cap the batch size.
 ```

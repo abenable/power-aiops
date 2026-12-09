@@ -30,8 +30,8 @@ error message: the bot never goes silent.
 | `/watchlist` | What is on the watch list. |
 | `/help` | The list above, in Discord. |
 
-Container and service names are matched loosely, so `aiops_api`, `aiops-api`,
-and `AIOPS.API` all find `power-aiops-api`. A partial name matching more than
+Container and service names are matched loosely, so `node_exporter`, `NODE.EXPORTER`,
+and `nodeexporter` all find `node-exporter`. A partial name matching more than
 one container comes back as ambiguous, listing the candidates instead of
 picking one.
 

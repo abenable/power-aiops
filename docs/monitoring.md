@@ -72,7 +72,7 @@ Watched containers are always in monitoring scope whatever `DOCKER_NAME_FILTER`
 says, which is the point of the list. `/unwatch` removes, `/watchlist` shows.
 
 Names are stored as their real Docker names; lookups are separator-agnostic, so
-`/unwatch aiops_api` removes `power-aiops-api`.
+`/unwatch node_exporter` removes `node-exporter`.
 
 ## The event log
 
@@ -95,7 +95,7 @@ counts and total downtime:
 
 ```
 - `loki` — down 3×, total 2h45m
-- `power-aiops-api` — down 1×, total 18m, still down
+- `api` — down 1×, total 18m, still down
 ```
 
 An outage with no matching recovery counts as still down, measured to now.

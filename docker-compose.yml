@@ -1,6 +1,6 @@
 services:
   bot:
-    container_name: power-aiops-bot
+    container_name: bot
     image: power-aiops:latest
     build: .
     env_file: .env
@@ -16,7 +16,7 @@ services:
     restart: unless-stopped
 
   api:
-    container_name: power-aiops-api
+    container_name: api
     image: power-aiops:latest
     build: .
     env_file: .env
@@ -46,7 +46,7 @@ services:
       retries: 3
 
   web:
-    container_name: power-aiops
+    container_name: web
     build: ./web
     network_mode: host
     environment:
