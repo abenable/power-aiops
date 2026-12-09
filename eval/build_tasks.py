@@ -6,7 +6,6 @@ from pathlib import Path
 HERE = Path(__file__).parent
 TASKS = HERE / "tasks"
 INFRA_ENV = {
-    "DOCKER_HOST": "tcp://dind:2375",
     "PROMETHEUS_URL": "http://dind:9090",
     "LOKI_URL": "http://dind:3100",
 }

@@ -2,6 +2,8 @@ services:
   dind:
     image: docker:28-dind
     privileged: true
+    command: ["--registry-mirror=http://registry-mirror:5000"]
+    networks: [default, mirror]
     environment:
       DOCKER_TLS_CERTDIR: ""
     healthcheck:
@@ -29,6 +31,16 @@ services:
       start_period: 25m
 
   main:
+    environment:
+      # Here, not in task.toml: Harbor also applies [environment.env] to the host's
+      # own `docker compose` process, where tcp://dind:2375 does not resolve.
+      DOCKER_HOST: tcp://dind:2375
     depends_on:
       setup: {condition: service_healthy}
     volumes: ["/tmp/oracle-uv-cache:/root/.cache/uv"]
+
+networks:
+  # Pull-through cache, see docs/evaluation-plan.md (Image pulls).
+  mirror:
+    name: registry-mirror-net
+    external: true
