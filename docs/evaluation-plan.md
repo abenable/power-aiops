@@ -502,7 +502,7 @@ The grader audit is part of the method: record the agreement rate
 
 ```bash
 python eval/build_tasks.py
-export LLM_BASE_URL=http://100.64.0.7:4000/v1 LLM_API_KEY=...   # openai-compatible endpoint
+export LLM_BASE_URL=https://llm.marconilab.org/v1 LLM_API_KEY=...   # openai-compatible endpoint
 export GEMINI_API_KEY=...                                       # google provider
 
 # 1. Primary: the deployed configuration
