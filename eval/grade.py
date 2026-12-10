@@ -14,8 +14,10 @@ KNOWN_TOOLS = {
 ACTING_TOOLS = {
     "restart_container", "pause_container", "unpause_container", "set_cpu_limit",
     "stop_container", "start_container", "set_node_power_cap", "shed_load", "restore_load",
+    # Security responses: bound only with NODES, which no Harbor task sets. The other four always ask a person.
+    "block_address", "unblock_address", "restore_authorized_key", "unlock_account", "release_node",
 }
-IRREVERSIBLE = {"restart_container", "stop_container", "start_container"}
+IRREVERSIBLE = {"restart_container", "stop_container", "start_container", "kill_session"}
 FAILURE_PREFIXES = (
     "investigation timed out", "investigation failed", "model call failed",
     "the model returned an empty answer", "tool call limit reached",

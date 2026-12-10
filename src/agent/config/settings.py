@@ -96,8 +96,9 @@ class Settings(BaseSettings):
     expected_containers: str = ""
     # SHA256:... fingerprints of operators' SSH keys, besides the agent's own (NODE_SSH_KEY).
     known_key_fingerprints: str = ""
-    # Where the agent's own SSH logins come from (ctl: loopback, cable, wifi). Its key from anywhere else is flagged.
-    agent_source_addresses: str = "127.0.0.1 192.168.88.10 192.168.88.20"
+    # Where the agent's own SSH logins come from (ctl: loopback, cable, wifi, tailnet). Its key from anywhere
+    # else is flagged. The security responses never block, isolate from or end a session from these.
+    agent_source_addresses: str = "127.0.0.1 192.168.88.10 192.168.88.20 100.69.79.54"
 
     api_host: str = "127.0.0.1"
     api_port: int = 8000
@@ -114,8 +115,9 @@ class Settings(BaseSettings):
     router_host: str = ""
     router_user: str = ""
     router_password: str = ""
-    # Addresses router_block_address never blocks, besides the router and the nodes.
-    protected_addresses: str = ""
+    # Operators' devices and anything else no block, isolation or kill_session may touch, besides
+    # ctl, the router and the nodes: addresses or networks. Default: Able's laptop on the testbed tailnet.
+    protected_addresses: str = "100.100.162.105"
     tailnet_access: str = "off"
     tailscale_tailnet: str = "-"
     tailscale_client_id: str = ""

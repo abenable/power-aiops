@@ -2,7 +2,7 @@
 
 from agent.config.settings import settings
 from agent.tools import network
-from agent.tools.actions import ACTION_TOOLS
+from agent.tools.actions import ACTION_TOOLS, NODE_ACTIONS
 from agent.tools.docker import docker_logs, docker_status, list_services
 from agent.tools.loki import get_loki_label_values, query_loki, query_loki_range
 from agent.tools.nodes import list_nodes, node_inspect, node_journal, node_status, read_node_file
@@ -13,13 +13,13 @@ from agent.tools.prometheus import (
     query_prometheus,
     query_prometheus_range,
 )
-from agent.tools.security import privilege_events, ssh_logins, unexpected_containers
+from agent.tools.security import node_access_inventory, privilege_events, ssh_logins, unexpected_containers
 
 # The security tools join the backend they read: the journal in Loki, or Docker.
 DOCKER_TOOLS = [list_services, docker_status, docker_logs, unexpected_containers]
 PROMETHEUS_TOOLS = [query_prometheus, list_metric_names, get_label_values, query_prometheus_range]
 LOKI_TOOLS = [get_loki_label_values, query_loki, query_loki_range, ssh_logins, privilege_events]
-NODE_TOOLS = [list_nodes, node_status, node_inspect, node_journal, read_node_file]
+NODE_TOOLS = [list_nodes, node_status, node_inspect, node_journal, read_node_file, node_access_inventory]
 NETWORK_TOOLS = network.NETWORK_TOOLS
 POWER_TOOLS = [get_power_state, estimate_runtime]
 
@@ -44,8 +44,8 @@ def configured_tools() -> list:
         *(ACTION_TOOLS if load_policy().mode != "observe" else []),
         *(POWER_TOOLS if settings.power_url else []),
     ]
-    # Network tools come only at the access level (and with the settings) each needs.
-    return [t for t in tools if network.bound(t.name)]
+    # Network tools come only at the access level (and with the settings) each needs; node actions only with NODES.
+    return [t for t in tools if network.bound(t.name) and (settings.nodes or t.name not in NODE_ACTIONS)]
 
 __all__ = [
     "ACTION_TOOLS",

@@ -30,6 +30,11 @@ max_actions_per_incident = 3
 # Network actions, offered only at their access level, always ask a person whatever the
 # rules say: router_block_address and router_unblock_address (target `address:<ip>`),
 # tailnet_deauthorize_device and tailnet_authorize_device (target `tailnet:<device>`).
+# Security responses (with NODES set), target node:<name>: block_address, remove_authorized_key,
+# lock_account and isolate_node, with their undos unblock_address, restore_authorized_key,
+# unlock_account and release_node, all reversible; kill_session, irreversible. The address, key,
+# account or session is checked by the tool's own protect rules, not by these rules.
+# remove_authorized_key, lock_account, kill_session and isolate_node always ask a person.
 
 # Never act on the agent itself (its containers bot, api and web, bare on one node and
 # node/name on a cluster) or on the monitoring it depends on.
@@ -108,6 +113,12 @@ mode = "observe"
 [[rule]]
 action = "shed_load"
 target = "class:deferrable"
+mode = "recommend"
+
+# A block cuts access, so a person approves it for now. It is bounded and expires, so it is
+# the one response that may later run in confirm (security plan, section 3): raise this rule then.
+[[rule]]
+action = "block_address"
 mode = "recommend"
 
 # Example: with mode = "self-heal" above, let the agent restart the lab's services on

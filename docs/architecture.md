@@ -124,7 +124,18 @@ the model when to reach for it and which discovery call to make first.
 **Security tools** (`agent/tools/security.py`). `ssh_logins` and
 `privilege_events` read sshd, sudo and the user and group tools from the nodes'
 journals in Loki and return parsed fields, never raw lines. `unexpected_containers`
-compares each node's containers with `EXPECTED_CONTAINERS`. See
+compares each node's containers with `EXPECTED_CONTAINERS`. With `NODES` set,
+`node_access_inventory` reads one node's accounts, admin groups, authorized keys,
+sshd settings, listening sockets and sessions as root, and nine actions respond:
+`block_address`, `remove_authorized_key`, `lock_account`, `kill_session` and
+`isolate_node`, with the rollbacks `unblock_address`, `restore_authorized_key`,
+`unlock_account` and `release_node`. They run over SSH as `admin` with
+`sudo -n` and a fixed argv (the inventory and key moves through
+`agent/tools/security_node.py`, sent with each call), keep blocks and isolation
+in the agent's own nftables table with sets that expire in the kernel, and
+refuse anything that could cut off `ctl`, an operator, the tailnet or the
+agent's own path. All but `kill_session` can be undone; `remove_authorized_key`,
+`lock_account`, `kill_session` and `isolate_node` ask a person at every call. See
 [tool-plans/security.md](tool-plans/security.md).
 
 **Scrubbing** (`agent/scrub.py`). One function replaces private keys, bearer
