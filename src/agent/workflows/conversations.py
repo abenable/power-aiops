@@ -3,6 +3,7 @@
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent.agent import get_agent
+from agent.bot.fallback import THREAD as FALLBACK_THREAD
 from agent.memory import checkpointer, thread_config
 from agent.scrub import scrub
 from agent.workflows.investigate import _awaiting, _text
@@ -32,9 +33,9 @@ async def list_threads() -> list[dict]:
     # ponytail: deserializes every checkpoint; move to SQL paging once history is large
     threads: dict[str, dict] = {}
     async for item in (await checkpointer()).alist(None):
-        if not _root(item):
-            continue
         thread_id = item.config["configurable"]["thread_id"]
+        if not _root(item) or thread_id == FALLBACK_THREAD:  # the outage fallback's state, not a conversation
+            continue
         at = item.checkpoint["ts"]
         if thread_id in threads:
             threads[thread_id]["started_at"] = min(threads[thread_id]["started_at"], at)

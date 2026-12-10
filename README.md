@@ -59,10 +59,11 @@ The same thing is available as slash commands:
 | `/stop` | Kill switch: stop every agent action (sets observe mode) |
 | `/help` | The above, in Discord |
 
-It also runs unprompted: a background monitor alerts when a watched container
-stops, an endpoint stops answering, or a configured PromQL rule starts firing; a
-status snapshot posts every two hours; and a scheduled digest posts daily and
-weekly reports.
+It also runs unprompted: a monitor alerts when a watched container stops, an
+endpoint stops answering, or a configured PromQL rule starts firing, and the
+agent looks into each one; a status snapshot posts every two hours; the agent
+writes daily and weekly reports; and every 30 minutes it checks watched-service
+downtime against the lab's goal.
 
 `power-aiops api` serves the same workflows over HTTP for anything that is not Discord
 (see [docs/api.md](docs/api.md)).

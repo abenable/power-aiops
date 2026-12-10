@@ -96,10 +96,13 @@ def use_fake_llm(monkeypatch, llm):
 
 @pytest.fixture(autouse=True)
 def tmp_database(tmp_path, monkeypatch):
-    """Point the repository, the audit log, the policy, the checkpointer and the goal file at temp files."""
+    """Point the repository, the audit log, the policy, the checkpointer, the goal file and the
+    runtime's tables at temp files, and keep the tick from starting with the API."""
     import agent.watchlist.repository as repo
-    from agent import memory, policy, runtime
+    from agent import memory, outbox, policy, runtime
     from agent import agent as agent_mod
+    from agent.bot import monitor
+    from agent.tools import schedule
 
     test_path = tmp_path / "agent.db"
     monkeypatch.setattr(repo, "DB_PATH", test_path)
@@ -111,4 +114,12 @@ def tmp_database(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_mod, "_AGENT", None)
     monkeypatch.setattr(runtime, "DB_PATH", test_path)
     monkeypatch.setattr(runtime, "GOAL_PATH", tmp_path / "goals" / "lab.md")
+    for module in (outbox, monitor, schedule):
+        monkeypatch.setattr(module, "DB_PATH", test_path)
+    # Tests run one tick() or poll() at a time; the loop would poll whatever the environment configures.
+    monkeypatch.setattr(runtime, "ticker", _no_tick)
     return test_path
+
+
+async def _no_tick():
+    pass

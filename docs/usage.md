@@ -22,7 +22,7 @@ error message: the bot never goes silent.
 | `/investigate <question>` | Free-form investigation, same as mentioning it. Keyed to the channel, so it joins the conversation. |
 | `/status` | Current container state and the configured endpoints, as a list. No model call. Endpoints are listed, not probed; `GET /status` on the API probes them. |
 | `/report <service>` | Structured incident report for one service: summary, what happened, evidence, likely cause, next steps. It runs on the service's own thread (`report:<service>`), so it does not join the channel conversation, and the next report on that service sees this one. |
-| `/digest [daily\|weekly] [post_to_reports]` | Render the scheduled report now. Previews in place by default, with no model call; `post_to_reports:true` sends it to the reports channel, and a posted weekly report adds the agent's **Why** for anything that flapped. |
+| `/digest [daily\|weekly] [post_to_reports]` | Render the scheduled report's lists now, with no model call. Previews in place by default; `post_to_reports:true` sends the lists to the reports channel. The scheduled report adds the agent's summary, and for the weekly, why anything flapped. |
 | `/containers` | Docker containers grouped by status. |
 | `/watching` | HTTP endpoints the monitor polls. |
 | `/watch <container>` | Add a container to the watch list. |

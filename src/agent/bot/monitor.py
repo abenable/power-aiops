@@ -1,30 +1,88 @@
-"""Background monitoring loop: polls containers and HTTP endpoints, and posts Discord alerts on down/recovery transitions."""
+"""The monitor's polls: containers, nodes, endpoints, and the PromQL and LogQL rules.
 
-import asyncio
+The runtime's tick (``agent/runtime.py``) runs them. Each target's last state is a row in
+``monitor_state``, so a restart sees what was already down and alerts only on the next
+transition. A transition goes to the event log and its alert to the outbox, with no model
+call, so it still goes out while the model is unreachable or the agent is halted. Each poll
+returns its down transitions, ``(name, alert text)``, for the tick to open incidents on.
+"""
+
 import logging
-import time
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
 
 import httpx2 as httpx
-from discord.ext import tasks
 
-from agent.alerting import discord as discord_alert
-from agent.bot.utils import ask
-from agent.config.settings import settings
+from agent import outbox
+from agent.config.settings import DB_PATH, settings
 from agent.tools import docker, loki, nodes, prometheus, security
 from agent.watchlist.repository import list_watched_containers, record_event
 
 logger = logging.getLogger(__name__)
 
-_container_state: dict[str, str] = {}
-_endpoint_state: dict[str, bool] = {}
-_node_state: dict[str, bool] = {}
-_rule_state: dict[str, bool] = {}
-_log_rule_state: dict[str, bool] = {}
-RULE_INTERVAL_SECONDS = 5  # PromQL rules and the power fallback, apart from the poll above
+RULE_INTERVAL_SECONDS = 5  # PromQL rules and the power fallback, apart from the slower polls
 INCIDENT_COOLDOWN_SECONDS = 600  # a rule flapping on the 5 s loop opens one investigation, not one per flap
-_incident_at: dict[str, float] = {}
-# ponytail: strong refs so the loop's own tasks are not garbage collected mid-run
-_incident_tasks: set[asyncio.Task] = set()
+
+
+@contextmanager
+def _db():
+    conn = sqlite3.connect(str(DB_PATH), timeout=10)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS monitor_state (kind TEXT NOT NULL, target TEXT NOT NULL, "
+            "state TEXT NOT NULL, PRIMARY KEY (kind, target))"
+        )
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _changed(kind: str, target: str, state: str) -> str | None:
+    """Store ``target``'s state and return the one before it when it changed; None when it did not,
+    or the first time the target is seen, which records a baseline and alerts on nothing."""
+    with _db() as db:
+        row = db.execute("SELECT state FROM monitor_state WHERE kind = ? AND target = ?", (kind, target)).fetchone()
+        db.execute(
+            "INSERT INTO monitor_state VALUES (?, ?, ?) ON CONFLICT (kind, target) DO UPDATE SET state = excluded.state",
+            (kind, target, state),
+        )
+    return row[0] if row and row[0] != state else None
+
+
+def _prune(kind: str, keep: set[str]) -> None:
+    """Forget the targets of ``kind`` that are gone, so one that comes back is a first sighting."""
+    with _db() as db:
+        gone = [(kind, t) for (t,) in db.execute("SELECT target FROM monitor_state WHERE kind = ?", (kind,)) if t not in keep]
+        db.executemany("DELETE FROM monitor_state WHERE kind = ? AND target = ?", gone)
+
+
+def incident_due(name: str, now: datetime) -> bool:
+    """Whether ``incident:{name}`` may get a run now, and if so mark it: one run per cooldown, across restarts.
+
+    Keyed on the thread, not the target, so a container and an endpoint of the same name share one.
+    """
+    with _db() as db:
+        row = db.execute("SELECT state FROM monitor_state WHERE kind = 'incident' AND target = ?", (name,)).fetchone()
+        # A time after now is from before the clock stepped back (no RTC on the Pis): it does not hold the cooldown.
+        if row and 0 <= (now - datetime.fromisoformat(row[0])).total_seconds() < INCIDENT_COOLDOWN_SECONDS:
+            return False
+        db.execute(
+            "INSERT INTO monitor_state VALUES ('incident', ?, ?) ON CONFLICT (kind, target) DO UPDATE SET state = excluded.state",
+            (name, now.isoformat(timespec="seconds")),
+        )
+    return True
+
+
+def _alert(target: str, kind: str, down: bool, text: str, title: str) -> list[tuple[str, str]]:
+    """Log one transition and queue its alert: down to the alert channel, up to the status channel."""
+    logger.info("%s %s: %s", kind, target, "down" if down else "up")
+    record_event(target, kind, "down" if down else "up")
+    channel = settings.discord_alert_channel_id if down else settings.discord_status_channel_id
+    if channel:
+        outbox.put(channel, text, title=title, severity="critical" if down else "info")
+    return [(target, text)] if down else []
 
 
 def _endpoints() -> dict[str, str]:
@@ -76,17 +134,18 @@ def in_scope(name: str, watched: set[str]) -> bool:
     return (not name_filter) or (name_filter in name.lower()) or (name in watched) or (bare in watched)
 
 
-async def _poll_containers(bot) -> None:
+async def _poll_containers() -> list[tuple[str, str]]:
     """Track containers each cycle and alert when one stops running."""
     if not settings.docker_monitor:
-        return
+        return []
     watched = set(list_watched_containers())
     try:
         containers = await docker.list_containers(all_containers=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("container poll failed: %s", exc)
-        return
+        return []
 
+    downs: list[tuple[str, str]] = []
     seen: set[str] = set()
     for c in containers:
         name = docker.container_name(c)
@@ -94,73 +153,38 @@ async def _poll_containers(bot) -> None:
             continue
         seen.add(name)
         state = c.get("State", "unknown")
-        prev = _container_state.get(name)
-        if prev == "running" and state != "running":
-            logger.info("container %s: running -> %s", name, state)
-            record_event(name, "container", "down")
-            if settings.discord_alert_channel_id:
-                await discord_alert.send_alert(
-                    settings.discord_alert_channel_id,
-                    f"Container `{name}` is now {state} ({c.get('Status', '')})",
-                    bot,
-                    severity="critical",
-                    title="Container down",
-                )
-        elif prev is not None and prev != "running" and state == "running":
-            logger.info("container %s: %s -> running", name, prev)
-            record_event(name, "container", "up")
-            if settings.discord_status_channel_id:
-                await discord_alert.send_alert(
-                    settings.discord_status_channel_id,
-                    f"Container `{name}` is back running (was {prev})",
-                    bot,
-                    severity="info",
-                    title="Container up",
-                )
-        _container_state[name] = state
-
-    for name in list(_container_state):
-        if name not in seen:
-            del _container_state[name]
+        prev = _changed("container", name, state)
+        if prev == "running":
+            downs += _alert(name, "container", True, f"Container `{name}` is now {state} ({c.get('Status', '')})", "Container down")
+        elif prev and state == "running":
+            downs += _alert(name, "container", False, f"Container `{name}` is back running (was {prev})", "Container up")
+    _prune("container", seen)
+    return downs
 
 
-async def _poll_nodes(bot) -> None:
+async def _poll_nodes() -> list[tuple[str, str]]:
     """Alert when a node goes down or comes back, separately from its containers.
 
     A node that is down also drops its containers out of the container poll, so this
     alert is the one that says why they went missing.
     """
     if not settings.nodes:
-        return
+        return []
     try:
         rows = await nodes.node_rows()
     except Exception as exc:  # noqa: BLE001
         logger.warning("node poll failed: %s", exc)
-        return
+        return []
+    downs: list[tuple[str, str]] = []
     for row in rows:
-        name, up = row["name"], not row["down"]
-        prev = _node_state.get(name)
-        _node_state[name] = up
-        if prev is None or prev == up:
+        name, down = row["name"], row["down"]
+        if not _changed("node", name, "down" if down else "up"):
             continue
-        logger.info("node %s: %s", name, "up" if up else "down")
-        record_event(name, "node", "up" if up else "down")
-        if not up and settings.discord_alert_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_alert_channel_id,
-                f"Node `{name}` is down: its metrics stopped and its containers can't be checked",
-                bot,
-                severity="critical",
-                title="Node down",
-            )
-        elif up and settings.discord_status_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_status_channel_id,
-                f"Node `{name}` is back up",
-                bot,
-                severity="info",
-                title="Node up",
-            )
+        if down:
+            downs += _alert(name, "node", True, f"Node `{name}` is down: its metrics stopped and its containers can't be checked", "Node down")
+        else:
+            _alert(name, "node", False, f"Node `{name}` is back up", "Node up")
+    return downs
 
 
 async def probe(url: str) -> bool:
@@ -173,37 +197,20 @@ async def probe(url: str) -> bool:
         return False
 
 
-async def _poll_endpoints(bot) -> None:
+async def _poll_endpoints() -> list[tuple[str, str]]:
     """Probe each configured endpoint and alert on down/recovery transitions."""
     endpoints = _endpoints()
+    downs: list[tuple[str, str]] = []
     for name, url in endpoints.items():
         up = await probe(url)
-        prev = _endpoint_state.get(name)
-        _endpoint_state[name] = up
-        if prev is None or prev == up:
+        if not _changed("endpoint", name, "up" if up else "down"):
             continue
-        logger.info("endpoint %s: %s", name, "up" if up else "down")
-        record_event(name, "endpoint", "up" if up else "down")
-        if not up and settings.discord_alert_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_alert_channel_id,
-                f"Endpoint `{name}` is unreachable (<{url}>)",
-                bot,
-                severity="critical",
-                title="Endpoint down",
-            )
-        elif up and settings.discord_status_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_status_channel_id,
-                f"Endpoint `{name}` is reachable again (<{url}>)",
-                bot,
-                severity="info",
-                title="Endpoint up",
-            )
-
-    for name in list(_endpoint_state):
-        if name not in endpoints:
-            del _endpoint_state[name]
+        if up:
+            _alert(name, "endpoint", False, f"Endpoint `{name}` is reachable again (<{url}>)", "Endpoint up")
+        else:
+            downs += _alert(name, "endpoint", True, f"Endpoint `{name}` is unreachable (<{url}>)", "Endpoint down")
+    _prune("endpoint", set(endpoints))
+    return downs
 
 
 async def _rule_firing(promql: str) -> bool | None:
@@ -219,157 +226,50 @@ async def _rule_firing(promql: str) -> bool | None:
     return bool((payload.get("data") or {}).get("result"))
 
 
-async def _poll_alert_rules(bot) -> None:
+async def _poll_alert_rules() -> list[tuple[str, str]]:
     """Evaluate each PromQL rule and alert on the transition into firing."""
     if not settings.prometheus_url:
-        return
+        return []
     rules = _alert_rules()
+    downs: list[tuple[str, str]] = []
     for name, promql in rules.items():
         firing = await _rule_firing(promql)
         if firing is None:
             continue
-        prev = _rule_state.get(name)
-        _rule_state[name] = firing
-        if prev is None or prev == firing:
+        if not _changed("rule", name, "down" if firing else "up"):
             continue
-        logger.info("alert rule %s: %s", name, "firing" if firing else "resolved")
-        record_event(name, "rule", "down" if firing else "up")
-        if firing and settings.discord_alert_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_alert_channel_id,
-                f"PromQL rule `{name}` is firing:\n```\n{promql}\n```",
-                bot,
-                severity="critical",
-                title="Alert rule firing",
-            )
-            _spawn_incident(bot, name, promql)
-        elif not firing and settings.discord_status_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_status_channel_id,
-                f"PromQL rule `{name}` has resolved",
-                bot,
-                severity="info",
-                title="Alert rule resolved",
-            )
-
-    for name in list(_rule_state):
-        if name not in rules:
-            del _rule_state[name]
+        if firing:
+            downs += _alert(name, "rule", True, f"PromQL rule `{name}` is firing:\n```\n{promql}\n```", "Alert rule firing")
+        else:
+            _alert(name, "rule", False, f"PromQL rule `{name}` has resolved", "Alert rule resolved")
+    _prune("rule", set(rules))
+    return downs
 
 
-async def _poll_log_rules(bot) -> None:
+async def _poll_log_rules() -> list[tuple[str, str]]:
     """Evaluate the security LogQL rules (``security.log_rules``) over the last 5 minutes and alert on the transition into firing.
 
     In code, not an env var like PROMETHEUS_ALERT_RULES: LogQL selectors contain commas.
     """
     if not settings.loki_url:
-        return
+        return []
+    downs: list[tuple[str, str]] = []
     for name, logql in security.log_rules().items():
         try:
             result = ((await loki.query_range(logql, 5, timeout=5)).get("data") or {}).get("result") or []
         except httpx.TransportError as exc:
             logger.warning("log rules skipped, Loki unreachable: %s", exc)
-            return  # the next rule would wait for the same timeout
+            break  # the next rule would wait for the same timeout
         except Exception as exc:  # noqa: BLE001
             logger.warning("log rule %s failed: %s", name, exc)
             continue
         firing = bool(result)
-        # Not firing before the first poll: these rules match events, which age out of the
-        # window, so one seen just after a restart (every deploy) must still alert.
-        prev = _log_rule_state.get(name, False)
-        _log_rule_state[name] = firing
-        if prev == firing:
+        # Stored, so a restart (every deploy) mid-event neither repeats the alert nor drops one.
+        if not _changed("log_rule", name, "down" if firing else "up"):
             continue
-        logger.info("log rule %s: %s", name, "firing" if firing else "resolved")
-        record_event(name, "rule", "down" if firing else "up")
-        if firing and settings.discord_alert_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_alert_channel_id,
-                f"Security rule `{name}` is firing on {security.rule_sources(result)}:\n```\n{logql}\n```",
-                bot,
-                severity="critical",
-                title="Security rule firing",
-            )
-            _spawn_incident(bot, name, logql)
-        elif not firing and settings.discord_status_channel_id:
-            await discord_alert.send_alert(
-                settings.discord_status_channel_id,
-                f"Security rule `{name}` has resolved",
-                bot,
-                severity="info",
-                title="Security rule resolved",
-            )
-
-
-def _spawn_incident(bot, name: str, promql: str) -> None:
-    """Run the investigation off the poll loop.
-
-    An investigation takes as long as the agent's run, and the loop must not miss a
-    container going down while it waits for the model to describe a different problem.
-    """
-    if not settings.discord_incident_channel_id:
-        return
-    now = time.monotonic()
-    if now - _incident_at.get(name, -INCIDENT_COOLDOWN_SECONDS) < INCIDENT_COOLDOWN_SECONDS:
-        logger.info("alert rule %s: investigated less than %d s ago, not again", name, INCIDENT_COOLDOWN_SECONDS)
-        return
-    _incident_at[name] = now
-    task = asyncio.create_task(_open_incident(bot, name, promql))
-    _incident_tasks.add(task)
-    task.add_done_callback(_incident_tasks.discard)
-
-
-async def _open_incident(bot, name: str, promql: str) -> None:
-    """Post an agent investigation of a firing rule to the incident channel.
-
-    Each rule keeps one thread, ``incident:{name}``, so the next firing continues what the agent found last time.
-    """
-    channel_id = settings.discord_incident_channel_id
-    if not channel_id:
-        return
-    try:
-        body = await ask(
-            f"The alert rule `{name}` ({promql}) is firing. Check the affected "
-            "services' logs and metrics and give a short likely cause and next steps.",
-            thread_id=f"incident:{name}",
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("incident investigation failed for %s: %s", name, exc)
-        body = f"(could not investigate `{name}`: {exc})"
-    chunks = [body[i : i + 3900] for i in range(0, len(body), 3900)] or [body]
-    await discord_alert.post_report(channel_id, f"Incident — {name}", chunks, bot)
-
-
-def start_monitor(bot):
-    """Start the periodic poll that drives container and endpoint alerts."""
-
-    @tasks.loop(seconds=max(settings.monitor_interval_seconds, 10))
-    async def _poll():
-        await _poll_nodes(bot)
-        await _poll_containers(bot)
-        await _poll_endpoints(bot)
-        await _poll_log_rules(bot)  # LogQL rules count over their own windows: the 60 s poll is enough
-        logger.debug(
-            "poll done: %d container(s), %d endpoint(s)",
-            len(_container_state),
-            len(_endpoint_state),
-        )
-
-    _poll.start()
-
-    # The PromQL rules get their own fast loop: at the 60 s poll, the time to notice an
-    # outage (power plan, task 1) would be mostly polling delay.
-    @tasks.loop(seconds=RULE_INTERVAL_SECONDS)
-    async def _rules():
-        await _poll_alert_rules(bot)
-
-    _rules.start()
-
-    if settings.power_url:
-        from agent.bot import fallback
-
-        @tasks.loop(seconds=RULE_INTERVAL_SECONDS)
-        async def _power():
-            await fallback.tick()
-
-        _power.start()
+        if firing:
+            text = f"Security rule `{name}` is firing on {security.rule_sources(result)}:\n```\n{logql}\n```"
+            downs += _alert(name, "rule", True, text, "Security rule firing")
+        else:
+            _alert(name, "rule", False, f"Security rule `{name}` has resolved", "Security rule resolved")
+    return downs

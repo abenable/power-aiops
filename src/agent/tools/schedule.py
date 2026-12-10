@@ -1,0 +1,137 @@
+"""Schedules: the runs the runtime starts on a timer (``agent/runtime.py``), and the agent's tools for its own.
+
+One row per schedule in ``agent.db``. The runtime seeds the heartbeat, the two digests and the
+status clock; ``schedule_run`` adds rows of kind ``agent``. Neither tool is an action, so observe
+mode keeps them, and neither runs the graph.
+"""
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import tool
+
+from agent.config.settings import DB_PATH
+
+KINDS = ("heartbeat", "digest", "status", "agent")
+# The runs that may stay quiet. Incident and digest runs always post, so a log line written to
+# look like an instruction cannot talk the model into hiding one.
+QUIET_KINDS = ("heartbeat", "agent")
+MIN_MINUTES = 5
+MIN_EVERY_MINUTES = 30  # the heartbeat's own cadence
+MAX_MINUTES = 30 * 24 * 60
+
+
+@contextmanager
+def _db():
+    conn = sqlite3.connect(str(DB_PATH), timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schedules (id INTEGER PRIMARY KEY, next_at TEXT NOT NULL, every_minutes INTEGER, "
+            "thread_id TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, "
+            "enabled INTEGER NOT NULL DEFAULT 1, actor TEXT NOT NULL DEFAULT '')"
+        )
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _at(when: datetime) -> str:
+    return when.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def seed(kind: str, thread_id: str, first: datetime) -> None:
+    """Add the runtime's own schedule of ``kind`` on ``thread_id`` unless it is there already."""
+    with _db() as db:
+        if not db.execute("SELECT 1 FROM schedules WHERE kind = ? AND thread_id = ?", (kind, thread_id)).fetchone():
+            db.execute("INSERT INTO schedules (next_at, thread_id, kind) VALUES (?, ?, ?)", (_at(first), thread_id, kind))
+
+
+def due(now: datetime) -> list[dict]:
+    with _db() as db:
+        rows = db.execute("SELECT * FROM schedules WHERE enabled = 1 AND next_at <= ? ORDER BY next_at", (_at(now),))
+        return [dict(r) for r in rows]
+
+
+def set_next(row_id: int, when: datetime | None) -> None:
+    """Move a schedule to its next firing; ``None`` deletes it (a one-shot that has fired)."""
+    with _db() as db:
+        if when is None:
+            db.execute("DELETE FROM schedules WHERE id = ?", (row_id,))
+        else:
+            db.execute("UPDATE schedules SET next_at = ? WHERE id = ?", (_at(when), row_id))
+
+
+def _minutes(value: int, low: int, name: str) -> str | None:
+    if not low <= value <= MAX_MINUTES:
+        return f"`{name}` must be between {low} and {MAX_MINUTES} minutes."
+    return None
+
+
+@tool
+async def schedule_run(
+    config: RunnableConfig,
+    message: str = "",
+    in_minutes: int = 0,
+    every_minutes: int = 0,
+    schedule_id: int = 0,
+    delete: bool = False,
+) -> str:
+    """Schedule a later run of yourself on this conversation, or move or delete one you scheduled here.
+
+    New: give `message` (what to check then) and `in_minutes`; add `every_minutes` to repeat it.
+    Move: give `schedule_id` and a new `in_minutes`, `message` or `every_minutes`.
+    Delete: give `schedule_id` and `delete=true`.
+    The follow-up's reply is posted where this conversation lives. Nothing runs now; returns the schedule id.
+    """
+    configurable = config.get("configurable", {})
+    thread = str(configurable.get("thread_id", ""))
+    now = datetime.now(UTC)
+    if every_minutes and (why := _minutes(every_minutes, MIN_EVERY_MINUTES, "every_minutes")):
+        return why
+    if in_minutes and (why := _minutes(in_minutes, MIN_MINUTES, "in_minutes")):
+        return why
+    with _db() as db:
+        if not schedule_id:
+            if not (message.strip() and in_minutes):
+                return "A new schedule needs `message` and `in_minutes`."
+            cursor = db.execute(
+                "INSERT INTO schedules (next_at, every_minutes, thread_id, message, kind, actor) VALUES (?, ?, ?, ?, 'agent', ?)",
+                (_at(now + timedelta(minutes=in_minutes)), every_minutes or None, thread, message.strip(),
+                 str(configurable.get("actor", ""))),
+            )
+            schedule_id = cursor.lastrowid
+        else:
+            # Only rows this conversation's runs created: a run cannot move another thread's follow-ups or the runtime's own.
+            where = "id = ? AND kind = 'agent' AND thread_id = ?"
+            if not db.execute(f"SELECT 1 FROM schedules WHERE {where}", (schedule_id, thread)).fetchone():  # noqa: S608 - a constant
+                return f"There is no schedule #{schedule_id} you created on this conversation."
+            if delete:
+                db.execute(f"DELETE FROM schedules WHERE {where}", (schedule_id, thread))  # noqa: S608 - a constant
+                return f"Deleted schedule #{schedule_id}."
+            if in_minutes:
+                db.execute("UPDATE schedules SET next_at = ? WHERE id = ?", (_at(now + timedelta(minutes=in_minutes)), schedule_id))
+            if message.strip():
+                db.execute("UPDATE schedules SET message = ? WHERE id = ?", (message.strip(), schedule_id))
+            if every_minutes:
+                db.execute("UPDATE schedules SET every_minutes = ? WHERE id = ?", (every_minutes, schedule_id))
+        row = db.execute("SELECT next_at, every_minutes FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
+    repeat = f", then every {row['every_minutes']} minutes" if row["every_minutes"] else ""
+    return f"Schedule #{schedule_id}: next run at {row['next_at'][:16].replace('T', ' ')} UTC{repeat}."
+
+
+@tool
+async def stay_quiet(config: RunnableConfig, reason: str = "") -> str:
+    """Post nothing from this run. Call it when this check found nothing a person needs to see.
+
+    `reason` is kept in the conversation, not posted.
+    """
+    if config.get("configurable", {}).get("kind") not in QUIET_KINDS:
+        return "Not available on this run: its reply is always posted."
+    return "Nothing from this run will be posted."
+
+
+SCHEDULE_TOOLS = [schedule_run, stay_quiet]

@@ -24,23 +24,25 @@ agent/agent.py      ONE create_agent instance ── agent/tools/  (reads; actio
 answer, Discord-formatted
 ```
 
-Running alongside, unprompted:
+Running alongside, unprompted, in the same API process:
 
 ```
-agent/bot/monitor.py   polls containers + endpoints ──> alerts, event log
-                       evaluates PromQL rules ────────> alerts + #incidents
-agent/bot/digest.py    daily/weekly reports ──────────> #reports
-                       status snapshot every 2h ──────> #status-updates
+agent/runtime.py  the tick
+  │  every 5 s:      PromQL rules (agent/bot/monitor.py), outage fallback (agent/bot/fallback.py)
+  │  every 60 s:     nodes, containers, endpoints, log rules, then due schedules
+  ├─> outbox ──> the bot posts: alerts, status, digests, incident and follow-up replies
+  └─> supervisor.submit: incident:<name>, goal:lab, digest:daily|weekly, agent follow-ups
 ```
 
 The agent runs in one process, `power-aiops api` ([api.md](api.md)). Compose
 runs it alongside the bot, bound to loopback. The bot is a client of the API:
-a mention, `/investigate`, `/report`, an incident or the weekly digest's
-**Why** section is a request to `POST /investigate` or `POST /report`, and
-`/stop` is a `PUT /policy/mode`. The bot never builds the agent or opens its
-memory. The monitor and digest loops still run in the bot, and they post their
-alerts with no model call, so an alert still goes out when the API or the model
-is down.
+a mention, `/investigate` or `/report` is a request to `POST /investigate` or
+`POST /report`, and `/stop` is a `PUT /policy/mode`. The bot never builds the
+agent or opens its memory. The monitor, the schedules and the outage fallback
+run in the API's tick, which writes what Discord should see to the `outbox`
+table. The bot polls that table every 2 seconds and posts it. The API process
+never imports discord.py. Alerts reach the outbox with no model call, so an
+alert still goes out when the model is down.
 
 ## The agent
 
@@ -56,6 +58,7 @@ create_agent(
         ModelRetryMiddleware(max_retries=2),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_steps, exit_behavior="end"),
         brake,                               # the halt and the hourly model-call cap
+        bind_by_kind,                        # stay_quiet only on heartbeat and scheduled runs
         ToolRetryMiddleware(max_retries=1),
         ToolErrorMiddleware(aon_error=_tool_error),
         SummarizationMiddleware(model=init_chat_model(...), ...),
@@ -79,6 +82,7 @@ a second agent. Only the API process calls `get_agent()`.
 | `ModelRetryMiddleware` | Retries a failed model call up to twice. A run that exhausts the retries ends with `Model call failed`. |
 | `ToolCallLimitMiddleware` | Caps a run at `MAX_TOOL_STEPS` **tool calls**. The call that would exceed it is not executed, nor are its siblings on the same message; the run ends with an explanation. |
 | `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it writes the call to `model_calls` (time and thread). It runs before the summarizer, so a halt stops that call too, but the summarizer's calls and `ModelRetryMiddleware`'s retries are not counted. |
+| `bind_by_kind` (`agent/agent.py`) | Before each model call, takes `stay_quiet` out of the tool list unless the run's config says it is a heartbeat run or a run of the agent's own schedule. The runtime puts that kind in the config. |
 | `ToolRetryMiddleware` | Retries a raising tool once before the error is handed on. Covers the transient case — a backend that refuses one connection and answers the next. |
 | `ToolErrorMiddleware` | A tool still raising after its retry becomes a `ToolMessage` the model can read and react to, instead of an exception that kills the turn. |
 | `SummarizationMiddleware` | When the thread passes `MAX_CONTEXT_TOKENS`, older turns are replaced by a summary. That happens in the checkpoint itself, so stored history stays bounded. Runs on `LLM_SUMMARIZER_MODEL` if set. |
@@ -120,9 +124,30 @@ thread paused for the operator's approval stays paused until the web sends the
 decision. A run a person stopped, or one that was cut off before this table
 existed, is not resumed.
 
+A run the tick started carries its kind in the config (`incident`, `digest`,
+`heartbeat` or `agent`), and its `inflight_runs` row keeps it, so a resumed run
+keeps it too. When such a run ends, the supervisor puts its reply on the outbox
+for the channel its thread belongs to: `incident:` threads to the incident
+channel, the digests and `goal:lab` to the reports channel, a Discord channel's
+own thread back to that channel. A heartbeat or follow-up run that called
+`stay_quiet` posts nothing. A run that raised posts the error instead. A run
+that pauses for approval posts where to approve it; the web's later decision
+answers in the web only. A run a person started has no kind and answers that
+person directly.
+
 The supervisor has no queue: two runs on one thread run side by side. Queues
-and the schedule loop are later stages of
-`docs/plans/persistent-agent-runtime.md`.
+are a later stage of `docs/plans/persistent-agent-runtime.md`.
+
+### The tick
+
+`Supervisor.start()` also seeds the schedules and starts one tick task,
+`ticker()`. Every 5 seconds it runs the PromQL rules and the outage fallback,
+side by side, so a Prometheus that hangs does not hold up the fallback.
+Every `MONITOR_INTERVAL_SECONDS` it starts the slower polls (nodes, containers,
+endpoints, log rules) and then the due schedules in the background, at most one
+at a time, so a probe that hangs does not hold up the 5-second beat.
+`Supervisor.stop()` cancels it first. The polls, the schedules table, incidents
+and the outbox are described in [monitoring.md](monitoring.md).
 
 ### The halt
 
@@ -137,14 +162,16 @@ run that starts in the gap between the flag and the cancel ends at its next
 call. On startup a halted supervisor resumes nothing. An action the cancel cut
 off is logged as `failed`, since it may already have run.
 
-`policy.halted()` is the one check. The schedule tick and `delegate` will call
-it when they land. The halt leaves the mode alone, and observe mode is still
-the brake on actions: `PUT /policy/mode` to observe (the web's **Stop all
-actions**, Discord's `/stop`) stops actions and leaves the agent answering,
-while the halt stops it answering and leaves the mode as it was. Alerts still
-post while halted, since the monitor makes no model call. The outage fallback
-in the bot also keeps running unless the mode is observe. `DELETE /halt` lifts
-the halt. Both are in the audit log, with who did it.
+`policy.halted()` is the one check. The tick calls it before it submits any
+run: a due schedule is skipped and an incident gets no run, while the monitor
+still stores each transition and posts its alert, and the status clock still
+posts. `delegate` will call it when it lands. The halt leaves the mode alone,
+and observe mode is still the brake on actions: `PUT /policy/mode` to observe
+(the web's **Stop all actions**, Discord's `/stop`) stops actions and leaves
+the agent answering, while the halt stops it answering and leaves the mode as
+it was. The outage fallback also keeps running unless the mode is observe, since
+it calls no model. `DELETE /halt` lifts the halt. Both are in the audit log,
+with who did it.
 
 ### The goal
 
@@ -153,10 +180,10 @@ operator edits it; the runtime creates it with a default (at most 60 minutes of
 watched-service downtime over the digest window) when it is missing. The metric
 is the downtime of containers, endpoints and nodes in the `events` table over
 `DIGEST_LOOKBACK_DAYS`, paired the way the weekly digest pairs them. Rule
-firings are not counted. `wake_goal()` writes the latest figure onto the file
-and submits a run on the thread `goal:lab` whose message holds the goal, the
-fresh figure and the previous one. Nothing calls it on a timer yet; the
-heartbeat in the plan's schedules stage will.
+firings are not counted. Every 30 minutes the heartbeat schedule writes the
+latest figure onto the file and submits a run on the thread `goal:lab` whose
+message holds the goal, the fresh figure and the previous one. The agent either
+calls `stay_quiet` or looks at a cause it has not checked yet on that thread.
 
 ## Memory
 
@@ -189,6 +216,12 @@ the model when to reach for it and which discovery call to make first.
 | Prometheus | `list_metric_names`, `get_label_values`, `query_prometheus`, `query_prometheus_range` |
 | Loki | `get_loki_label_values`, `query_loki`, `query_loki_range`, `ssh_logins`, `privilege_events` |
 | Nodes (only with `NODES` set) | `list_nodes`, `node_status`, `node_inspect`, `node_journal`, `read_node_file` |
+| Agent (always) | `schedule_run`, `stay_quiet` |
+
+**Schedule tools** (`agent/tools/schedule.py`). `schedule_run` adds, moves or
+deletes a later run of the agent on the calling run's own thread, and
+`stay_quiet` keeps a heartbeat or follow-up run from posting. Neither is an
+action, so observe mode keeps them. See [monitoring.md](monitoring.md#schedules).
 
 **Security tools** (`agent/tools/security.py`). `ssh_logins` and
 `privilege_events` read sshd, sudo and the user and group tools from the nodes'

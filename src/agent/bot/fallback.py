@@ -11,22 +11,26 @@ The fallback does only what the policy lets run without a person: a step runs on
 verdict for its target is ``run``, since nobody can approve while the model is down. Listing a
 step doesn't override observe, recommend or a protecting rule. No step touches the agent's own
 host (``ctl``). The undo runs in any mode: it only puts back what the fallback itself changed.
+The halt does not stop it: it calls no model.
 
-What has fired and what is left to undo are kept in ``fallback.json`` beside the database, so
-a bot restart mid-outage (every auto-deploy) neither runs a step again nor loses an undo.
+It is a ``StateGraph`` with no model, checkpointed by the agent's own saver on the thread
+``fallback``. Its state is the steps fired this outage and the undos still owed. Each step is
+marked fired in one node and run in the next, so a restart mid-outage (every auto-deploy)
+neither runs a step again nor loses an undo: a run cut off mid-step is not continued, and the
+next check starts from the last checkpoint.
 """
 
-import json
 import logging
-import os
 import uuid
 from collections.abc import Callable
-from pathlib import Path
+from typing import TypedDict
 
 import httpx2 as httpx
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 
-import agent.policy
 from agent.config.settings import settings
+from agent.memory import checkpointer, thread_config
 from agent.policy import FallbackStep, Policy, _target, decide, load_policy, record
 from agent.tools.actions import own_host, power_cap, resume, shed
 from agent.tools.power import power_json
@@ -39,23 +43,11 @@ GOOGLE_MODELS = "https://generativelanguage.googleapis.com/v1beta/models"
 _failures = 0  # failed model checks in a row; a restart only delays the next step by two checks
 
 
-def _path() -> Path:
-    return agent.policy.DB_PATH.with_name("fallback.json")
-
-
-def _load() -> dict:
-    """``{"fired": [step key], "undo": [{"id", "action", "args"}]}``; a missing file is a clean start."""
-    try:
-        return json.loads(_path().read_text())
-    except FileNotFoundError:
-        return {"fired": [], "undo": []}
-
-
-def _save(state: dict) -> None:
-    path = _path()
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=1))
-    os.replace(tmp, path)  # atomic: a crash leaves the old file or the new one, never half
+class State(TypedDict, total=False):
+    power: dict  # the power service's /state this check acts on
+    fired: list[str]  # the keys of the steps run this outage
+    undo: list[dict]  # {"id", "action", "args"} to put back once mains is back, oldest first
+    pending: dict | None  # the step marked fired and not yet run: {"call", "mode"}
 
 
 def _key(step: FallbackStep) -> str:
@@ -78,50 +70,23 @@ def _call(action: str, args: dict, call_id: str = "") -> dict:
     return {"id": call_id or uuid.uuid4().hex, "name": action, "args": args}
 
 
-async def _do(policy: Policy, step: FallbackStep, soc: float, state: dict) -> None:
-    args = dict(step.args)
-    call = _call(step.action, args)
-    node = args.get("node")
-    refusal = ""
+def _refusal(policy: Policy, step: FallbackStep, call: dict) -> str:
+    """Why the fallback may not run this step, or ""."""
+    node = call["args"].get("node")
     if step.action == "power_off_node":
-        refusal = "power_off_node needs the relay board, which is not wired yet"
-    elif node and own_host(node):
-        refusal = f"`{node}` runs the agent itself"
-    elif (verdict := decide(policy, step.action, _target(call)))[0] != "run":
-        refusal = f"{verdict[2]}; the fallback does only what runs without a person"
-    if refusal:
-        logger.warning("fallback: skipped %s %s: %s", step.action, args, refusal)
-        record(THREAD, call, "refused", policy.mode, refusal)
-        return
-    record(THREAD, call, "started", policy.mode, f"charge {soc:.0%} is below {step.below_soc:.0%}, on battery with the model unreachable")
-    try:
-        if step.action == "shed_load":
-            changed, skipped = await shed(args["criticality"], pause=True)
-            undo = {"criticality": args["criticality"], "containers": changed}
-            detail = f"paused {', '.join(changed) or 'nothing'}" + (f"; skipped {'; '.join(skipped)}" if skipped else "")
-        else:
-            # Queued before the call: a timed-out SSH may still have capped the node.
-            state["undo"].append({"id": uuid.uuid4().hex, "action": "set_node_power_cap",
-                                  "args": {"node": node, "level": "full" if args["level"] == "low" else "low"}})
-            _save(state)
-            undo = None
-            detail = f"{node} set to {args['level']} (was: {await power_cap(node, args['level'])})"
-    except Exception as exc:  # noqa: BLE001 - logged, and the next step still runs
-        logger.warning("fallback: %s %s failed: %s", step.action, args, exc)
-        record(THREAD, call, "failed", policy.mode, str(exc))
-        return
-    if undo and undo["containers"]:
-        state["undo"].append({"id": uuid.uuid4().hex, "action": "restore_load", "args": undo})
-        _save(state)
-    logger.warning("fallback: %s %s: %s", step.action, args, detail)
-    record(THREAD, call, "done", policy.mode, detail)
+        return "power_off_node needs the relay board, which is not wired yet"
+    if node and own_host(node):
+        return f"`{node}` runs the agent itself"
+    if (verdict := decide(policy, step.action, _target(call)))[0] != "run":
+        return f"{verdict[2]}; the fallback does only what runs without a person"
+    return ""
 
 
-async def _undo(policy: Policy, entry: dict) -> bool:
+async def _undo(mode: str, entry: dict) -> bool:
     """Try one undo; True once it is done. A partly failed restore keeps only what is left."""
     action, args = entry["action"], entry["args"]
     call = _call(action, args, entry["id"])  # one id per undo: the audit keeps its first failure and its done
-    record(THREAD, call, "started", policy.mode, "mains is back")
+    record(THREAD, call, "started", mode, "mains is back")
     try:
         if action == "restore_load":
             left = await resume(args["containers"])
@@ -133,46 +98,115 @@ async def _undo(policy: Policy, entry: dict) -> bool:
             detail = f"{args['node']} set to {args['level']} (was: {await power_cap(args['node'], args['level'])})"
     except Exception as exc:  # noqa: BLE001 - stays queued for the next check
         logger.warning("fallback: undo %s %s failed, will retry: %s", action, args, exc)
-        record(THREAD, call, "failed", policy.mode, str(exc))
+        record(THREAD, call, "failed", mode, str(exc))
         return False
     logger.warning("fallback: undo %s: %s", action, detail)
-    record(THREAD, call, "done", policy.mode, detail)
+    record(THREAD, call, "done", mode, detail)
     return True
 
 
+def _graph(policy_now: Callable[[], Policy]) -> StateGraph:
+    async def check(state: State) -> Command:
+        """Undo once mains is back, or count a failed model check and go for the next step.
+        ``step`` runs the graph only for a reading past the ride-through that may need one of them."""
+        global _failures
+        if state["power"]["mains"]["up"]:
+            return Command(goto="restore")
+        _failures = 0 if await model_reachable() else _failures + 1
+        return Command(goto="pick" if _failures >= 2 else END)
+
+    def pick(state: State) -> Command:
+        """Mark the next due step fired, before it runs: a crash mid-step must not run it again."""
+        # Read again before each step: a stop (observe) mid-check stops the steps left.
+        policy, soc = policy_now(), state["power"]["battery"]["soc"]
+        fired = state.get("fired", [])
+        due = next((s for s in policy.fallback if _key(s) not in fired and soc < s.below_soc), None)
+        if policy.mode == "observe" or due is None:
+            return Command(goto=END, update={"pending": None})
+        fired = [*fired, _key(due)]
+        args = dict(due.args)
+        call = _call(due.action, args)
+        if refusal := _refusal(policy, due, call):
+            logger.warning("fallback: skipped %s %s: %s", due.action, args, refusal)
+            record(THREAD, call, "refused", policy.mode, refusal)
+            return Command(goto="pick", update={"fired": fired, "pending": None})
+        record(THREAD, call, "started", policy.mode, f"charge {soc:.0%} is below {due.below_soc:.0%}, on battery with the model unreachable")
+        undo = state.get("undo", [])
+        if due.action == "set_node_power_cap":
+            # Queued before the call: a timed-out SSH may still have capped the node.
+            undo = [*undo, {"id": uuid.uuid4().hex, "action": "set_node_power_cap",
+                            "args": {"node": args["node"], "level": "full" if args["level"] == "low" else "low"}}]
+        return Command(goto="act", update={"fired": fired, "undo": undo, "pending": {"call": call, "mode": policy.mode}})
+
+    async def act(state: State) -> Command:
+        """Run the step ``pick`` marked, and queue the undo of what it changed."""
+        call, mode = state["pending"]["call"], state["pending"]["mode"]
+        args, undo = call["args"], state.get("undo", [])
+        try:
+            if call["name"] == "shed_load":
+                changed, skipped = await shed(args["criticality"], pause=True)
+                if changed:
+                    undo = [*undo, {"id": uuid.uuid4().hex, "action": "restore_load",
+                                    "args": {"criticality": args["criticality"], "containers": changed}}]
+                detail = f"paused {', '.join(changed) or 'nothing'}" + (f"; skipped {'; '.join(skipped)}" if skipped else "")
+            else:
+                detail = f"{args['node']} set to {args['level']} (was: {await power_cap(args['node'], args['level'])})"
+        except Exception as exc:  # noqa: BLE001 - logged, and the next step still runs
+            logger.warning("fallback: %s %s failed: %s", call["name"], args, exc)
+            record(THREAD, call, "failed", mode, str(exc))
+            return Command(goto="pick", update={"pending": None})
+        logger.warning("fallback: %s %s: %s", call["name"], args, detail)
+        record(THREAD, call, "done", mode, detail)
+        return Command(goto="pick", update={"undo": undo, "pending": None})
+
+    async def restore(state: State) -> dict:
+        """Undo in reverse; what fails stays queued for the next check."""
+        mode = policy_now().mode
+        owed = [{**e, "args": dict(e["args"])} for e in reversed(state.get("undo", []))]  # _undo trims a partial restore
+        left = [e for e in owed if not await _undo(mode, e)]
+        return {"fired": [], "undo": left[::-1]}
+
+    graph = StateGraph(State)
+    graph.add_node("check", check, destinations=("restore", "pick", END))
+    graph.add_node("pick", pick, destinations=("act", "pick", END))
+    graph.add_node("act", act, destinations=("pick",))
+    graph.add_node("restore", restore)
+    graph.add_edge(START, "check")
+    graph.add_edge("restore", END)
+    return graph
+
+
+async def owed() -> State:
+    """The steps fired this outage and the undos still owed, from the last checkpoint."""
+    graph = _graph(load_policy).compile(checkpointer=await checkpointer())
+    return (await graph.aget_state(thread_config(THREAD))).values
+
+
 async def step(power: dict, policy_now: Callable[[], Policy] = load_policy) -> None:
-    """One check against the power service's ``/state``."""
+    """One check against the power service's ``/state``: one run of the graph on the thread ``fallback``,
+    when the reading may call for a step or an undo. A quiet reading writes no checkpoint: at one
+    check every 5 s, three checkpoints each would grow ``memory.db`` for good."""
     global _failures
-    policy = policy_now()
-    mains, soc = power["mains"], power["battery"]["soc"]
-    state = _load()
+    # ponytail: compiled per check (every 5 s, a few ms); cache it if that ever shows up in a profile
+    graph = _graph(policy_now).compile(checkpointer=await checkpointer())
+    config, policy, mains = thread_config(THREAD), policy_now(), power["mains"]
     if mains["up"]:
-        if mains["for_sec"] >= policy.ride_through_sec:
-            _failures = 0
-            if state["fired"] or state["undo"]:
-                left = [e for e in reversed(state["undo"]) if not await _undo(policy, e)]
-                _save({"fired": [], "undo": left[::-1]})
+        if mains["for_sec"] < policy.ride_through_sec:
+            return
+        _failures = 0
+        owed = (await graph.aget_state(config)).values
+        if not (owed.get("fired") or owed.get("undo")):
+            return
+    elif mains["for_sec"] <= policy.ride_through_sec or policy.mode == "observe" or not policy.fallback:
         return
-    if mains["for_sec"] <= policy.ride_through_sec or policy.mode == "observe" or not policy.fallback:
-        return
-    _failures = 0 if await model_reachable() else _failures + 1
-    if _failures < 2:
-        return
-    for s in policy.fallback:
-        if _key(s) not in state["fired"] and soc < s.below_soc:
-            # Read again before each step: a stop (observe) mid-check stops the steps left.
-            if (current := policy_now()).mode == "observe":
-                return
-            state["fired"].append(_key(s))
-            _save(state)  # before acting: a crash mid-step must not run it again
-            await _do(current, s, soc, state)
+    await graph.ainvoke({"power": power}, config)
 
 
 _last_error = ""
 
 
 async def tick() -> None:
-    """The monitor's 5 s check; never raises, so the loop keeps running. Logs a failure once, not every 5 s."""
+    """The runtime's 5 s check; never raises, so the tick keeps running. Logs a failure once, not every 5 s."""
     global _last_error
     try:
         await step(await power_json("/state"))
