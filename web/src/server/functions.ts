@@ -12,6 +12,7 @@ import { ROLES, can, modePermission } from '@/lib/roles'
 import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
 import { auth, operator, signedInUser } from './auth.server'
+import { decide } from './chat.server'
 
 // The signed-in user if their role allows `permissions`; otherwise a 401 or 403 and the reason.
 async function allowed(permissions: Parameters<typeof can>[1]) {
@@ -85,6 +86,20 @@ export const stopRun = createServerFn({ method: 'POST' })
       throw new Error('Sign in first.')
     }
     return agentJson<{ stopped: number }>(`/threads/${encodeURIComponent(data.threadId)}/run`, { method: 'DELETE' })
+  })
+
+// Approve or reject what a run holds on a thread the web shows read-only, from its transcript. Any role may decide,
+// as in the chat; a Discord DM's, like its transcript, only an admin. The run goes on as the run it paused.
+export const decideHeld = createServerFn({ method: 'POST' })
+  .validator(z.object({ threadId: z.string().min(1).max(100), decisions: z.record(z.string().min(1).max(200), z.boolean()) }))
+  .handler(async ({ data }) => {
+    const user = await signedInUser(getRequest().headers)
+    if (!user) {
+      setResponseStatus(401)
+      throw new Error('Sign in first.')
+    }
+    const who = { actor: `user:${user.email}`, operator: operator(user) }
+    return { error: await decide(data.threadId, data.decisions, who, user.role === 'admin') }
   })
 
 export const listTools = createServerFn().handler(

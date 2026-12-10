@@ -12,7 +12,7 @@ database holds the people who can sign in.
 | Chat | `/c/{thread}` | Ask questions and watch the answer stream in, with a card for every tool call. `/` opens a new conversation. Closing the tab leaves the agent working: open the conversation again, here or on another device, and it picks up the answer in progress. **Stop** stops the run. |
 | History | `/conversations` | Every conversation the agent remembers, searchable and filterable by source: this app, Discord, or API and eval runs. |
 | Reports | `/reports` | The daily or weekly digest the bot posts to Discord, rendered on demand, and incident reports: pick a container and it opens as a conversation. |
-| Transcript | `/transcripts/{thread}` | One conversation laid out for review: per-turn outcome (answered, failed, no answer), duration, tool calls with arguments, results and latency, token counts, a per-tool table, and the raw JSON to download. |
+| Transcript | `/transcripts/{thread}` | One conversation laid out for review: per-turn outcome (answered, failed, no answer), duration, tool calls with arguments, results and latency, token counts, a per-tool table, and the raw JSON to download. An action the run holds waits at the top with **Approve** and **Deny**. |
 | Users | `/users` | Admins only: add people, change their role, set a new password, remove them. |
 | Sign in | `/login` | Email and password. The only page open to someone who is not signed in. |
 
@@ -41,7 +41,13 @@ with a Discord channel. A background run that a web chat delegated
 (`bg:web-<id>:<n>`) opens as a chat too, so an action it holds can be approved
 there; the Overview's Review button goes to it. Discord and API threads open
 read-only as transcripts; continuing them from the web would write into that
-channel's history. Command
+channel's history. So do incident, goal check and report threads, and the
+background runs of all of these. When a run on one of them holds an action, its
+transcript lists each held call with **Approve** and **Deny**, and sends the
+decisions together once every call has one. That is the request the chat sends,
+from the same roles, and the audit names who decided. The run then goes on as the
+run that paused, so an incident's answer still goes to the incident channel and
+a DM's to the DM. The transcript has no box for a new question. Command
 results are not stored in agent memory, so a reloaded chat shows the
 investigations but not the command output.
 
@@ -54,8 +60,9 @@ counts as a DM when any run on it came from one, a delegated run of a DM
 included. A Discord thread that no run has recorded as a shared channel, such as
 one from before runs carried a surface, counts as a DM too. Shared-channel,
 web, API and runtime threads stay open to every signed-in user. The web server
-sets the API's `include_dm` (on `/threads`, `/threads/{id}` and `/audit`) for an
-admin; anyone holding the API key can set it too.
+sets the API's `include_dm` (on `/threads`, `/threads/{id}`, `/audit` and a
+decision sent to `/investigate/stream`) for an admin, so only an admin can
+approve or reject what a DM run holds. Anyone holding the API key can set it too.
 
 ## Signing in and roles
 

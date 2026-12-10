@@ -281,8 +281,9 @@ incident channel, the digests and `goal:lab` to the reports channel, a Discord
 channel's own thread back to that channel (a `chat` reply as plain text, the
 rest as embeds). The dream posts nothing. A heartbeat or follow-up run that
 called `stay_quiet` posts nothing. A run that raised posts the error instead. A
-run that pauses for approval posts where to approve it; the web's later
-decision answers in the web only. A halt that stops `chat` runs, in flight or
+run that pauses for approval posts where to approve it. The web's decision
+resumes it with the kind on its row, so its answer goes out as the paused run's
+would have, and the web shows it too. A halt that stops `chat` runs, in flight or
 queued, posts the halt sentence once in each of their channels. Any other run
 answers whoever waits on it, or the clients following its thread.
 
@@ -301,7 +302,8 @@ The child runs for the parent's actor on the parent's surface, so a shared
 channel's child has no action either. It asks only where the policy says. The
 web opens a web chat's child (`bg:web-<id>:<n>`) as a chat, so a person
 approves or rejects an action it holds there, and the run that decision
-resumes still sends its answer back to the parent conversation.
+resumes still sends its answer back to the parent conversation. Any other
+child's held action is decided on its transcript page, with the same result.
 
 ### Who a run is for
 
@@ -322,7 +324,10 @@ The bot sends the actor and the surface it read from the message, and the web
 server sends `web`. The API takes them from the request body and trusts them
 as far as it trusts the API key, as it trusts `X-Operator`; a client cannot
 claim the service actor, `local` or the `schedule` surface. `X-Operator` stays
-the audit's "by" on a decision and is not the run's actor. The audit's `actor`
+the audit's "by" on a decision and is not the run's actor. A decision resumes
+the paused run as that run, with the actor and surface on its row: approving an
+incident's restart does not make the incident run the approver's, and a held
+call on a shared channel's thread stays refused. The audit's `actor`
 column stores the web's `email (role)` as `user:<email>` and the bot's
 `discord:<name> (<id>)` as `user:discord:<id>`, so a person's decisions and
 their runs' actions carry the same name.

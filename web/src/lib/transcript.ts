@@ -44,6 +44,10 @@ export const sourceOf = (threadId: string): Source =>
 
 export const newThreadId = () => `web-${crypto.randomUUID()}`
 
+// The calls a paused run holds for a decision (`awaiting_approval`), from the turn that asked for them.
+export const heldCalls = (messages: Array<TranscriptMessage>, awaiting: Array<string>): Array<ToolCall> =>
+  messages.flatMap((m) => (m.tool_calls ?? []).filter((c) => awaiting.includes(c.id)))
+
 // How the agent's approval step records a call the person denied.
 export const wasDenied = (result?: TranscriptMessage) => !!result?.content.startsWith('User rejected the tool call')
 

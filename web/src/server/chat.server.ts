@@ -125,6 +125,21 @@ async function relay(writer: Writer, body: ReadableStream<Uint8Array>, decisions
   close()
 }
 
+// A decision on what a run holds on a thread the web shows as a transcript only (an incident, a goal check, a report,
+// a Discord DM, or a background run of one): the request the chat sends, read to the end. The run's error, if any.
+// `includeDm` for an admin only: without it the API answers a DM with 404, as it does for its transcript.
+export async function decide(threadId: string, decisions: Record<string, boolean>, who: Who, includeDm: boolean) {
+  const response = await agentFetch(`/investigate/stream${includeDm ? '?include_dm=true' : ''}`, {
+    method: 'POST',
+    body: JSON.stringify({ thread_id: threadId, decisions, actor: who.actor, surface: 'web' }),
+    headers: { 'X-Operator': who.operator },
+  })
+  for await (const { event, data } of serverSentEvents(response.body!)) {
+    if (event === 'error') return String(data.message)
+  }
+  return null
+}
+
 // Follows the run in flight on a thread, from its start, for a tab that opened while it runs. 204: none is.
 export async function resumeResponse(threadId: string, signal: AbortSignal): Promise<Response> {
   const response = await agentFetch(`/threads/${encodeURIComponent(threadId)}/stream`, { signal })

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { parseCommand } from './commands.ts'
 import type { TranscriptMessage } from './transcript.ts'
-import { beforeRunInFlight, sourceOf, toUIMessages, turnsOf } from './transcript.ts'
+import { beforeRunInFlight, heldCalls, sourceOf, toUIMessages, turnsOf } from './transcript.ts'
 
 const at = (s: number) => new Date(Date.UTC(2026, 8, 27, 12, 0, s)).toISOString()
 
@@ -75,4 +75,15 @@ test('a run still going is replayed from its question, so its partial steps are 
   const messages = toUIMessages(thread.slice(0, 4))
   assert.deepEqual(beforeRunInFlight(messages, false), messages)
   assert.deepEqual(beforeRunInFlight(messages, true).map((m) => m.id), ['h1'])
+})
+
+test('the calls a paused run holds come from the turn that asked, on any thread', () => {
+  // An incident on a node's container: the web shows it as a transcript, and its held restart is decided there.
+  const incident: Array<TranscriptMessage> = [
+    { id: 'h1', type: 'human', content: 'nginx went down', at: at(0) },
+    { id: 'a1', type: 'ai', content: '', at: at(2), tool_calls: [{ id: 'r1', name: 'restart_container', args: { container: 'pi1/nginx' } }] },
+  ]
+  assert.deepEqual(heldCalls(incident, ['r1']), [{ id: 'r1', name: 'restart_container', args: { container: 'pi1/nginx' } }])
+  assert.deepEqual(heldCalls(incident, []), [])
+  assert.deepEqual(heldCalls(thread, ['r1']), [])
 })
