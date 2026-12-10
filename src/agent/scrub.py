@@ -18,17 +18,27 @@ _SHAPES = (
     # A truncated block (no END line) is removed up to the next quote, so JSON stays valid.
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[^\"']*)", re.DOTALL), REDACTED),
     (re.compile(r"(?i)(\bbearer\s+)[\w.~+/=-]+"), rf"\1{REDACTED}"),
-    (
-        # The optional backslashes: the same pair inside a JSON string, quotes escaped.
-        re.compile(r"(?i)\b([\w.-]*(?:password|passwd|secret|token|api[_-]?key)\\?['\"]?\s*[=:]\s*\\?['\"]?)[^\s'\",;&}\\]+"),
-        rf"\1{REDACTED}",
-    ),
     (re.compile(r"\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+"), REDACTED),  # JWT
     (re.compile(r"\b[\w-]{23,28}\.[\w-]{6,7}\.[\w-]{27,}"), REDACTED),  # Discord bot token
     (re.compile(r"\bsk-[\w-]{16,}"), REDACTED),  # OpenAI-style key
     (re.compile(r"\bAIza[\w-]{35}"), REDACTED),  # Google API key
-    (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b"), "[email]"),
+    # Not a systemd template unit such as user@1000.service or getty@tty1.service.
+    (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.(?!(?:service|socket|scope|timer|target|mount|slice|path|device|swap)\b)[A-Za-z]{2,}\b"), "[email]"),
 )
+
+# `password=`, `token: "..."`, `"secret": "..."`: a quoted value is redacted to its closing quote
+# (the quotes kept, so JSON stays valid), an unquoted one to the next space or separator.
+# The optional backslashes: the same pair inside a JSON string, its quotes escaped.
+_PAIR = re.compile(
+    r"(?i)\b([\w.-]*(?:password|passwd|secret|token|api[_-]?key)\\?['\"]?\s*[=:]\s*)"
+    r"(\\?\"(?:[^\"\\\n]|\\[^\"\n])*\\?\"|'[^'\n]*'|(?!(?:null|true|false)\b)[^\s'\",;&}\\]+)"
+)
+
+
+def _redact_pair(m: re.Match) -> str:
+    quote = re.match(r"\\?[\"']", m[2])
+    return m[1] + (quote[0] + REDACTED + quote[0] if quote else REDACTED)
+
 
 # Text an SSH client chooses and sshd logs: a disconnect reason, a protocol banner. Hashed to the end of the line.
 _CLIENT_TEXT = re.compile(
@@ -51,7 +61,9 @@ def hash_user(name: str) -> str:
 
 
 def _own_secrets() -> list[str]:
-    values = (getattr(settings, f) for f in type(settings).model_fields if f.endswith(_SECRET_SUFFIXES))
+    # NODE_SSH_KEY ends in "key" but holds a file path, not a secret.
+    names = (f for f in type(settings).model_fields if f.endswith(_SECRET_SUFFIXES) and f != "node_ssh_key")
+    values = (getattr(settings, f) for f in names)
     # ponytail: under 8 characters is not worth hiding, and would blank common words.
     return sorted({v for v in values if isinstance(v, str) and len(v) >= 8}, key=len, reverse=True)
 
@@ -75,5 +87,6 @@ def scrub(value):
         value = value.replace(secret, REDACTED)
     for pattern, replacement in _SHAPES:
         value = pattern.sub(replacement, value)
+    value = _PAIR.sub(_redact_pair, value)  # after the shapes: `token: Bearer x` loses both words
     value = _CLIENT_TEXT.sub(lambda m: m[1] + hash_user(m[2]) + (m[3] or ""), value)
     return _INVALID_USER.sub(_hash_invalid, value)

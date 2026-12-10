@@ -130,8 +130,10 @@ compares each node's containers with `EXPECTED_CONTAINERS`. See
 **Scrubbing** (`agent/scrub.py`). One function replaces private keys, bearer
 tokens, `password=`/`token=`/`secret=` pairs, Discord, OpenAI-style and Google
 keys, JWTs, email addresses and the exact values of the agent's own secrets
-(every setting whose name ends in `token`, `key`, `password` or `secret`), and
-hashes the name in sshd's "invalid user" lines (`unknown#<6 hex>`). It runs on
+(every setting whose name ends in `token`, `key`, `password` or `secret`, except
+`NODE_SSH_KEY`, which holds a path), and hashes the text an SSH client chooses:
+the name in sshd's "invalid user" lines (`unknown#<6 hex>`) and a disconnect
+reason. A quoted value is redacted to its closing quote. It runs on
 every tool result before the model reads it, on the audit log's `args` and
 `detail` (except the detail of `approved`, `rejected` and `mode` events, which a
 person wrote), on answers and reports, and on transcripts served by `/threads`.

@@ -80,9 +80,23 @@ def test_scrub_replaces_each_secret_shape(text, secret):
     assert secret not in scrub.scrub(text)
 
 
-def test_scrub_leaves_ordinary_text_alone():
-    text = "ssh admin@192.168.88.11; max_tokens: 1200; Failed password for admin from 10.0.0.1 port 22 ssh2"
+def test_scrub_leaves_ordinary_text_alone(monkeypatch):
+    monkeypatch.setattr(settings, "node_ssh_key", "/app/data/ssh/id_ed25519")  # a path, not a secret
+    text = (
+        "ssh admin@192.168.88.11; max_tokens: 1200; Failed password for admin from 10.0.0.1 port 22 ssh2; "
+        'unit="user@1000.service" getty@tty1.service; key /app/data/ssh/id_ed25519; {"token": null, "secret": false}'
+    )
     assert scrub.scrub(text) == text
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ('DB_PASSWORD="hunter2 with spaces" next', 'DB_PASSWORD="[redacted]" next'),
+    ("password: 'a b c' next", "password: '[redacted]' next"),
+    (json.dumps({"q": 'password="a b" x'}), json.dumps({"q": 'password="[redacted]" x'})),
+    ("token: Bearer abc.def", "token: [redacted] [redacted]"),
+])
+def test_scrub_redacts_a_quoted_value_whole_and_keeps_its_quotes(text, expected):
+    assert scrub.scrub(text) == expected
 
 
 def test_scrub_replaces_the_agents_own_secret_values(monkeypatch):
