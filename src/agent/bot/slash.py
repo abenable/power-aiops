@@ -4,6 +4,8 @@ The bot holds no cluster credential and no database (no Docker socket, no node k
 token, no ``data/``): it asks the API, and a run it submits carries the invoker and the surface (``who``).
 """
 
+import logging
+from datetime import timedelta
 from urllib.parse import quote
 
 import discord
@@ -15,14 +17,28 @@ from agent.alerting.discord import post_report
 from agent.bot.utils import api_request, ask, format_container_list, refusal, split_discord_text, who
 from agent.config.settings import settings
 
+logger = logging.getLogger(__name__)
+
 # The API probes every endpoint and node for these; give it longer than a plain call.
 _SLOW = httpx.Timeout(10, read=60)
+# Discord takes follow-ups for 15 minutes after the command; this leaves time for the last pieces to go.
+_WINDOW_LEFT = timedelta(minutes=1)
 
 
 async def _send_chunks(interaction: discord.Interaction, text: str) -> None:
-    """Send a possibly-long result as one or more followup messages."""
-    for chunk in split_discord_text(text) or ["(empty result)"]:
-        await interaction.followup.send(chunk)
+    """Send a possibly-long result as one or more followup messages. An answer that comes back after
+    Discord's 15-minute follow-up window (a long investigation) goes to the channel through the outbox."""
+    chunks = split_discord_text(text) or ["(empty result)"]
+    for i, chunk in enumerate(chunks):
+        if discord.utils.utcnow() < interaction.expires_at - _WINDOW_LEFT:
+            try:
+                await interaction.followup.send(chunk)
+                continue
+            except discord.HTTPException as exc:  # the window closed anyway (a clock off, a slow send)
+                logger.warning("follow-up refused (%s); posting the rest through the outbox", exc)
+        rest = "\n".join(chunks[i:])
+        await api_request("POST", "/outbox", json={"channel_id": interaction.channel_id, "body": f"{interaction.user.mention} {rest}"})
+        return
 
 
 # The web app's words for each mode (web/src/lib/policy.ts).

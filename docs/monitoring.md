@@ -6,8 +6,18 @@ digests, the status clock and the agent's own follow-ups), and runs the outage
 fallback. It never imports discord.py. What it has to say goes into the
 `outbox` table in `agent.db`, and the bot posts each row from there. A row
 whose post fails stays for the next round, so an alert written while Discord
-or the bot is down goes out once they are back. Rows older than a day are
+or the bot is down goes out once they are back. A row posted more than a
+minute after it was written starts with the time it was written, since
+Discord shows only when a message was posted. Rows older than a day are
 dropped, posted or not.
+
+Delivery is at least once. The bot marks a row delivered through the API after
+posting it. If that call fails (the API is restarting), the bot keeps the row's
+id and marks it again at the start of the next round, before it reads the
+outbox, so the row is not posted twice. A row can still post twice in two
+cases: the bot restarts between the post and the mark, or a long report or
+answer fails partway, since the next round posts all of it again. An alert is
+never dropped to avoid a duplicate.
 
 ## The monitor
 
@@ -196,7 +206,10 @@ fires once, at least 5 minutes out, or repeats every 30 minutes or more. When it
 fires, the agent gets the message it left itself. The reply goes back to the
 Discord channel or DM the thread belongs to, or to the reports channel for any
 other thread. The tool returns the row id and runs nothing itself. It is not an
-action, so it works in observe mode too.
+action, so it works in observe mode too. One thread holds at most
+`MAX_FOLLOW_UPS_PER_THREAD` (5) rows of its own at once. Past that,
+`schedule_run` refuses a new one and lists the thread's rows, so the agent can
+move or delete one instead. Moving a row is always allowed.
 
 `stay_quiet` is offered only on heartbeat runs and on runs of the agent's own
 schedules. Incident and digest runs, and every run a person started, always

@@ -376,11 +376,16 @@ class Supervisor:
         until ``set_halt(False)`` lifts it.
         """
         state = set_halt(True, by)
+        stopped = [*self.queue, *self.active.values()]
         self._drop(list(self.queue), "cancelled")
         tasks = list(self.runs)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # A Discord message's run answers in its channel, so the halt says so there too, once per channel.
+        chats = {_destination("chat", r.thread_id)[0] for r in stopped if r.config["configurable"].get("kind") == "chat"}
+        for channel in chats - {None}:
+            outbox.put(channel, HALTED)
         return state
 
     async def tail(self, thread_id: str, after: int = 0, run_id: str | None = None):
@@ -425,6 +430,10 @@ class Supervisor:
             seed(datetime.now(UTC))
         except Exception:  # noqa: BLE001 - the tick still polls; the schedules are seeded at the next start
             logger.exception("could not seed the schedules")
+        try:  # before the first tick, so an undo owed from before the graph is still made
+            await fallback.migrate(DB_PATH.with_name("fallback.json"))
+        except Exception:  # noqa: BLE001 - the file stays, and the next start tries again
+            logger.exception("could not carry fallback.json over into the fallback's state")
         self.ticker = asyncio.create_task(ticker())
 
     async def stop(self) -> None:

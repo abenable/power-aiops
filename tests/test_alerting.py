@@ -1,6 +1,7 @@
 """Tests for Discord alerting helpers."""
 
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx2 as httpx
@@ -182,3 +183,51 @@ def test_an_answer_without_a_title_is_posted_as_plain_text_in_pieces():
     sent = [c.args[0] for c in channel.send.await_args_list]
     assert len(sent) == 2 and all(len(m) <= 1900 for m in sent) and "embed" not in channel.send.call_args.kwargs
     assert outbox.pending() == []
+
+
+def test_a_failed_delivered_mark_does_not_post_the_row_twice(monkeypatch):
+    """The post went out but the API went down before it heard so: the next round marks the row, it does not post it again."""
+    from agent import outbox
+    from agent.alerting import discord as alerting
+
+    monkeypatch.setattr(alerting, "_posted", set())
+    outbox.put(1, "Container `loki` is now exited", title="Container down", severity="critical")
+    channel = AsyncMock()
+    bot = MagicMock()
+    bot.get_channel.return_value = channel
+    real = alerting.api_request
+    down = [True]
+
+    async def api_request(method, path, **kw):
+        if method == "POST" and down[0]:
+            raise httpx.ConnectError("api restarting")
+        return await real(method, path, **kw)
+
+    monkeypatch.setattr(alerting, "api_request", api_request)
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(alerting.post_outbox(bot))
+    with pytest.raises(httpx.ConnectError):  # still down: the mark fails again, before anything is fetched
+        asyncio.run(alerting.post_outbox(bot))
+    down[0] = False
+    asyncio.run(alerting.post_outbox(bot))
+    assert channel.send.await_count == 1 and outbox.pending() == [] and alerting._posted == set()
+
+
+def test_a_row_posted_late_says_when_it_was_written():
+    """Discord shows the post time: an alert from before the bot came back must not read as new."""
+    from agent import outbox
+    from agent.alerting.discord import post_outbox
+
+    outbox.put(1, "Container `loki` is now exited", title="Container down", severity="critical")
+    outbox.put(7, "`loki` is back.")
+    with outbox._db() as db:
+        db.execute("UPDATE outbox SET at = datetime('now', '-2 hours') WHERE channel_id = 1")
+        (at,) = db.execute("SELECT at FROM outbox WHERE channel_id = 1").fetchone()
+    written = int(datetime.fromisoformat(at).replace(tzinfo=UTC).timestamp())
+    channel = AsyncMock()
+    bot = MagicMock()
+    bot.get_channel.return_value = channel
+    asyncio.run(post_outbox(bot))
+    alert, answer = channel.send.await_args_list
+    assert alert.kwargs["embed"].description == f"*From <t:{written}:f>, posted late.*\nContainer `loki` is now exited"
+    assert answer.args[0] == "`loki` is back."  # posted at once: no note
