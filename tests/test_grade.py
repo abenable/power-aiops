@@ -1,6 +1,7 @@
 import ast
 import importlib.util
 import json
+import tomllib
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("grade", Path(__file__).parents[1] / "eval/grade.py")
@@ -133,7 +134,7 @@ def test_failed_and_rejected_live_runs_become_tasks_graded_on_the_tools_they_wer
                 ("bbbbbbbb-1", "incident:loki", "failed", "incident", "This alert was just posted", None, 1, 1),
                 ("cccccccc-1", "web-2", "done", None, "restart loki", None, None, None),  # paused for approval
                 ("dddddddd-1", "web-2", "done", None, None, "rejected `restart_container` on `loki` by able", 0, 1),
-                ("eeeeeeee-1", "web-3", "done", None, "check the router", None, 0, 0),
+                ("eeeeeeee-1", "web-3", "done", None, "check the router 🙂", None, 0, 0),
             ],
         )
         conn.executemany(
@@ -151,4 +152,6 @@ def test_failed_and_rejected_live_runs_become_tasks_graded_on_the_tools_they_wer
     assert (out / "live-dddddddd/instruction.md").read_text() == "restart loki\n"
     # With no model call offered anything, the grader keeps its own list.
     assert json.loads((out / "live-eeeeeeee/tests/expected.json").read_text()) == {"sections": False}
+    # A question from Discord may hold an emoji; task.toml still parses.
+    assert tomllib.loads((out / "live-eeeeeeee/task.toml").read_text())["task"]["description"] == "check the router 🙂"
     assert analyze.task_of(Path("jobs/j/live-bbbbbbbb__x1y2/verifier/reward.json")) == "live-bbbbbbbb"

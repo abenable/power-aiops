@@ -531,6 +531,14 @@ def test_a_model_call_that_raises_is_a_step_with_its_error_even_with_no_row_from
     assert (kind, json.loads(args), status, detail) == ("model", ["docker_status"], "error", "endpoint down")
 
 
+def test_a_trace_that_cannot_be_written_fails_no_call(monkeypatch, tmp_path):
+    """A retry after a failed trace would run the calls of that step again, actions included."""
+    monkeypatch.setattr(traces, "DB_PATH", tmp_path)  # a directory: every trace write fails
+    _agent_checks(monkeypatch)
+    assert asyncio.run(investigate.investigate("is the api up?", thread_id="no-trace")) == "Up."
+    traces.incident_outcome("api", "recovered")  # nor does an outcome the monitor or the fallback adds raise
+
+
 def test_an_action_cut_off_by_a_halt_is_logged(monkeypatch):
     _set_policy(SELF_HEAL)
 

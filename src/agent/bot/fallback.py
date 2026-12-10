@@ -92,20 +92,22 @@ async def _undo(mode: str, entry: dict) -> bool:
     try:
         if action == "restore_load":
             left = await resume(args["containers"])
+            for name in args["containers"]:  # each as it comes back: a partial restore keeps only the rest
+                if name not in left:
+                    traces.incident_outcome(name, f"undone by the outage fallback: resumed {name}")
             if left:
                 args["containers"] = list(left)
                 raise RuntimeError("; ".join(f"`{n}`: {why}" for n, why in left.items()))
             detail = f"resumed {', '.join(entry['args']['containers'])}"
         else:
             detail = f"{args['node']} set to {args['level']} (was: {await power_cap(args['node'], args['level'])})"
+            traces.incident_outcome(args["node"], f"undone by the outage fallback: {detail}")
     except Exception as exc:  # noqa: BLE001 - stays queued for the next check
         logger.warning("fallback: undo %s %s failed, will retry: %s", action, args, exc)
         record(THREAD, call, "failed", mode, str(exc), actor=SERVICE)
         return False
     logger.warning("fallback: undo %s: %s", action, detail)
     record(THREAD, call, "done", mode, detail, actor=SERVICE)
-    for target in args.get("containers") or [args["node"]]:
-        traces.incident_outcome(target, f"undone by the outage fallback: {detail}")
     return True
 
 

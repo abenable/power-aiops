@@ -12,6 +12,7 @@ import asyncio
 import functools
 import importlib.util
 import json
+import logging
 import sqlite3
 import time
 from contextlib import contextmanager, suppress
@@ -29,6 +30,8 @@ from agent.scrub import scrub
 GRADER = Path(__file__).resolve().parents[2] / "eval" / "grade.py"
 CHECKS = ("format", "errored", "valid_tools", "tool_calls")  # the grader's checks that need no lab
 RECENT = "-1 days"  # how long after an incident run a recovery or an undo is still its outcome
+
+logger = logging.getLogger(__name__)
 
 
 def schema(conn: sqlite3.Connection) -> None:
@@ -91,28 +94,34 @@ def step(kind: str, name: str, status: str, *, args="", rule: str = "", detail: 
     row = (datetime.now(UTC).isoformat(timespec="seconds"), str(c.get("run_id", "")), str(c.get("thread_id", "")),
            kind, name, args, rule, status, scrub(str(detail))[:2000], *tokens,
            None if started is None else int((time.monotonic() - started) * 1000))
-    if conn is not None:
+    if conn is not None:  # the brake's transaction: there a failure stops the call it would have counted
         conn.execute(_INSERT, row)
         return
-    with _db() as db:
-        db.execute(_INSERT, row)
+    try:
+        with _db() as db:
+            db.execute(_INSERT, row)
+    except sqlite3.Error:  # after the call ran: a trace that fails must not fail the call, or a retry runs it again
+        logger.exception("could not trace the %s call %s", kind, name)
 
 
 def _model_done(offered: list[str], started: float, status: str, detail: str = "", tokens=(None, None)) -> None:
     """Fill in the brake's row for this model call. A retry inside ``ModelRetryMiddleware`` has none, so it gets its own."""
     c = _configurable()
     latency = int((time.monotonic() - started) * 1000)
-    with _db() as db:
-        updated = db.execute(
-            "UPDATE run_steps SET args = ?, status = ?, detail = ?, tokens_in = ?, tokens_out = ?, latency_ms = ? "
-            "WHERE id = (SELECT MAX(id) FROM run_steps WHERE run_id = ? AND thread_id = ? AND kind = 'model' "
-            "AND status = 'started')",
-            (json.dumps(offered), status, scrub(detail)[:2000], *tokens, latency,
-             str(c.get("run_id", "")), str(c.get("thread_id", ""))),
-        ).rowcount
-        if not updated:
-            step("model", settings.model_id, status, args=json.dumps(offered), detail=detail, tokens=tokens,
-                 started=started, conn=db)
+    try:
+        with _db() as db:
+            updated = db.execute(
+                "UPDATE run_steps SET args = ?, status = ?, detail = ?, tokens_in = ?, tokens_out = ?, latency_ms = ? "
+                "WHERE id = (SELECT MAX(id) FROM run_steps WHERE run_id = ? AND thread_id = ? AND kind = 'model' "
+                "AND status = 'started')",
+                (json.dumps(offered), status, scrub(detail)[:2000], *tokens, latency,
+                 str(c.get("run_id", "")), str(c.get("thread_id", ""))),
+            ).rowcount
+            if not updated:
+                step("model", settings.model_id, status, args=json.dumps(offered), detail=detail, tokens=tokens,
+                     started=started, conn=db)
+    except sqlite3.Error:  # the call has happened: its trace failing must not turn it into an error
+        logger.exception("could not trace the model call")
 
 
 @wrap_model_call
@@ -142,14 +151,19 @@ def outcome(run_id: str, text: str) -> None:
 
 
 def incident_outcome(target: str, text: str) -> None:
-    """Add ``text`` to the latest run on ``incident:{target}`` from the last day, in flight or ended, if there is one."""
-    with _db() as db:
-        row = db.execute(
-            "SELECT id FROM runs WHERE thread_id = ? AND at >= datetime('now', ?) ORDER BY at DESC, rowid DESC LIMIT 1",
-            (f"incident:{target}", RECENT),
-        ).fetchone()
-    if row:
-        outcome(row[0], text)
+    """Add ``text`` to the latest run on ``incident:{target}`` from the last day, in flight or ended, if there is one.
+    Called after an alert or an undo, so it logs a failure instead of raising."""
+    try:
+        with _db() as db:
+            row = db.execute(
+                "SELECT id FROM runs WHERE thread_id = ? AND at >= datetime('now', ?) "
+                "ORDER BY at DESC, rowid DESC LIMIT 1",
+                (f"incident:{target}", RECENT),
+            ).fetchone()
+        if row:
+            outcome(row[0], text)
+    except sqlite3.Error:
+        logger.exception("could not add the outcome of incident:%s", target)
 
 
 @functools.cache

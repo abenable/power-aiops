@@ -561,13 +561,18 @@ def test_an_undo_is_the_outcome_of_the_incident_run_on_each_target_it_put_back(o
         _check(sim, seconds=20)
     with traces._db() as db:  # the runs the shed and the cap opened, which failed with the model unreachable
         db.executemany("INSERT INTO runs (id, thread_id, priority, status) VALUES (?, ?, 'background', 'failed')",
-                       [("batch", "incident:pi1/batch"), ("jetson", "incident:jetson"), ("other", "incident:pi1/web")])
+                       [("batch", "incident:pi1/batch"), ("render", "incident:pi2/render"), ("jetson", "incident:jetson"),
+                        ("other", "incident:pi1/web")])
     sim.supply_on = True
+    cluster.down.add("pi2")  # the first restore resumes pi1/batch only
     _check(sim, seconds=10)
-    _check(sim, seconds=30)  # back for the ride-through: undone
+    _check(sim, seconds=30)  # back for the ride-through: undone, but for pi2/render
+    cluster.down.clear()
+    _check(sim, seconds=5)  # the retry resumes it
     with traces._db() as db:
         outcomes = dict(db.execute("SELECT id, outcome FROM runs"))
-    assert outcomes["batch"] == "undone by the outage fallback: resumed pi1/batch, pi2/render"
+    assert outcomes["batch"] == "undone by the outage fallback: resumed pi1/batch"
+    assert outcomes["render"] == "undone by the outage fallback: resumed pi2/render"
     assert outcomes["jetson"].startswith("undone by the outage fallback: jetson set to full") and outcomes["other"] is None
 
 

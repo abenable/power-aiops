@@ -27,7 +27,8 @@ def write(path: Path, text: str, executable: bool = False) -> None:
 
 
 def toml_table(values: dict) -> str:
-    return "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items())
+    # Not ASCII-escaped: TOML refuses the surrogate pairs json writes for an emoji in a live question.
+    return "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in values.items())
 
 
 def reference_fix(expect: dict) -> str:

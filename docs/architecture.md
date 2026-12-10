@@ -191,7 +191,9 @@ A run's `outcome` is text added after the fact, each note once:
 - When the monitor sees a target come back, `recovered: ...` goes on the
   latest run on `incident:<name>` from the last day.
 - When the outage fallback undoes a step, `undone by the outage fallback: ...`
-  goes on the same kind of run for each container or node the undo put back.
+  goes on the same kind of run for each container or node the undo put back,
+  as each one comes back (a restore that resumes only some containers notes
+  those, and the rest when a retry resumes them).
 - When a run ends, each rejection the audit logged while it ran is copied
   onto it as `rejected ... by <who>`. That is the run that carried the
   decision, which resumed the one that asked.
@@ -201,10 +203,14 @@ the eval's grader, `eval/grade.py`, and stores the checks that need no lab on
 its row: `format`, `errored`, `valid_tools` and `tool_calls`. The tools it may
 call are the ones its model calls were offered, and its calls are its tool
 rows. Only an incident run has to end with **Likely Cause** and **Recommended
-Action**. A failed run is `errored`. A run that paused for approval is scored
-when the run that resumes it ends, and a cancelled run is not scored. The
+Action**. A failed run is `errored`. A run that called `stay_quiet` answered
+by posting nothing, so it is scored as answered whatever its last message
+says. A run that paused for approval is scored when the run that resumes it
+ends, and a cancelled run is not scored. The
 image copies `eval/grade.py` beside `src/` for this. A scoring error is
-logged and leaves the run as it was.
+logged and leaves the run as it was. So is a trace write that fails: the call
+it records has already happened, and raising would make a retry run it again.
+The dream reads the outcomes ([monitoring.md](monitoring.md#the-dream)).
 
 The error rate by surface and environment, for example:
 

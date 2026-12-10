@@ -251,13 +251,15 @@ QUIET = {"name": "stay_quiet", "args": {"reason": "on target"}, "id": "quiet-1",
 
 
 def test_a_heartbeat_that_stays_quiet_posts_nothing(monkeypatch, channels):
-    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[QUIET]), AIMessage(content="Nothing to report.")]))
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[QUIET]), AIMessage(content="")]))
 
     async def run():
         await supervisor.submit(_ask("Goal check."), runtime._config(runtime.GOAL_THREAD, "heartbeat"))
 
     asyncio.run(run())
     assert _posted() == []
+    # Staying quiet is its answer: an empty last message does not make it errored.
+    assert _checks(runtime.GOAL_THREAD) == [(1, 0, 1, 1)]
 
 
 def test_stay_quiet_is_offered_only_on_heartbeat_and_scheduled_runs(monkeypatch, channels):
