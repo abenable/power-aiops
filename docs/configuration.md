@@ -126,6 +126,11 @@ PROMETHEUS_ALERT_RULES=mains_off=power_mains_up == 0,
 
 `case_hot` stays silent until the power board's DS18B20s are wired.
 
+The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while mains is off and the
+model can't be reached. It does only what the policy lets run without a person: listing a step
+doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. Its state is
+kept in `data/fallback.json`, beside the database.
+
 ## Scheduled digests and status
 
 | Variable | Default | Purpose |

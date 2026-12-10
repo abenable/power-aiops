@@ -2,6 +2,7 @@
 the power tools and actions, the [power] policy table and the outage fallback."""
 
 import asyncio
+import json
 import os
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,7 @@ from agent import api, policy
 from agent.bot import fallback
 from agent.config.settings import settings
 from agent.policy import FallbackStep, Policy, Rule, parse_policy
-from agent.tools import actions, docker, power
+from agent.tools import actions, docker, nodes, power
 from agent.workflows import investigate
 from power.runtime import Battery, EnergyCounter, runtime_left, usable_wh
 from power.service import Config, Sim, create_app, load_config
@@ -406,24 +407,33 @@ STEPS = (
     FallbackStep(0.3, "set_node_power_cap", (("node", "ctl"), ("level", "low"))),
     FallbackStep(0.15, "power_off_node", (("node", "pi2"),)),
 )
-FALLBACK = Policy("confirm", 3, (Rule("*", "node:ctl", "observe"),), ride_through_sec=30, fallback=STEPS)
+FALLBACK = Policy("confirm", 3, (), ride_through_sec=30, fallback=STEPS)
+
+
+class FakeSSH:
+    """The cap helper on each node, reached over a fake SSH; ``down`` nodes time out."""
+
+    def __init__(self):
+        self.calls, self.down, self.level = [], set(), {}
+
+    async def run(self, node, argv, timeout=30):
+        if node in self.down:
+            raise TimeoutError(f"ssh to {node} timed out")
+        self.calls.append((node, argv[-1]))
+        old, self.level[node] = self.level.get(node, "full"), argv[-1]
+        return 0, f"nvpmodel mode {0 if old == 'full' else 1}\n", ""
 
 
 @pytest.fixture
-def outage(monkeypatch, tmp_path):
+def outage(cluster, monkeypatch, tmp_path):
     monkeypatch.setattr(fallback, "_failures", 0)
-    monkeypatch.setattr(fallback, "_fired", set())
-    monkeypatch.setattr(fallback, "_undo", [])
-    monkeypatch.setattr(settings, "nodes", "ctl=unix:///var/run/docker.sock jetson=192.168.88.14")
     monkeypatch.setattr(fallback, "model_reachable", AsyncMock(return_value=False))
-    shed = AsyncMock(return_value=(["pi1/batch"], []))
-    cap = AsyncMock(return_value="nvpmodel mode 0")
-    monkeypatch.setattr(fallback, "shed", shed)
-    monkeypatch.setattr(fallback, "power_cap", cap)
+    ssh = FakeSSH()
+    monkeypatch.setattr(nodes, "run_on_node", ssh.run)
     sim = Sim(Config(), tmp_path)
     sim.supply_on = False
     sim.step(0)
-    return sim, shed, cap
+    return sim, cluster, ssh
 
 
 def _check(sim, p=FALLBACK, seconds=0):
@@ -435,36 +445,40 @@ def _events():
     return [(r["event"], r["action"], r["target"]) for r in policy.audit_log("fallback")]
 
 
+def _restart():
+    """What a bot restart loses: everything in memory."""
+    fallback._failures = 0
+
+
 def test_the_fallback_waits_for_the_ride_through_and_two_failed_model_checks(outage):
-    sim, shed, _ = outage
+    sim, cluster, _ = outage
     sim.counter.used_wh = 25  # 40% charge: below the first threshold already
     _check(sim, seconds=30)  # a 30 s gap is a generator cutover
     assert fallback.model_reachable.await_count == 0
     _check(sim, seconds=5)  # past the ride-through: the first failed check
-    assert shed.await_count == 0
+    assert cluster.calls == []
     fallback.model_reachable.return_value = True
     _check(sim, seconds=5)  # the model answered: the count starts again
     fallback.model_reachable.return_value = False
     _check(sim, seconds=5)
-    assert shed.await_count == 0
+    assert cluster.calls == []
     _check(sim, seconds=5)  # two failures in a row
-    shed.assert_awaited_once_with("sheddable", pause=True)
+    assert cluster.calls == ["pause pi1/batch", "pause pi2/render"]  # never ctl/alloy or pi2/prometheus
     assert _events() == [("started", "shed_load", "class:sheddable"), ("done", "shed_load", "class:sheddable")]
 
 
 def test_each_step_fires_once_as_the_charge_falls_never_on_ctl_and_is_undone_in_reverse(outage):
-    sim, shed, cap = outage
+    sim, cluster, ssh = outage
     sim.counter.used_wh = 25  # 40%
     for _ in range(3):
         _check(sim, seconds=20)
-    assert shed.await_count == 1 and cap.await_count == 0
+    assert len(cluster.calls) == 2 and ssh.calls == []
     sim.counter.used_wh = 32  # 24%: the cap steps
     _check(sim, seconds=5)
     sim.counter.used_wh = 40  # 5%: the power-off step, skipped with no relays
     _check(sim, seconds=5)
     _check(sim, seconds=5)
-    assert shed.await_count == 1
-    cap.assert_awaited_once_with("jetson", "low")  # never ctl
+    assert len(cluster.calls) == 2 and ssh.calls == [("jetson", "low")]  # never ctl
     assert _events()[2:] == [
         ("started", "set_node_power_cap", "node:jetson"),
         ("done", "set_node_power_cap", "node:jetson"),
@@ -474,35 +488,100 @@ def test_each_step_fires_once_as_the_charge_falls_never_on_ctl_and_is_undone_in_
     # Mains back, but not yet for the ride-through: nothing is undone.
     sim.supply_on = True
     _check(sim, seconds=10)
-    assert cap.await_count == 1
+    assert len(ssh.calls) == 1
     _check(sim, seconds=30)
-    assert cap.await_args_list[-1].args == ("jetson", "full")
-    shed.assert_awaited_with("sheddable", pause=False, only={"pi1/batch"})
+    assert ssh.calls[-1] == ("jetson", "full")
+    assert cluster.calls[2:] == ["unpause pi1/batch", "unpause pi2/render"]
     assert [e[:2] for e in _events()[-4:]] == [
         ("started", "set_node_power_cap"), ("done", "set_node_power_cap"), ("started", "restore_load"), ("done", "restore_load"),
     ]
+    assert json.loads((policy.DB_PATH.parent / "fallback.json").read_text()) == {"fired": [], "undo": []}
     # The next outage starts afresh: the step fires again once the ride-through and two checks pass.
     sim.supply_on = False
+    sim.counter.used_wh = 25
     for _ in range(4):
         _check(sim, seconds=20)
-    assert shed.await_count == 3
+    assert cluster.calls[4:] == ["pause pi1/batch", "pause pi2/render"]
+
+
+def test_a_restart_mid_outage_neither_runs_a_step_again_nor_loses_its_undo(outage):
+    sim, cluster, ssh = outage
+    sim.counter.used_wh = 32  # 24%: the shed and the Jetson cap
+    for _ in range(3):
+        _check(sim, seconds=20)
+    assert len(cluster.calls) == 2 and ssh.calls == [("jetson", "low")]
+    _restart()
+    # The operator also reorders the steps and adds one: only the new one runs.
+    extra = FallbackStep(0.3, "shed_load", (("criticality", "deferrable"),))
+    edited = Policy("confirm", 3, (), 30, (extra, *reversed(STEPS)))
+    for _ in range(3):
+        _check(sim, edited, seconds=20)
+    assert cluster.calls[2:] == ["pause pi1/train"] and ssh.calls == [("jetson", "low")]
+    _restart()
+    sim.supply_on = True
+    _check(sim, edited, seconds=5)  # mains back: the ride-through starts at this reading
+    _check(sim, edited, seconds=30)
+    assert ssh.level["jetson"] == "full"
+    assert sorted(cluster.calls[3:]) == ["unpause pi1/batch", "unpause pi1/train", "unpause pi2/render"]
+
+
+def test_an_undo_that_fails_stays_queued_and_is_retried_until_it_works(outage):
+    sim, cluster, ssh = outage
+    sim.counter.used_wh = 32
+    for _ in range(3):
+        _check(sim, seconds=20)
+    sim.supply_on = True
+    cluster.down.add("pi2")  # pi2's Docker can't be reached
+    ssh.down.add("jetson")  # the Jetson's SSH times out
+    _check(sim, seconds=5)
+    _check(sim, seconds=30)  # the first try
+    _check(sim, seconds=5)  # and a retry
+    assert cluster.calls[2:] == ["unpause pi1/batch"] and ssh.level["jetson"] == "low"
+    assert cluster.state["pi2/render"] == "paused"
+    queued = json.loads((policy.DB_PATH.parent / "fallback.json").read_text())["undo"]
+    assert [(e["action"], e["args"]) for e in queued] == [
+        ("restore_load", {"criticality": "sheddable", "containers": ["pi2/render"]}),
+        ("set_node_power_cap", {"node": "jetson", "level": "full"}),
+    ]
+    cluster.down.clear()
+    ssh.down.clear()
+    _restart()
+    _check(sim, seconds=5)
+    assert cluster.state["pi2/render"] == "running" and ssh.level["jetson"] == "full"
+    assert json.loads((policy.DB_PATH.parent / "fallback.json").read_text()) == {"fired": [], "undo": []}
+    # Each undo is one audit entry however often it was tried: started, its first failure, done.
+    undo = [e[:2] for e in _events() if e[0] != "refused"][4:]
+    assert undo == [
+        ("started", "set_node_power_cap"), ("failed", "set_node_power_cap"),
+        ("started", "restore_load"), ("failed", "restore_load"),
+        ("done", "set_node_power_cap"), ("done", "restore_load"),
+    ]
 
 
 def test_the_fallback_does_nothing_in_observe_mode(outage):
-    sim, shed, _ = outage
+    sim, cluster, ssh = outage
     sim.counter.used_wh = 40
     for _ in range(4):
         _check(sim, Policy("observe", 3, (), 30, STEPS), seconds=20)
-    assert shed.await_count == 0 and fallback.model_reachable.await_count == 0 and _events() == []
+    assert cluster.calls == ssh.calls == [] and fallback.model_reachable.await_count == 0 and _events() == []
 
 
-def test_a_rule_in_observe_outranks_a_listed_step(outage):
-    sim, shed, _ = outage
-    sim.counter.used_wh = 25
-    ruled = Policy("confirm", 3, (Rule("shed_load", "class:sheddable", "observe"),), 30, STEPS[:1])
+@pytest.mark.parametrize("rule", [
+    Rule("shed_load", "class:sheddable", "observe"),
+    Rule("*", "node:jetson", "observe"),
+    Rule("*", "*", "recommend"),  # a person would have to approve, and nobody can
+])
+def test_a_step_runs_only_where_the_policy_lets_it_run_without_a_person(outage, rule):
+    sim, cluster, ssh = outage
+    sim.counter.used_wh = 32
+    ruled = Policy("confirm", 3, (rule,), 30, STEPS[:2])
     for _ in range(3):
         _check(sim, ruled, seconds=20)
-    assert shed.await_count == 0 and _events() == [("refused", "shed_load", "class:sheddable")]
+    refused = [e[2] for e in _events() if e[0] == "refused"]
+    if rule.target != "node:jetson":
+        assert cluster.calls == [] and "class:sheddable" in refused
+    if rule.action != "shed_load":
+        assert ssh.calls == [] and "node:jetson" in refused
 
 
 def test_list_nodes_shows_the_cpu_clock_and_jetson_power_mode():

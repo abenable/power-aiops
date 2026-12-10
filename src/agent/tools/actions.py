@@ -158,13 +158,12 @@ def own_host(node: str | None) -> bool:
     return target.startswith("unix://")
 
 
-async def shed(criticality: str, pause: bool, only: set[str] | None = None) -> tuple[list[str], list[str]]:
+async def shed(criticality: str, pause: bool) -> tuple[list[str], list[str]]:
     """Pause the running (or unpause the paused) containers labelled ``criticality`` on every node.
 
     Containers on the agent's own host are never touched, whatever their labels. Each other
     one is checked as ``pause_container`` (``unpause_container``) against the policy and
-    skipped unless that would run, so a mislabelled ``prometheus`` stays up. ``only``
-    unpauses exactly those names, which the outage fallback paused itself, with no check.
+    skipped unless that would run, so a mislabelled ``prometheus`` stays up.
     Returns ``(changed, skipped with the reason)``.
     """
     from agent.policy import decide, load_policy  # here: the policy imports this module
@@ -179,10 +178,7 @@ async def shed(criticality: str, pause: bool, only: set[str] | None = None) -> t
         if own_host(c.get("Node")):
             skipped.append(f"`{name}` (on the agent's own host)")
             continue
-        if only is not None:
-            if name not in only:
-                continue
-        elif (verdict := decide(policy, action, name))[0] != "run":
+        if (verdict := decide(policy, action, name))[0] != "run":
             skipped.append(f"`{name}` ({verdict[2]})")
             continue
         try:
@@ -192,6 +188,29 @@ async def shed(criticality: str, pause: bool, only: set[str] | None = None) -> t
             continue
         changed.append(name)
     return changed, skipped
+
+
+async def resume(names: list[str]) -> dict[str, str]:
+    """Unpause exactly these containers, which the outage fallback paused itself, with no policy check.
+
+    Returns the ones to try again, with the reason: on a node Docker can't reach now, or
+    whose unpause failed. One that is gone or no longer paused needs nothing.
+    """
+    by_node = await docker.containers_by_node() if docker.docker_nodes() else {None: await docker._list(None, True)}
+    left = {}
+    for name in names:
+        containers = by_node.get(None if None in by_node else name.partition("/")[0])
+        if containers is None:
+            left[name] = "its node can't be reached"
+            continue
+        c = next((c for c in containers if docker.container_name(c) == name), None)
+        if c is None or c.get("State") != "paused":
+            continue
+        try:
+            await _call(c, "POST", f"/containers/{c['Id']}/unpause")
+        except Exception as exc:  # noqa: BLE001 - tried again at the next check
+            left[name] = str(exc)
+    return left
 
 
 def _shed_result(criticality: str, pause: bool, changed: list[str], skipped: list[str]) -> str:

@@ -107,10 +107,11 @@ mode = "recommend"
 # and the model has failed two checks in a row, the bot runs these steps in order as the
 # battery's charge falls below each below_soc, each once per outage, and logs them to the
 # audit log under thread "fallback". Once mains has been back for ride_through_sec, it
-# undoes them in reverse. Listing a step here is the operator's standing approval for it.
-# Nothing runs in observe mode, never on ctl, and shed_load still skips any container the
-# rules above would not let it pause. Steps: shed_load (criticality), set_node_power_cap
-# (node, level), power_off_node (node; skipped until the relays are wired).
+# undoes them in reverse, retrying any undo that fails until it works.
+# The fallback does only what the policy lets run without a person: listing a step doesn't
+# override observe, recommend or a protecting rule, and nothing runs on ctl. shed_load also
+# skips any container the rules above would not let it pause. Steps: shed_load (criticality),
+# set_node_power_cap (node, level), power_off_node (node; skipped until the relays are wired).
 [power]
 ride_through_sec = 30      # mains gaps shorter than this are a generator cutover
 
@@ -119,6 +120,7 @@ below_soc = 0.5
 action = "shed_load"
 criticality = "sheddable"
 
+# Skipped while the rule above keeps shedding deferrable work in recommend.
 [[power.fallback]]
 below_soc = 0.3
 action = "shed_load"
