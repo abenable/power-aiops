@@ -227,7 +227,7 @@ function Transcript() {
             </a>
           </Button>
       </PageHeader>
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-8 p-4 md:p-8">
+      <div className="flex w-full flex-col gap-8 p-4 md:p-8">
         <div className="flex flex-col gap-2">
           <h2 className="text-3xl font-medium md:text-4xl">{turns[0]?.question.content || 'Untitled'}</h2>
           <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">

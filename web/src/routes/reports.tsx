@@ -91,7 +91,7 @@ function Reports() {
   return (
     <div className="flex min-h-dvh flex-col">
       <PageHeader crumbs={[{ label: 'Reports' }]} />
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 p-4 md:p-8">
+      <div className="flex w-full flex-col gap-6 p-4 md:p-8">
         <div className="flex flex-col gap-2">
           <h2 className="text-4xl font-medium md:text-5xl">Reports</h2>
           <p className="text-muted-foreground">
