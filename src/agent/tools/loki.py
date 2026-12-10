@@ -29,7 +29,7 @@ async def label_values(label: str) -> list[str]:
         return response.json().get("data", []) or []
 
 
-async def query_range(logql: str, minutes: int, limit: int = 100) -> dict:
+async def query_range(logql: str, minutes: int, limit: int = 100, timeout: float = 10.0) -> dict:
     """Run a LogQL range query over the last `minutes`."""
     end = datetime.now(UTC)
     start = end - timedelta(minutes=minutes)
@@ -40,7 +40,7 @@ async def query_range(logql: str, minutes: int, limit: int = 100) -> dict:
         "end": end.isoformat(),
         "limit": limit,
     }
-    async with httpx.AsyncClient(timeout=10.0, headers=_headers()) as client:
+    async with httpx.AsyncClient(timeout=timeout, headers=_headers()) as client:
         response = await client.get(url, params=params)
         response.raise_for_status()
         return response.json()

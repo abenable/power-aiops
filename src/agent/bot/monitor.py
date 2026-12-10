@@ -261,20 +261,26 @@ async def _poll_log_rules(bot) -> None:
         return
     for name, logql in security.log_rules().items():
         try:
-            firing = bool(((await loki.query_range(logql, 5)).get("data") or {}).get("result"))
+            result = ((await loki.query_range(logql, 5, timeout=5)).get("data") or {}).get("result") or []
+        except httpx.TransportError as exc:
+            logger.warning("log rules skipped, Loki unreachable: %s", exc)
+            return  # the next rule would wait for the same timeout
         except Exception as exc:  # noqa: BLE001
             logger.warning("log rule %s failed: %s", name, exc)
             continue
-        prev = _log_rule_state.get(name)
+        firing = bool(result)
+        # Not firing before the first poll: these rules match events, which age out of the
+        # window, so one seen just after a restart (every deploy) must still alert.
+        prev = _log_rule_state.get(name, False)
         _log_rule_state[name] = firing
-        if prev is None or prev == firing:
+        if prev == firing:
             continue
         logger.info("log rule %s: %s", name, "firing" if firing else "resolved")
         record_event(name, "rule", "down" if firing else "up")
         if firing and settings.discord_alert_channel_id:
             await discord_alert.send_alert(
                 settings.discord_alert_channel_id,
-                f"Security rule `{name}` is firing:\n```\n{logql}\n```",
+                f"Security rule `{name}` is firing on {security.rule_sources(result)}:\n```\n{logql}\n```",
                 bot,
                 severity="critical",
                 title="Security rule firing",

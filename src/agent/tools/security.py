@@ -180,6 +180,19 @@ def log_rules() -> dict[str, str]:
     }
 
 
+def rule_sources(result: list[dict]) -> str:
+    """The nodes, and source addresses where the rule has them, in a firing rule's result: labels only, never a line."""
+
+    def label(value) -> str:  # Loki takes labels from whoever pushes, so only plain names pass
+        return value if isinstance(value, str) and re.fullmatch(r"[\w.:-]{1,64}", value) else "?"
+
+    found = set()
+    for series in result:
+        labels = series.get("metric") or series.get("stream") or {}
+        found.add(label(labels.get("node")) + (f" from {label(labels['addr'])}" if labels.get("addr") else ""))
+    return ", ".join(sorted(found)) or "?"
+
+
 def _bad_node(node: str) -> str | None:
     return None if not node or _NODE.fullmatch(node) else "(not a node name: use one from list_nodes)"
 
