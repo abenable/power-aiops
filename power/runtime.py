@@ -54,7 +54,7 @@ def runtime_left(
     cut-off replaces the energy figure when it is shorter.
     """
     usable, source = usable_wh(battery, load_w)
-    soc = min(1.0, max(0.0, 1 - used_wh / usable))
+    soc = min(1.0, max(0.0, 1 - used_wh / (usable * battery.capacity_factor)))
     if load_w <= 0:
         return None, soc, source
     left = max(0.0, (usable * battery.capacity_factor - used_wh) / load_w * 3600)

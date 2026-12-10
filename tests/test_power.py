@@ -41,7 +41,7 @@ def test_the_curve_is_interpolated_and_held_at_its_ends(load, wh):
 
 def test_time_left_takes_the_capacity_factor_and_never_goes_negative():
     left, soc, _ = runtime_left(Battery(curve=CURVE.curve, capacity_factor=0.5), 20, 11)
-    assert left == pytest.approx((55 * 0.5 - 11) / 20 * 3600) and soc == pytest.approx(0.8)
+    assert left == pytest.approx((55 * 0.5 - 11) / 20 * 3600) and soc == pytest.approx(1 - 11 / (55 * 0.5))
     assert runtime_left(Battery(), 20, 100)[:2] == (0, 0)
 
 
