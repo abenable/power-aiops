@@ -56,13 +56,25 @@ export const getThread = createServerFn()
   .validator(z.object({ threadId: z.string().min(1).max(100) }))
   .handler(async ({ data }) => {
     try {
-      return await agentJson<{ messages: Array<TranscriptMessage>; awaiting_approval: Array<string> }>(
+      return await agentJson<{ messages: Array<TranscriptMessage>; awaiting_approval: Array<string>; running: boolean }>(
         `/threads/${encodeURIComponent(data.threadId)}`,
       )
     } catch (error) {
       if (error instanceof AgentApiError && error.status === 404) return null
       throw error
     }
+  })
+
+// The chat's Stop: closing the response leaves the run going, so this stops it (and anything queued behind it).
+export const stopRun = createServerFn({ method: 'POST' })
+  .validator(z.object({ threadId: z.string().regex(/^web-[\w-]{1,64}$/) }))
+  .handler(async ({ data }) => {
+    // Any role may chat, so any role may stop its own chat's run.
+    if (!(await signedInUser(getRequest().headers))) {
+      setResponseStatus(401)
+      throw new Error('Sign in first.')
+    }
+    return agentJson<{ stopped: number }>(`/threads/${encodeURIComponent(data.threadId)}/run`, { method: 'DELETE' })
   })
 
 export const listTools = createServerFn().handler(

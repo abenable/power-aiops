@@ -8,12 +8,16 @@ DM the bot, or `@mention` it in any channel it can see:
 @power-aiops why is the api container restarting?
 ```
 
-It investigates and replies with what it found. Follow-ups work, because each
+The bot reacts with 👀 to show it has the question, then posts what it found
+in the same channel when the investigation ends. Follow-ups work, because each
 channel and DM is its own conversation thread, so `why?` after an answer refers
-to that answer. A different channel starts clean.
+to that answer. A different channel starts clean. A message sent while the
+agent is still answering the last one waits its turn, and a person's question
+goes ahead of the agent's own scheduled and incident work.
 
-An empty mention gets a prompt rather than an investigation. A failure gets an
-error message: the bot never goes silent.
+An empty mention gets a prompt rather than an investigation. If the question
+cannot be queued (the agent is halted, the API is down, or five questions are
+already waiting in that channel), the bot replies with the reason.
 
 ## Slash commands
 

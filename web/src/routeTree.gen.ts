@@ -22,6 +22,7 @@ import { Route as ApiChatRouteImport } from './routes/api/chat'
 import { Route as CThreadIdRouteImport } from './routes/c/$threadId'
 import { Route as TranscriptsThreadIdRouteImport } from './routes/transcripts/$threadId'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiChatThreadIdStreamRouteImport } from './routes/api/chat_.$threadId.stream'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -88,6 +89,11 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiChatThreadIdStreamRoute = ApiChatThreadIdStreamRouteImport.update({
+  id: '/api/chat_/$threadId/stream',
+  path: '/api/chat/$threadId/stream',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -103,6 +109,7 @@ export interface FileRoutesByFullPath {
   '/c/$threadId': typeof CThreadIdRoute
   '/transcripts/$threadId': typeof TranscriptsThreadIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/chat/$threadId/stream': typeof ApiChatThreadIdStreamRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -118,6 +125,7 @@ export interface FileRoutesByTo {
   '/c/$threadId': typeof CThreadIdRoute
   '/transcripts/$threadId': typeof TranscriptsThreadIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/chat/$threadId/stream': typeof ApiChatThreadIdStreamRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -134,6 +142,7 @@ export interface FileRoutesById {
   '/c/$threadId': typeof CThreadIdRoute
   '/transcripts/$threadId': typeof TranscriptsThreadIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/chat_/$threadId/stream': typeof ApiChatThreadIdStreamRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -151,6 +160,7 @@ export interface FileRouteTypes {
     | '/c/$threadId'
     | '/transcripts/$threadId'
     | '/api/auth/$'
+    | '/api/chat/$threadId/stream'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -166,6 +176,7 @@ export interface FileRouteTypes {
     | '/c/$threadId'
     | '/transcripts/$threadId'
     | '/api/auth/$'
+    | '/api/chat/$threadId/stream'
   id:
     | '__root__'
     | '/'
@@ -181,6 +192,7 @@ export interface FileRouteTypes {
     | '/c/$threadId'
     | '/transcripts/$threadId'
     | '/api/auth/$'
+    | '/api/chat_/$threadId/stream'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -197,6 +209,7 @@ export interface RootRouteChildren {
   CThreadIdRoute: typeof CThreadIdRoute
   TranscriptsThreadIdRoute: typeof TranscriptsThreadIdRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiChatThreadIdStreamRoute: typeof ApiChatThreadIdStreamRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -292,6 +305,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/chat_/$threadId/stream': {
+      id: '/api/chat_/$threadId/stream'
+      path: '/api/chat/$threadId/stream'
+      fullPath: '/api/chat/$threadId/stream'
+      preLoaderRoute: typeof ApiChatThreadIdStreamRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -309,6 +329,7 @@ const rootRouteChildren: RootRouteChildren = {
   CThreadIdRoute: CThreadIdRoute,
   TranscriptsThreadIdRoute: TranscriptsThreadIdRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiChatThreadIdStreamRoute: ApiChatThreadIdStreamRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

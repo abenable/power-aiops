@@ -17,6 +17,21 @@ async def api_request(method: str, path: str, *, timeout=10, by: str | None = No
     return r
 
 
+async def submit(question: str, thread_id: str) -> None:
+    """Queue a question on the agent through the API and return at once; the reply comes back on the outbox."""
+    await api_request("POST", "/investigate", json={"question": question, "thread_id": thread_id, "wait": False})
+
+
+def refusal(exc: Exception) -> str:
+    """What the API said when it refused a request, or the error itself."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        try:
+            return str(exc.response.json()["detail"])
+        except Exception:  # noqa: BLE001 - not the API's JSON: its text
+            return exc.response.text[:300]
+    return str(exc)
+
+
 async def ask(question: str, thread_id: str | None = None) -> str:
     """Put a question to the agent through the API and wait for the answer, however long the run takes."""
     r = await api_request(

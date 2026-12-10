@@ -23,8 +23,8 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `GET` | `/status` | Current health of nodes, containers and endpoints, with `nodes_down` / `containers_down` / `endpoints_down` called out. `nodes` is empty unless `NODES` is set. |
 | `GET` | `/nodes` | Every node with its health: `down`, `docker_reachable`, container counts, and the latest CPU, memory, temperature, Pi undervoltage/throttling and Jetson power readings (null where unknown). |
 | `GET` | `/events?hours=24` | Recorded up/down transitions. `hours` is 1–2160 (the event log keeps 90 days). |
-| `POST` | `/investigate` | `{"question": "...", "thread_id": "..."}` → the agent's answer, once the run ends. There is no time cap, so set no read timeout on the client. |
-| `POST` | `/investigate/stream` | Same body, answered as server-sent events: `token`, `tool_call`, `tool_result`, `error`, then `done`. Optional `tools` (names from `/tools`) narrows the agent; `approval: true` pauses before every tool call with an `approval_required` event (an acting tool's entry also carries `policy`: the policy's `verdict`, `mode` and `reason` for it), and the run resumes when you send `{"thread_id": ..., "decisions": {"<tool call id>": true or false}, "approval": true}`. Send `report` (a service name) instead of `question` to ask the `/report` incident-report question. |
+| `POST` | `/investigate` | `{"question": "...", "thread_id": "..."}` → the agent's answer, once the run ends. There is no time cap, so set no read timeout on the client. The run waits behind any run already on the thread; `interrupt: true` cancels that run instead and goes next. With `wait: false` (needs `thread_id`) the run is queued and the reply is `{"thread_id", "run_id"}` at once; the answer goes on the outbox to the Discord channel the thread belongs to (the bot's DMs and mentions use this). That form answers `409` while halted and `429` when the thread already has 5 runs waiting. |
+| `POST` | `/investigate/stream` | Same body, answered as server-sent events: `token`, `tool_call`, `tool_result`, `error`, then `done` (with the run's `run_id` and `status`). Optional `tools` (names from `/tools`) narrows the agent; `approval: true` pauses before every tool call with an `approval_required` event (an acting tool's entry also carries `policy`: the policy's `verdict`, `mode` and `reason` for it), and the run resumes when you send `{"thread_id": ..., "decisions": {"<tool call id>": true or false}, "approval": true}`. Send `report` (a service name) instead of `question` to ask the `/report` incident-report question. `interrupt` works as for `/investigate`. Disconnecting ends the response, not the run; follow it again with `GET /threads/{thread_id}/stream`. On a Discord channel's thread the answer also goes to that channel. |
 | `GET` | `/tools` | The tools the agent can use here, with a one-line description and backend each. Acting tools also say whether they are `reversible`. |
 | `GET` | `/policy` | The operating policy in force: `mode`, `max_actions_per_incident`, `rules`, and `actions` (each action and whether it can be undone). An invalid or missing `policy.toml` reads as observe. |
 | `PUT` | `/policy/mode` | `{"mode": "observe" \| "recommend" \| "confirm" \| "self-heal"}` sets the operator's mode in `policy.toml`. Only the top-level `mode` line changes, written in place (a rename would break a Docker bind mount), and the change goes to the audit log as event `mode`. It applies from the agent's next step without a restart: raising it from observe gives the agent its acting tools, lowering it to observe takes them away. Returns the policy, as `GET /policy` does. |
@@ -38,7 +38,9 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `POST` | `/watchlist` | `{"container": "..."}` pins one. |
 | `DELETE` | `/watchlist/{name}` | Unpins one. Matching is separator-agnostic. |
 | `GET` | `/threads` | Every stored conversation, most recent first: opening question, turns, first and last activity. |
-| `GET` | `/threads/{thread_id}` | One conversation's full transcript: messages, tool calls with arguments, tool results, token usage, and when each message appeared, plus `awaiting_approval`: tool calls a paused run is holding. |
+| `GET` | `/threads/{thread_id}` | One conversation's full transcript: messages, tool calls with arguments, tool results, token usage, and when each message appeared, plus `awaiting_approval`: tool calls a paused run is holding, and `running`: whether a run is in flight or waiting on it. |
+| `GET` | `/threads/{thread_id}/stream?after=` | The thread's stream events as server-sent events, each frame with its `id`: those after `after`, then new ones as they come, until no run is in flight or waiting on the thread. Without `after` it starts at the run in flight (`204` when there is none), which is how a client that left, or another device, rejoins. Events are kept for a day. |
+| `DELETE` | `/threads/{thread_id}/run` | Stops the thread's run in flight and drops the runs waiting on it: `{"thread_id", "stopped": <count>}`. The thread keeps its last checkpoint. The web chat's Stop button calls it. |
 
 ```bash
 curl -s localhost:8000/status | jq '.containers_down'
@@ -90,15 +92,16 @@ acting tools, and only as the operating policy allows; at `observe` it has none.
 |---|---|
 | `401` | `API_KEY` is set and the header is missing or wrong. |
 | `404` | Unpinning a container that is not on the watch list, or reading a thread that does not exist. |
-| `409` | Changing the mode while `policy.toml` does not parse or cannot be written. The file is left as it was. |
+| `409` | Changing the mode while `policy.toml` does not parse or cannot be written (the file is left as it was), or queuing a question with `wait: false` while the agent is halted. |
 | `422` | A malformed body, an unknown digest kind or mode, or `hours` or `limit` out of range. |
+| `429` | Queuing a question with `wait: false` on a thread that already has 5 runs waiting. |
 | `503` | Docker is unreachable. A dependency being down is not a bug in the API, so it is not a `500`. |
 
 ## Running it alongside the bot
 
 Only the API opens `memory.db`. Conversations are keyed by `thread_id`. The bot
 uses Discord channel ids and `report:<service>`, and the runtime uses
-`incident:<name>`, `digest:daily`, `digest:weekly`, `goal:lab` and `fallback`,
+`incident:<name>`, `digest:daily`, `digest:weekly`, `goal:lab`, `dream`, `bg:<thread>:<n>` (delegated runs) and `fallback`,
 so pass API thread ids that cannot collide with those if you do not want to
 share their history. `GET /threads` leaves out `fallback`, which holds the
 outage fallback's state, not a conversation.
@@ -106,5 +109,5 @@ outage fallback's state, not a conversation.
 Compose runs both by default. The API runs the monitor, the schedules and the
 outage fallback, and puts alerts, status posts, digests and incident replies on
 the outbox; the bot posts them. Without the bot nothing reaches Discord, and the
-outbox keeps a day of it. Without the API there are no alerts, and mentions and
-`/investigate` reply with the error.
+outbox keeps a day of it, so a mention's answer waits there too. Without the API
+there are no alerts, and mentions and `/investigate` reply with the error.

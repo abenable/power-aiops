@@ -63,14 +63,12 @@ def test_startup_resumes_a_cut_off_run_with_its_approval_and_leaves_the_rest(mon
         await supervisor.submit(_ask("all good?"), thread_config("done"))
         _model(monkeypatch, SlowLLM())
         stopped = supervisor.submit(_ask("restart loki"), thread_config("stopped"))
-        cut = supervisor.submit(_ask("why is loki down?"), thread_config("cut"), approval=True)
+        supervisor.submit(_ask("why is loki down?"), thread_config("cut"), approval=True)
         await asyncio.sleep(0.2)
-        stopped.cancel()  # the person stopped it: the web client left the stream
-        await asyncio.wait({stopped})
-        monkeypatch.setattr(supervisor, "stopping", True)  # the process stops mid-run
-        cut.cancel()
-        await asyncio.wait({cut})
-        monkeypatch.setattr(supervisor, "stopping", False)
+        task = supervisor.active["stopped"].task
+        stopped.cancel()  # the person stopped it
+        await asyncio.wait({task})
+        await _cut_off(monkeypatch, "cut")
 
         _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[{**CALL, "id": "call-2"}])]))
         assert await supervisor.resume() == ["cut"]
@@ -83,16 +81,33 @@ def test_startup_resumes_a_cut_off_run_with_its_approval_and_leaves_the_rest(mon
     asyncio.run(scenario())
 
 
-def test_a_stream_hears_the_end_of_a_run_cancelled_before_it_started(monkeypatch):
+async def _cut_off(monkeypatch, thread_id):
+    """The process stops while the thread's run is in flight: its row stays for the next start."""
+    task = supervisor.active[thread_id].task
+    monkeypatch.setattr(supervisor, "stopping", True)
+    task.cancel()
+    await asyncio.wait({task})
+    monkeypatch.setattr(supervisor, "stopping", False)
+
+
+async def _settle():
+    """Wait until nothing is in flight or queued: delegated runs and their answers start more runs."""
+    while supervisor.runs or supervisor.queue:
+        await asyncio.gather(*supervisor.runs, return_exceptions=True)
+        await asyncio.sleep(0)
+
+
+def test_a_follower_hears_the_end_of_a_run_cancelled_before_it_started(monkeypatch):
     use_fake_llm(monkeypatch, SlowLLM())
 
     async def scenario():
-        heard: asyncio.Queue = asyncio.Queue()
-        run = supervisor.submit(_ask("status?"), thread_config("early"), events=heard.put_nowait)
+        run = supervisor.submit(_ask("status?"), thread_config("early"))
+        queued = supervisor.submit(_ask("and now?"), thread_config("early"))
+        queued.cancel()  # dropped from the queue: it never runs
         run.cancel()  # a halt or a shutdown can land before the run's first step
-        assert await asyncio.wait_for(heard.get(), 1) is None
+        return [(e, d.get("status")) async for _, e, d in supervisor.tail("early")]
 
-    asyncio.run(scenario())
+    assert asyncio.run(scenario()) == [("error", None), ("done", "cancelled")] * 2
 
 
 def test_stop_cancels_the_runs_in_flight(monkeypatch):
@@ -110,7 +125,7 @@ def test_stop_cancels_the_runs_in_flight(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_a_client_that_leaves_the_stream_ends_its_run(monkeypatch):
+def _hung_docker_status(monkeypatch):
     @tool
     async def docker_status(container: str) -> str:
         """Return the state of a Docker container (read-only)."""
@@ -118,17 +133,26 @@ def test_a_client_that_leaves_the_stream_ends_its_run(monkeypatch):
         return "never"
 
     monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", docker_status)
+
+
+def test_a_client_that_leaves_the_stream_leaves_the_run_going_and_can_rejoin(monkeypatch):
+    _hung_docker_status(monkeypatch)
     use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL])]))
 
     async def scenario():
         events = investigate.stream_investigation("is the api up?", "web-x")
         assert (await anext(events))[0] == "tool_call"
         (run,) = supervisor.runs
-        await events.aclose()
-        await asyncio.wait({run}, timeout=1)
-        assert run.cancelled()
+        await events.aclose()  # the laptop closed
+        await asyncio.sleep(0.2)
+        assert not run.done()
+        # The phone opens the thread: the run in flight, from its start, then what comes next.
+        follow = supervisor.tail("web-x", supervisor.last_done("web-x"))
+        assert (await anext(follow))[1:] == ("tool_call", {"id": "call-1", "name": "docker_status", "args": {"container": "api"}})
+        assert supervisor.cancel("web-x") == 1  # the web's Stop
+        return [event async for _, event, _ in follow]
 
-    asyncio.run(scenario())
+    assert asyncio.run(scenario()) == ["error", "done"]
 
 
 def test_a_halt_cancels_the_runs_in_flight_and_refuses_new_ones_until_lifted(monkeypatch):
@@ -139,9 +163,10 @@ def test_a_halt_cancels_the_runs_in_flight_and_refuses_new_ones_until_lifted(mon
         stream = investigate.stream_investigation("status?", "web-h")
         streamed = asyncio.create_task(anext(stream))
         await asyncio.sleep(0.2)
-        assert len(supervisor.runs) == 2
+        queued = supervisor.submit(_ask("status?"), thread_config("q"))  # MAX_CONCURRENT_RUNS = 2 are in flight
+        assert len(supervisor.runs) == 2 and supervisor.busy("q")
         await supervisor.halt(by="able@example.com (admin)")
-        assert not supervisor.runs
+        assert not supervisor.runs and not supervisor.queue and queued.cancelled()
         assert await asked == policy.HALTED
         assert await streamed == ("error", {"message": policy.HALTED})
         assert await investigate.investigate("status now?", "t") == policy.HALTED
@@ -160,12 +185,9 @@ def test_a_halt_cancels_the_runs_in_flight_and_refuses_new_ones_until_lifted(mon
 def test_a_run_the_process_lost_while_halting_is_not_resumed(monkeypatch):
     async def scenario():
         _model(monkeypatch, SlowLLM())
-        cut = supervisor.submit(_ask("why is loki down?"), thread_config("cut"))
+        supervisor.submit(_ask("why is loki down?"), thread_config("cut"))
         await asyncio.sleep(0.2)
-        monkeypatch.setattr(supervisor, "stopping", True)  # the power went as the halt landed: the row stayed
-        cut.cancel()
-        await asyncio.wait({cut})
-        monkeypatch.setattr(supervisor, "stopping", False)
+        await _cut_off(monkeypatch, "cut")  # the power went as the halt landed: the row stayed
         policy.set_halt(True)
         assert await supervisor.resume() == []
         policy.set_halt(False)
@@ -332,8 +354,8 @@ def test_while_halted_the_tick_posts_alerts_and_status_and_starts_no_run(monkeyp
     assert monitor.incident_due("down", datetime.now(UTC))
 
 
-def test_the_tick_starts_no_second_run_on_a_busy_thread(monkeypatch, channels):
-    """A follow-up the heartbeat asked for falls due with the next heartbeat: it waits for that run to end."""
+def test_a_due_schedule_waits_behind_the_run_on_its_thread(monkeypatch, channels):
+    """A follow-up the heartbeat asked for falls due with the next heartbeat: it runs after that run."""
     _model(monkeypatch, SlowLLM())
     now = datetime.now(UTC)
     schedule.seed("heartbeat", runtime.GOAL_THREAD, now)
@@ -344,12 +366,13 @@ def test_the_tick_starts_no_second_run_on_a_busy_thread(monkeypatch, channels):
     async def scenario():
         await runtime.fire_due(now + timedelta(minutes=5))
         assert [t.get_name() for t in supervisor.runs] == [runtime.GOAL_THREAD]
-        assert [r["kind"] for r in schedule.due(now + timedelta(minutes=5))] == ["agent"]  # still due
+        assert [r.thread_id for r in supervisor.queue] == [runtime.GOAL_THREAD]  # the follow-up, waiting
+        assert schedule.due(now + timedelta(minutes=5)) == []  # both moved on: neither fires twice
         runtime.open_incidents(monitor_downs)
         runtime.open_incidents(monitor_downs, datetime.now(UTC) + timedelta(hours=1))  # past the cooldown
         assert sorted(t.get_name() for t in supervisor.runs) == ["goal:lab", "incident:loki"]
-        for run in list(supervisor.runs):
-            run.cancel()
+        supervisor.cancel(runtime.GOAL_THREAD)
+        supervisor.cancel("incident:loki")
         await asyncio.gather(*supervisor.runs, return_exceptions=True)
 
     asyncio.run(scenario())
@@ -358,12 +381,9 @@ def test_the_tick_starts_no_second_run_on_a_busy_thread(monkeypatch, channels):
 def test_a_cut_off_heartbeat_is_resumed_with_its_kind_and_still_posts(monkeypatch, channels):
     async def scenario():
         _model(monkeypatch, SlowLLM())
-        cut = supervisor.submit(_ask("Goal check."), runtime._config(runtime.GOAL_THREAD, "heartbeat"))
+        supervisor.submit(_ask("Goal check."), runtime._config(runtime.GOAL_THREAD, "heartbeat"))
         await asyncio.sleep(0.2)
-        monkeypatch.setattr(supervisor, "stopping", True)  # the process stops mid-run
-        cut.cancel()
-        await asyncio.wait({cut})
-        monkeypatch.setattr(supervisor, "stopping", False)
+        await _cut_off(monkeypatch, runtime.GOAL_THREAD)
         assert _posted() == []
 
         _model(monkeypatch, FlatLLM("Downtime is falling."))
@@ -409,3 +429,285 @@ def test_the_bot_builds_no_agent():
     """Discord is a client of the API: nothing the bot imports builds the agent or opens its memory."""
     code = "import sys, agent.bot.client, agent.workflows.nl; sys.exit('agent.agent' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+# --- Steering: the queue, interrupts, priority, retries and delegated runs. ---
+
+
+def _transcript(thread_id):
+    return [(m["type"], m["content"]) for m in asyncio.run(conversations.read_thread(thread_id))]
+
+
+def test_a_second_message_waits_for_the_run_on_its_thread(monkeypatch):
+    _model(monkeypatch, QueueLLM([AIMessage(content="first answer"), AIMessage(content="second answer")]))
+
+    async def scenario():
+        first = supervisor.submit(_ask("one"), thread_config("t"))
+        second = supervisor.submit(_ask("two"), thread_config("t"))
+        assert list(supervisor.active) == ["t"] and [r.thread_id for r in supervisor.queue] == ["t"]
+        await asyncio.gather(first, second)
+
+    asyncio.run(scenario())
+    assert _transcript("t") == [("human", "one"), ("ai", "first answer"), ("human", "two"), ("ai", "second answer")]
+
+
+def test_an_interrupt_stops_the_run_and_answers_its_cut_off_call(monkeypatch):
+    """The new message is the next run on the checkpoint; the call that never returned gets a result,
+    so the model is not handed a tool call with none."""
+    _hung_docker_status(monkeypatch)
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL]), AIMessage(content="Checking loki instead.")]))
+
+    async def scenario():
+        first = supervisor.submit(_ask("is the api up?"), thread_config("t"))
+        await asyncio.sleep(0.2)  # in the tool call
+        second = supervisor.submit(_ask("never mind, check loki"), thread_config("t"), interrupt=True)
+        await second
+        assert first.cancelled()
+
+    asyncio.run(scenario())
+    assert _transcript("t") == [
+        ("human", "is the api up?"), ("ai", ""), ("tool", runtime.CUT_OFF),
+        ("human", "never mind, check loki"), ("ai", "Checking loki instead."),
+    ]
+
+
+def test_a_persons_message_takes_the_next_free_slot_before_background_work(monkeypatch):
+    monkeypatch.setattr(runtime.settings, "max_concurrent_runs", 1)
+    _model(monkeypatch, SlowLLM())
+
+    async def scenario():
+        busy = supervisor.submit(_ask("long investigation"), thread_config("incident:loki"), priority="background")
+        supervisor.submit(_ask("Goal check."), thread_config("goal:lab"), priority="background")
+        supervisor.submit(_ask("what is down?"), thread_config("web-1"))
+        assert list(supervisor.active) == ["incident:loki"]
+        busy.cancel()
+        await asyncio.sleep(0.1)
+        assert list(supervisor.active) == ["web-1"]
+        for thread in ("web-1", "goal:lab"):
+            supervisor.cancel(thread)
+        await asyncio.gather(*supervisor.runs, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_a_thread_cannot_queue_without_limit(monkeypatch):
+    _model(monkeypatch, SlowLLM())
+
+    async def scenario():
+        for _ in range(1 + runtime.MAX_QUEUED):
+            supervisor.submit(_ask("status?"), thread_config("spam"))
+        with pytest.raises(runtime.Busy):
+            supervisor.submit(_ask("status?"), thread_config("spam"))
+        assert await investigate.investigate("status?", "spam") == str(runtime.Busy(
+            f"{runtime.MAX_QUEUED} messages are already waiting on this conversation. Try again once they are answered."))
+        assert supervisor.cancel("spam") == 1 + runtime.MAX_QUEUED
+        await asyncio.gather(*supervisor.runs, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+class _Flaky:
+    """The real graph, whose stream fails the first ``fails`` times it is started."""
+
+    def __init__(self, agent, fails):
+        self.agent, self.fails = agent, fails
+
+    def __getattr__(self, name):
+        return getattr(self.agent, name)
+
+    def astream(self, *args, **kwargs):
+        if self.fails:
+            self.fails -= 1
+            raise RuntimeError("database is locked")
+        return self.agent.astream(*args, **kwargs)
+
+
+@pytest.mark.parametrize(("fails", "answer"), [(1, "all fine"), (2, "Investigation failed: database is locked")])
+def test_a_run_that_raises_is_retried_once_then_marked_failed(monkeypatch, fails, answer):
+    _model(monkeypatch, FlatLLM("all fine"))
+    real = runtime.get_agent
+    flaky = {}
+
+    async def get_agent(*args, **kwargs):
+        flaky.setdefault("agent", _Flaky(await real(*args, **kwargs), fails))
+        return flaky["agent"]
+
+    monkeypatch.setattr(runtime, "get_agent", get_agent)
+    assert asyncio.run(investigate.investigate("status?", "flaky")) == answer
+    with runtime._db() as db:
+        assert db.execute("SELECT status FROM runs WHERE thread_id = 'flaky'").fetchone() == ("done" if fails == 1 else "failed",)
+
+
+def test_a_retry_asks_the_new_question_instead_of_resuming_the_run_it_replaced(monkeypatch):
+    """The first attempt fails before its message is saved: the retry sends it again, and does not
+    resume the stopped run, whose call would run again."""
+    _hung_docker_status(monkeypatch)
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL]), AIMessage(content="Checking loki instead.")]))
+    real = runtime.get_agent
+
+    async def scenario():
+        supervisor.submit(_ask("is the api up?"), thread_config("t"))
+        await asyncio.sleep(0.2)  # in the tool call
+        supervisor.cancel("t")  # the web's Stop
+        await asyncio.gather(*supervisor.runs, return_exceptions=True)
+        flaky = _Flaky(await real(), 1)
+
+        async def get_agent(*args, **kwargs):
+            return flaky
+
+        monkeypatch.setattr(runtime, "get_agent", get_agent)
+        return await asyncio.wait_for(investigate.investigate("never mind, check loki", "t"), 5)
+
+    assert asyncio.run(scenario()) == "Checking loki instead."
+    assert _transcript("t")[-3:] == [
+        ("tool", runtime.CUT_OFF), ("human", "never mind, check loki"), ("ai", "Checking loki instead."),
+    ]
+
+
+def test_a_caller_waiting_on_a_run_someone_else_stopped_is_told_so(monkeypatch):
+    _model(monkeypatch, SlowLLM())
+
+    async def scenario():
+        asked = asyncio.create_task(investigate.investigate("status?", "t"))
+        await asyncio.sleep(0.2)
+        supervisor.cancel("t")  # the web's Stop, or another client's interrupt
+        return await asked
+
+    assert asyncio.run(scenario()) == runtime.STOPPED
+
+
+def test_a_resume_still_waiting_when_the_process_stopped_again_is_resumed_at_the_next_start(monkeypatch):
+    async def scenario():
+        _model(monkeypatch, SlowLLM())
+        for thread in ("a", "b"):
+            supervisor.submit(_ask(f"why is {thread} down?"), thread_config(thread))
+        await asyncio.sleep(0.2)
+        for thread in ("a", "b"):
+            await _cut_off(monkeypatch, thread)
+        monkeypatch.setattr(runtime.settings, "max_concurrent_runs", 1)
+        assert await supervisor.resume() == ["a", "b"]
+        assert [r.thread_id for r in supervisor.queue] == ["b"]  # its resume waits for the one slot
+        monkeypatch.setattr(supervisor, "stopping", True)
+        supervisor._drop(list(supervisor.queue), "queued")  # what stop() does
+        await _cut_off(monkeypatch, "a")
+
+        _model(monkeypatch, FlatLLM("checked"))
+        assert await supervisor.resume() == ["a", "b"]
+        await _settle()
+
+    asyncio.run(scenario())
+    assert _transcript("b") == [("human", "why is b down?"), ("ai", "checked")]
+
+
+def test_a_question_waiting_when_the_process_stopped_is_asked_again_at_the_next_start(monkeypatch):
+    async def scenario():
+        _model(monkeypatch, SlowLLM())
+        supervisor.submit(_ask("why is loki down?"), thread_config("t"))
+        supervisor.submit(_ask("and the api?"), thread_config("t"))
+        await asyncio.sleep(0.2)
+        monkeypatch.setattr(supervisor, "stopping", True)
+        supervisor._drop(list(supervisor.queue), "queued")  # what stop() does
+        await _cut_off(monkeypatch, "t")
+
+        _model(monkeypatch, FlatLLM("checked"))
+        assert await supervisor.resume() == ["t"]
+        await _settle()
+
+    asyncio.run(scenario())
+    assert _transcript("t") == [("human", "why is loki down?"), ("ai", "checked"), ("human", "and the api?"), ("ai", "checked")]
+
+
+DELEGATE = {"name": "delegate", "args": {"task": "Find out why loki restarts."}, "id": "d-1", "type": "tool_call"}
+
+
+class _DelegatingLLM(FlatLLM):
+    """The parent delegates, the child answers, and the parent reads the child's answer when it comes back."""
+
+    async def ainvoke(self, messages, **kw):
+        last = str(messages[-1].content)
+        if last == "look into loki":
+            return AIMessage(content="", tool_calls=[DELEGATE])
+        if last.startswith("Started the background run"):
+            return AIMessage(content="I handed it to a background run.")
+        if last.startswith("Background task handed over"):
+            return AIMessage(content="loki ran out of disk.")
+        return AIMessage(content=f"The background run says: {last.split('Its answer:')[1].split('Carry on')[0].strip()}")
+
+
+def test_delegate_starts_a_background_run_and_its_answer_comes_back_to_the_conversation(monkeypatch):
+    _model(monkeypatch, _DelegatingLLM())
+
+    async def ask(question, **kw):
+        return [e async for e in investigate.stream_investigation(question, "web-d", approval=True, **kw)]
+
+    async def scenario():
+        assert [name for name, _ in await ask("look into loki")] == ["tool_call", "approval_required", "done"]
+        answered = dict(await ask(None, decisions={"d-1": True}))  # the web asks before every call, delegate too
+        await _settle()
+        return answered
+
+    answered = asyncio.run(scenario())
+    assert answered["tool_result"]["content"].startswith("Started the background run `bg:web-d:1`")
+    assert answered["token"]["text"] == "I handed it to a background run."  # it did not wait for the child
+    assert _transcript("bg:web-d:1")[-1] == ("ai", "loki ran out of disk.")
+    assert _transcript("web-d")[-1] == ("ai", "The background run says: loki ran out of disk.")
+    with runtime._db() as db:
+        rows = db.execute("SELECT thread_id, priority, approval FROM runs ORDER BY at, rowid").fetchall()
+    # The child runs on the policy alone; the answer runs as its conversation does (here, asking first, like the web).
+    assert rows == [("web-d", "interactive", 1)] * 2 + [("bg:web-d:1", "background", 0), ("web-d", "background", 1)]
+
+
+def test_delegate_refuses_while_halted_and_from_a_delegated_run():
+    def call(thread):
+        return asyncio.run(schedule.delegate.ainvoke({"task": "check loki"}, config={"configurable": {"thread_id": thread}}))
+
+    assert call("bg:web-d:1") == "A delegated run cannot delegate again. Do the work here."
+    policy.set_halt(True)
+    assert call("web-d") == "The agent is halted, so nothing was delegated."
+
+
+def test_a_stream_on_a_discord_thread_also_answers_in_that_channel(monkeypatch):
+    _model(monkeypatch, FlatLLM("`loki` is back."))
+
+    async def collect():
+        return [e async for e in investigate.stream_investigation("is loki up?", "123456789012345678")]
+
+    assert [name for name, _ in asyncio.run(collect())] == ["token", "done"]
+    assert _posted() == [(123456789012345678, "", "`loki` is back.")]
+
+
+def test_the_api_follows_a_thread_and_stops_its_run(monkeypatch):
+    monkeypatch.setattr(api.settings, "api_key", "")
+    _model(monkeypatch, SlowLLM())
+    with TestClient(api.app) as client:
+        assert client.get("/threads/t/stream").status_code == 204  # nothing in flight
+        assert client.post("/investigate", json={"question": "status?", "thread_id": "t", "wait": False}).status_code == 200
+        assert client.post("/investigate", json={"question": "status?", "wait": False}).status_code == 422
+        assert client.delete("/threads/t/run").json() == {"thread_id": "t", "stopped": 1}
+        frames = client.get("/threads/t/stream?after=0").text.strip().split("\n\n")
+    assert [f.split("\n")[1] for f in frames] == ["event: error", "event: done"]
+    assert all(f.startswith("id: ") for f in frames)
+
+
+def test_stored_stream_events_are_scrubbed():
+    """The thread stream replays them for a day, so they are scrubbed like the audit and the transcripts."""
+    run = runtime.Run(None, {"configurable": {"thread_id": "t", "run_id": "r"}}, None, False, "interactive", None)
+    key = "sk-" + "x" * 20  # built here: push protection rejects key-shaped literals
+    runtime._append(run, "tool_call", {"id": "c", "name": "run_command", "args": {"text": f"use {key}"}})
+    with runtime._db() as db:
+        (data,) = db.execute("SELECT data FROM run_events").fetchone()
+    assert key not in data and "[redacted]" in data
+
+
+def test_a_stream_that_cannot_start_says_why(monkeypatch):
+    async def broken(*_a, **_kw):
+        raise RuntimeError("memory database is locked")
+
+    monkeypatch.setattr(investigate, "get_agent", broken)
+
+    async def collect():
+        return [e async for e in investigate.stream_investigation("status?", "web-e")]
+
+    assert asyncio.run(collect()) == [
+        ("error", {"message": "Investigation failed: memory database is locked"}), ("done", {"thread_id": "web-e"}),
+    ]

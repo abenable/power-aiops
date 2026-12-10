@@ -119,7 +119,7 @@ def test_a_flapping_rule_opens_one_investigation_in_ten_minutes(monkeypatch):
     firing = [True]
     _firing(monkeypatch, firing)
     opened = []
-    monkeypatch.setattr(runtime.supervisor, "submit", lambda _payload, config: opened.append(config["configurable"]["thread_id"]))
+    monkeypatch.setattr(runtime.supervisor, "submit", lambda _payload, config, **_: opened.append(config["configurable"]["thread_id"]))
     now = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
 
     async def run():
@@ -174,5 +174,5 @@ def test_no_incident_without_an_incident_channel(monkeypatch):
     _rules(monkeypatch, "down=up == 0", incident_channel=None)
     monitor._changed("rule", "down", "up")
     _firing(monkeypatch, [True])
-    monkeypatch.setattr(runtime.supervisor, "submit", lambda *a: (_ for _ in ()).throw(AssertionError("no run")))
+    monkeypatch.setattr(runtime.supervisor, "submit", lambda *a, **_: (_ for _ in ()).throw(AssertionError("no run")))
     asyncio.run(runtime.tick())

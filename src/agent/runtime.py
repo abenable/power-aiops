@@ -1,9 +1,13 @@
 """The run supervisor and the tick: the one place in the API process where a run of the agent starts.
 
 Every run goes through ``supervisor.submit``: ``investigate()``, the streamed web chat, the
-resume of a run that a crash or a restart cut off, and the runs the tick starts (schedules and
-incidents). Discord and the web are clients of this process (they call the API), so no other
-process builds the agent. What the tick has for Discord goes on the outbox, which the bot posts.
+resume of a run that a crash or a restart cut off, delegated runs, and the runs the tick starts
+(schedules and incidents). Discord and the web are clients of this process (they call the API), so
+no other process builds the agent. What the tick has for Discord goes on the outbox, which the bot posts.
+
+Runs queue: one at a time on each thread, at most ``MAX_CONCURRENT_RUNS`` at once, a person's
+(``interactive``) ahead of the tick's and delegated ones (``background``). What a run streams is kept
+in ``run_events``, so a client that left can come back and read what it missed.
 """
 
 import asyncio
@@ -12,7 +16,7 @@ import logging
 import re
 import sqlite3
 import time
-from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -25,27 +29,42 @@ from agent.bot.digest import _downtime
 from agent.config.settings import DB_PATH, settings
 from agent.memory import checkpointer, close_memory, thread_config
 from agent.policy import HALTED, audit_log, halted, set_halt
+from agent.scrub import scrub
 from agent.tools import schedule
 from agent.tools.schedule import QUIET_KINDS
 from agent.watchlist.repository import events_since
 
 logger = logging.getLogger(__name__)
 
+MAX_QUEUED = 5  # runs waiting on one thread: a busy channel cannot fill the queue
+TOKEN_SECONDS = 0.25  # answer text is stored in pieces this long, not a row per token
+TAIL_SECONDS = 0.1  # how often a client following a thread looks for new events
+_RETENTION = "-1 days"  # stream events are for rejoining a run; the transcript is in the checkpoints
+STOPPED = "This run was stopped before it finished: a person stopped it, or sent a newer message on the conversation."
+CUT_OFF = (
+    "(this call was cut off: the run stopped before its result came back, so it may or may not have run. "
+    "The person has sent a new message.)"
+)
+
 
 def _db() -> sqlite3.Connection:
-    """``agent.db``, with one row per run in flight: what a crash or a restart leaves to resume."""
+    """``agent.db``, with one row per run (queued, running, or ended) and the events each run streamed."""
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS inflight_runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, "
-        "tools TEXT, approval INTEGER NOT NULL, kind TEXT)"
+        "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), "
+        "thread_id TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, actor TEXT NOT NULL DEFAULT '', "
+        "kind TEXT, parent TEXT, tools TEXT, approval INTEGER NOT NULL DEFAULT 0, message TEXT)"
     )
-    with suppress(sqlite3.OperationalError):  # a table from before runs had a kind
-        conn.execute("ALTER TABLE inflight_runs ADD COLUMN kind TEXT")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS run_events (id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), "
+        "run_id TEXT NOT NULL, thread_id TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS run_events_thread ON run_events (thread_id, id)")
     return conn
 
 
 def _config(thread_id: str, kind: str | None) -> dict:
-    """A thread's config, with the kind of run (``heartbeat``, ``digest``, ``agent``, ``incident``) the tick started."""
+    """A thread's config, with the kind of run (``heartbeat``, ``digest``, ``agent``, ``incident``, ``chat``)."""
     config = thread_config(thread_id)
     if kind:
         config["configurable"]["kind"] = kind
@@ -56,100 +75,347 @@ class Halted(Exception):
     """The agent is halted, so the supervisor refused the run."""
 
 
+class Busy(Exception):
+    """Too many runs are already waiting on this thread, so the supervisor refused another."""
+
+
+@dataclass(eq=False)
+class Run:
+    payload: object
+    config: dict
+    tools: list | None
+    approval: bool
+    priority: str
+    done: asyncio.Future
+    task: asyncio.Task | None = None
+
+    @property
+    def id(self) -> str:
+        return self.config["configurable"]["run_id"]
+
+    @property
+    def thread_id(self) -> str:
+        return self.config["configurable"]["thread_id"]
+
+
+class _Events:
+    """Appends what one run streams to ``run_events``; answer text is gathered for ``TOKEN_SECONDS`` per row."""
+
+    def __init__(self, run: Run):
+        self.run = run
+        self.text: dict | None = None
+        self.since = 0.0
+
+    def __call__(self, event: str, data: dict) -> None:
+        if event != "token":
+            self.flush()
+            _append(self.run, event, data)
+            return
+        if self.text and self.text["id"] == data["id"]:
+            self.text["text"] += data["text"]
+        else:
+            self.flush()
+            self.text, self.since = dict(data), time.monotonic()
+        if time.monotonic() - self.since >= TOKEN_SECONDS:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.text:
+            _append(self.run, "token", self.text)
+            self.text = None
+
+
+def _append(run: Run, event: str, data: dict) -> None:
+    with _db() as db:
+        db.execute(
+            "INSERT INTO run_events (run_id, thread_id, event, data) VALUES (?, ?, ?, ?)",
+            (run.id, run.thread_id, event, json.dumps(scrub(data), default=str)),  # scrubbed, as the audit and transcripts are
+        )
+
+
+def _message(payload) -> str | None:
+    """The question of a run that starts with one: kept on its row, so a queued run survives a restart."""
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if messages and len(messages) == 1 and isinstance(messages[0], HumanMessage):
+        return str(messages[0].content)
+    return None
+
+
+def _answer_cut_off(state, payload):
+    """A new message on a thread whose last run stopped mid-call (an interrupt, a stop, a halt) first answers
+    those calls, so the model never sees a tool call with no result. A call that ran is not undone."""
+    if not (isinstance(payload, dict) and payload.get("messages")):
+        return payload
+    from agent.workflows.investigate import _unanswered  # here: investigate imports this module
+
+    cut = [ToolMessage(content=CUT_OFF, tool_call_id=c["id"], name=c["name"], status="error") for c in _unanswered(state)]
+    return {**payload, "messages": [*cut, *payload["messages"]]} if cut else payload
+
+
 class Supervisor:
-    """Holds every run in flight, so it can resume them after a crash and stop them on shutdown."""
+    """Holds every run, queued or in flight, so it can order them, resume them after a crash, and stop them."""
 
     def __init__(self):
-        self.runs: set[asyncio.Task] = set()
+        self.runs: set[asyncio.Task] = set()  # the tasks in flight
+        self.active: dict[str, Run] = {}  # by thread: one run at a time on each
+        self.queue: list[Run] = []  # waiting, oldest first
         self.stopping = False
         self.ticker: asyncio.Task | None = None
 
-    def submit(self, payload, config, *, tools=None, approval=False, events=None) -> asyncio.Task:
-        """Start one run of the agent on ``config``'s thread and return its task.
+    def submit(self, payload, config, *, tools=None, approval=False, priority="interactive", actor="",
+               interrupt=False, parent=None) -> asyncio.Future:
+        """Queue one run of the agent on ``config``'s thread and return a future that settles when it ends.
 
         ``payload`` is a new message, a ``Command(resume=...)`` for a paused run, or ``None`` to
-        continue from the last checkpoint. ``events``, if given, is called with every
-        ``(mode, data)`` the graph streams and then with ``None`` when the run ends.
-        Raises ``Halted`` while the agent is halted.
+        continue from the last checkpoint. The run starts once its thread is free and a slot is,
+        ``interactive`` before ``background``. With ``interrupt`` the thread's run in flight is
+        cancelled and this one goes next. Cancelling the future cancels the run.
+        Raises ``Halted`` while the agent is halted and ``Busy`` when ``MAX_QUEUED`` runs already wait on the thread.
         """
         if halted():
             raise Halted(HALTED)
-        # ponytail: no per-thread queue or priority yet; two submits on one thread run side by side (the steering stage adds them)
-        run_id = str(uuid4())
+        thread = config["configurable"]["thread_id"]
+        if sum(r.thread_id == thread for r in self.queue) >= MAX_QUEUED:
+            raise Busy(f"{MAX_QUEUED} messages are already waiting on this conversation. Try again once they are answered.")
+        config["configurable"]["run_id"] = str(uuid4())
+        if parent:
+            config["configurable"]["parent"] = parent
+        run = Run(payload, config, tools, approval, priority, asyncio.get_running_loop().create_future())
         names = None if tools is None else [getattr(t, "name", t) for t in tools]
         with _db() as db:
             db.execute(
-                "INSERT INTO inflight_runs (id, thread_id, tools, approval, kind) VALUES (?, ?, ?, ?, ?)",
-                (run_id, config["configurable"]["thread_id"], json.dumps(names), int(approval),
-                 config["configurable"].get("kind")),
+                "INSERT INTO runs (id, thread_id, priority, status, actor, kind, parent, tools, approval, message) "
+                "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                (run.id, thread, priority, actor, config["configurable"].get("kind"), parent, json.dumps(names),
+                 int(approval), _message(payload)),
             )
-        task = asyncio.create_task(self._run(payload, config, tools, approval, events), name=config["configurable"]["thread_id"])
-        self.runs.add(task)
-        task.add_done_callback(lambda t: self._ended(t, run_id, events))
-        return task
+        run.done.add_done_callback(lambda f: self._settled(run, f))
+        if interrupt:
+            self.queue.insert(0, run)
+            if current := self.active.get(thread):
+                current.task.cancel()
+        else:
+            self.queue.append(run)
+        self._dispatch()
+        return run.done
 
     def busy(self, thread_id: str) -> bool:
-        """Whether a run is in flight on ``thread_id``; the tick starts no second one beside it."""
-        return any(t.get_name() == thread_id for t in self.runs)
+        """Whether a run is in flight or waiting on ``thread_id``."""
+        return thread_id in self.active or any(r.thread_id == thread_id for r in self.queue)
 
-    def _ended(self, task: asyncio.Task, run_id: str, events) -> None:
+    def cancel(self, thread_id: str) -> int:
+        """Stop the thread's run in flight and drop the ones waiting; how many there were. The thread keeps its last checkpoint."""
+        queued = [r for r in self.queue if r.thread_id == thread_id]
+        self._drop(queued, "cancelled")
+        if current := self.active.get(thread_id):
+            current.task.cancel()
+        return len(queued) + bool(current)
+
+    def _drop(self, runs: list[Run], status: str) -> None:
+        """Take runs off the queue before they start."""
+        for run in runs:
+            self.queue.remove(run)
+            self._finish(run, status)
+            run.done.cancel()
+
+    def _dispatch(self) -> None:
+        """Start what can start: interactive first, then oldest first, one per thread, up to the cap."""
+        if self.stopping:
+            return
+        for run in sorted(self.queue, key=lambda r: r.priority != "interactive"):
+            if len(self.active) >= max(settings.max_concurrent_runs, 1):
+                return
+            if run.thread_id not in self.active and not run.done.done():  # a cancelled one leaves in _settled
+                self.queue.remove(run)
+                self._start(run)
+
+    def _start(self, run: Run) -> None:
+        with _db() as db:
+            db.execute("UPDATE runs SET status = 'running' WHERE id = ?", (run.id,))
+        run.task = asyncio.create_task(self._run(run), name=run.thread_id)
+        self.active[run.thread_id] = run
+        self.runs.add(run.task)
         # A callback, not a finally: it also runs for a task cancelled before its first step.
-        self.runs.discard(task)
-        if events:
-            events(None)
-        if not (task.cancelled() and self.stopping):
-            # Finished, failed, or stopped by its client: nothing to resume. Shutdown keeps the row.
-            with _db() as db:
-                db.execute("DELETE FROM inflight_runs WHERE id = ?", (run_id,))
+        run.task.add_done_callback(lambda _: self._ended(run))
 
-    async def _run(self, payload, config, tools, approval, events):
-        agent = await get_agent(tools, approval=approval)
-        modes = ["messages", "updates"] if events else ["updates"]
+    def _settled(self, run: Run, done: asyncio.Future) -> None:
+        if not done.cancelled():
+            done.exception()  # read, so a run nobody waits for does not log "never retrieved"
+        elif run in self.queue:  # its caller left before it started
+            self._drop([run], "cancelled")
+        elif run.task:
+            run.task.cancel()
+
+    def _ended(self, run: Run) -> None:
+        task = run.task
+        self.runs.discard(task)
+        if self.active.get(run.thread_id) is run:
+            del self.active[run.thread_id]
+        if task.cancelled():
+            # Stopped by a person, an interrupt or a halt: nothing to resume. A shutdown keeps it running for the next start.
+            status = "running" if self.stopping else "cancelled"
+        else:
+            status = "failed" if task.exception() else "done"
+        self._finish(run, status)
+        if not run.done.done():
+            if task.cancelled():
+                run.done.cancel()
+            elif task.exception():
+                run.done.set_exception(task.exception())
+            else:
+                run.done.set_result(None)
+        self._dispatch()
+
+    def _finish(self, run: Run, status: str) -> None:
+        """The run's row and its last events: why it stopped, if it was stopped, then ``done``."""
+        if status == "cancelled":
+            _append(run, "error", {"message": HALTED if halted() else STOPPED})
+        _append(run, "done", {"thread_id": run.thread_id, "run_id": run.id, "status": status})
+        with _db() as db:
+            if status not in ("queued", "running"):  # those stay, for the next start
+                db.execute("UPDATE runs SET status = ? WHERE id = ?", (status, run.id))
+            db.execute("DELETE FROM run_events WHERE at < datetime('now', ?)", (_RETENTION,))
+
+    async def _run(self, run: Run):
+        from agent.workflows.investigate import Relay  # here: investigate imports this module
+
+        agent = await get_agent(run.tools, approval=run.approval)
+        state = await agent.aget_state(run.config)
+        before = state.config["configurable"].get("checkpoint_id")
+        payload = _answer_cut_off(state, run.payload)
+        relay, events = Relay(state), _Events(run)
         try:
-            async for item in agent.astream(payload, config, stream_mode=modes):
-                if events:
-                    events(item)
-        except Exception as exc:
-            await _deliver(agent, config, exc)
-            raise
-        await _deliver(agent, config)
+            for attempt in (1, 2):
+                try:
+                    async for item in agent.astream(payload, run.config, stream_mode=["messages", "updates"]):
+                        for event in relay.events(item):
+                            events(*event)
+                    break
+                except Exception as exc:
+                    if attempt == 2:
+                        logger.exception("run on %s failed twice", run.thread_id)
+                        events("error", {"message": f"Investigation failed: {exc}"})
+                        await _deliver(agent, run.config, exc)
+                        await self._to_parent(run, agent, exc)
+                        raise
+                    # Once; the middleware has already retried the model and the reads.
+                    logger.warning("run on %s raised (%s); retrying it once", run.thread_id, exc)
+                    # Its input was saved if a checkpoint was written: go on from there. Otherwise send it again;
+                    # ``state.next`` alone could be a cut-off run this one replaced.
+                    if (await agent.aget_state(run.config)).config["configurable"].get("checkpoint_id") != before:
+                        payload = None
+            for event in await relay.end(agent, run.config):
+                events(*event)
+        finally:
+            events.flush()
+        await _deliver(agent, run.config)
+        await self._to_parent(run, agent)
+
+    async def _to_parent(self, run: Run, agent, error: Exception | None = None) -> None:
+        """A delegated run has ended: its answer goes back to the conversation that delegated it, as a background run there."""
+        if not (parent := run.config["configurable"].get("parent")):
+            return
+        from agent.workflows.investigate import reply  # here: investigate imports this module
+
+        with _db() as db:
+            row = db.execute("SELECT thread_id, kind, actor, tools, approval FROM runs WHERE id = ?", (parent,)).fetchone()
+        if row is None:
+            return
+        thread_id, kind, actor, tools, approval = row
+        answer = f"(it failed: {error})" if error else reply(await agent.aget_state(run.config), run.thread_id)
+        message = (f"The background run `{run.thread_id}` that you delegated has finished. Its answer:\n\n{answer}\n\n"
+                   "Carry on from it, and tell the person what it found.")
+        try:
+            # With the parent's kind, tools and approval: the answer lands where that conversation lives, under its rules.
+            self.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind), tools=json.loads(tools),
+                        approval=bool(approval), priority="background", actor=actor)
+        except (Halted, Busy) as exc:
+            logger.info("the answer of %s did not go back to %s: %s", run.thread_id, thread_id, exc)
 
     async def resume(self) -> list[str]:
-        """Continue every run a crash or a restart cut off, with the tools and approval it had.
+        """Continue every run a crash or a restart cut off, with the tools and approval it had, and requeue the
+        questions that were still waiting. Returns their threads.
 
         A thread paused for a person's approval stays parked until the web sends the decision.
-        A run its client stopped, or one that ended, has no row and is not resumed.
+        A run its client stopped, or one that ended, is not resumed.
         """
         with _db() as db:
-            rows = db.execute("SELECT id, thread_id, tools, approval, kind FROM inflight_runs").fetchall()
+            rows = db.execute(
+                "SELECT id, thread_id, tools, approval, kind, priority, actor, parent, message, status FROM runs "
+                "WHERE status IN ('queued', 'running') ORDER BY status DESC, at, rowid"
+            ).fetchall()
         agent = await get_agent()
-        resumed = []
-        # A halt cancelled them (the process went down before their rows went): they stay cancelled.
-        for _, thread_id, tools, approval, kind in [] if halted() else rows:
-            if thread_id in resumed:
-                continue
+        resumed, restarted = [], set()
+        # A halt cancelled them (the process went down before their rows changed): they stay cancelled.
+        for run_id, thread_id, tools, approval, kind, priority, actor, parent, message, status in [] if halted() else rows:
             config = _config(thread_id, kind)  # with its kind, so its reply is still delivered
-            state = await agent.aget_state(config)
-            if state.next and not state.interrupts:
-                logger.info("resuming the run cut off on thread %s", thread_id)
-                self.submit(None, config, tools=json.loads(tools), approval=bool(approval))
+            if status == "queued" and message:
+                payload = {"messages": [HumanMessage(content=message)]}
+            else:  # in flight, or a queued resume of one; a queued approval decision is sent again by the web
+                if thread_id in resumed:
+                    continue
+                state = await agent.aget_state(config)
+                if not state.next or state.interrupts:
+                    continue
+                payload = None
+            logger.info("%s the run cut off on thread %s", "requeuing" if status == "queued" else "resuming", thread_id)
+            self.submit(payload, config, tools=json.loads(tools), approval=bool(approval), priority=priority,
+                        actor=actor, parent=parent)
+            restarted.add(run_id)
+            if thread_id not in resumed:
                 resumed.append(thread_id)
         with _db() as db:
-            db.executemany("DELETE FROM inflight_runs WHERE id = ?", [(r[0],) for r in rows])
+            db.executemany(
+                "UPDATE runs SET status = ? WHERE id = ?",
+                [("restarted" if r[0] in restarted else "cancelled", r[0]) for r in rows],
+            )
         return resumed
 
     async def halt(self, by: str | None = None) -> dict | None:
-        """Halt the agent (persisted) and cancel every run in flight; their threads keep the last checkpoint.
+        """Halt the agent (persisted), drop the queued runs and cancel the ones in flight; their threads keep the last checkpoint.
 
         From here ``submit`` refuses every run and the model-call hook ends any run that gets past it,
         until ``set_halt(False)`` lifts it.
         """
         state = set_halt(True, by)
+        self._drop(list(self.queue), "cancelled")
         tasks = list(self.runs)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         return state
+
+    async def tail(self, thread_id: str, after: int = 0, run_id: str | None = None):
+        """Yield ``(id, event, data)`` for the thread's stream events after ``after``, then each new one as it lands.
+
+        With ``run_id``, only that run's, until its ``done``. Without, every run's on the thread,
+        until no run is in flight or waiting there.
+        """
+        while True:
+            idle = not self.busy(thread_id)
+            with _db() as db:
+                rows = db.execute(
+                    "SELECT id, run_id, event, data FROM run_events WHERE thread_id = ? AND id > ? ORDER BY id",
+                    (thread_id, after),
+                ).fetchall()
+            for row_id, run, event, data in rows:
+                after = row_id
+                if run_id and run != run_id:
+                    continue
+                yield row_id, event, json.loads(data)
+                if run_id and event == "done":
+                    return
+            if idle and not rows and not run_id:
+                return
+            await asyncio.sleep(TAIL_SECONDS)  # ponytail: polls agent.db; an asyncio.Condition if many clients follow at once
+
+    def last_done(self, thread_id: str) -> int:
+        """The id of the thread's last ``done`` event: following from there replays the run in flight from its start."""
+        with _db() as db:
+            (row_id,) = db.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM run_events WHERE thread_id = ? AND event = 'done'", (thread_id,)
+            ).fetchone()
+        return row_id
 
     async def start(self) -> None:
         """Resume cut-off runs, seed the schedules, and start the tick."""
@@ -164,11 +430,13 @@ class Supervisor:
         self.ticker = asyncio.create_task(ticker())
 
     async def stop(self) -> None:
-        """Stop the tick, cancel the runs in flight (the next start resumes them) and close the checkpointer."""
+        """Stop the tick, cancel the runs in flight and set the queued ones aside (the next start resumes both),
+        and close the checkpointer."""
         if self.ticker:
             self.ticker.cancel()
             await asyncio.gather(self.ticker, return_exceptions=True)
         self.stopping = True
+        self._drop(list(self.queue), "queued")  # their rows stay queued for the next start
         tasks = list(self.runs)
         for task in tasks:
             task.cancel()
@@ -271,6 +539,8 @@ def _destination(kind: str, thread_id: str) -> tuple[int | None, str]:
         return settings.discord_reports_channel_id, f"Daily report \u2014 {now:%Y-%m-%d}"
     if thread_id == WEEKLY:
         return settings.discord_reports_channel_id, f"Weekly report \u2014 week ending {now:%Y-%m-%d}"
+    if kind == "chat":  # a person's message from Discord: the answer, as plain text, where they asked
+        return (int(thread_id) if thread_id.isdigit() else None), ""
     if thread_id.isdigit():  # a Discord channel or DM: the follow-up goes back into that conversation
         return int(thread_id), "Scheduled follow-up"
     return settings.discord_reports_channel_id, "Goal check" if kind == "heartbeat" else "Scheduled follow-up"
@@ -369,19 +639,16 @@ async def _fire(row: dict, now: datetime) -> None:
     else:
         message = (f"Scheduled run #{row['id']}, which you set up on this conversation: {row['message']}\n"
                    "If it turns out nothing needs a person, call stay_quiet.")
-    supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind))
+    supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind), priority="background")
 
 
 async def fire_due(now: datetime | None = None) -> None:
     """Fire every schedule that is due, and move each to its next time first, so a crash never fires one twice.
 
-    A row whose thread has a run in flight waits for a later poll: two runs on one thread would fork it.
+    A run whose thread is busy waits behind the run there.
     """
     now = now or datetime.now(UTC)
     for row in schedule.due(now):
-        if row["kind"] != "status" and supervisor.busy(row["thread_id"]):
-            # ponytail: stays due and fires at a later poll; the steering stage queues it on the thread instead
-            continue
         schedule.set_next(row["id"], _next(row, now))
         try:
             await _fire(row, now)
@@ -392,15 +659,15 @@ async def fire_due(now: datetime | None = None) -> None:
 def open_incidents(downs: list[tuple[str, str]], now: datetime | None = None) -> None:
     """A background run on ``incident:{name}`` for each down transition, after its alert is on the outbox.
 
-    None while halted or without an incident channel, none beside a run already on that thread,
-    and at most one per thread per cooldown.
+    None while halted or without an incident channel, none beside a run already in flight or waiting on
+    that thread, and at most one per thread per cooldown.
     """
     now = now or datetime.now(UTC)
     for name, alert in downs:
         if not settings.discord_incident_channel_id or halted():
             return
         if supervisor.busy(f"incident:{name}"):
-            logger.info("incident:%s already has a run in flight, not another", name)
+            logger.info("incident:%s already has a run, not another", name)
             continue
         if not monitor.incident_due(name, now):
             logger.info("incident:%s had a run less than %d s ago, not again", name, monitor.INCIDENT_COOLDOWN_SECONDS)
@@ -408,7 +675,8 @@ def open_incidents(downs: list[tuple[str, str]], now: datetime | None = None) ->
         message = (f"This alert was just posted:\n\n{alert}\n\nDecide whether it needs an investigation. If it "
                    "does, check the affected services' logs and metrics and give a short likely cause and next "
                    "steps. If not, say why in one line.")
-        supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(f"incident:{name}", "incident"))
+        supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(f"incident:{name}", "incident"),
+                          priority="background")
 
 
 async def _polled(*polls) -> list[tuple[str, str]]:

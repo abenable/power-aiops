@@ -118,8 +118,9 @@ flapping on the 5-second beat opens one investigation, not one per flap. The
 time of the last run is stored in `monitor_state`, so a restart keeps the
 cooldown. No incident run starts while the agent is halted or when
 `DISCORD_INCIDENT_CHANNEL_ID` is unset. Nor does one start while the thread
-still has a run going: that run is already on the incident, and a second run on
-the same thread would fork it.
+still has a run going or waiting: that run is already on the incident.
+Incident runs are background work, so a person's question takes the next free
+slot ahead of them.
 
 ## The watch list
 
@@ -148,8 +149,8 @@ time before it fires, so a crash never fires one twice. A process that was down
 at a row's time fires it once on its next poll; it does not fire a backlog.
 While the agent is halted a due row is skipped (a one-shot one is dropped), and
 the status clock still posts, since it calls no model. A row whose thread still
-has a run going stays due until a later poll finds the thread free, so a
-follow-up the heartbeat asked for does not run beside the next heartbeat.
+has a run going queues behind it, so a follow-up the heartbeat asked for runs
+after the next heartbeat, not beside it. Schedules start background runs.
 
 | Kind | Thread | When | What it does |
 |---|---|---|---|

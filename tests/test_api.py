@@ -67,7 +67,7 @@ def test_services_lists_names_and_endpoints(client):
 def test_investigate_passes_the_question_through(client, monkeypatch):
     seen = {}
 
-    async def _fake(question, thread_id=None):
+    async def _fake(question, thread_id=None, interrupt=False):
         seen["question"], seen["thread_id"] = question, thread_id
         return "loki is down"
 

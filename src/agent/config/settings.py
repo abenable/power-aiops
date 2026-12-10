@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     loki_token: str = ""
 
     max_tool_steps: int = 20
+    # Runs of the agent at once, across threads; a person's message goes ahead of the tick's work for a free slot.
+    max_concurrent_runs: int = 2
     # Model calls allowed across every run in the last hour; the hook in agent/policy.py ends a run at the cap.
     max_model_calls_per_hour: int = 120
     max_context_tokens: int = 12000

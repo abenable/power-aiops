@@ -9,7 +9,7 @@ database holds the people who can sign in.
 
 | Page | Path | What's there |
 |---|---|---|
-| Chat | `/c/{thread}` | Ask questions and watch the answer stream in, with a card for every tool call. `/` opens a new conversation. |
+| Chat | `/c/{thread}` | Ask questions and watch the answer stream in, with a card for every tool call. `/` opens a new conversation. Closing the tab leaves the agent working: open the conversation again, here or on another device, and it picks up the answer in progress. **Stop** stops the run. |
 | History | `/conversations` | Every conversation the agent remembers, searchable and filterable by source: this app, Discord, or API and eval runs. |
 | Reports | `/reports` | The daily or weekly digest the bot posts to Discord, rendered on demand, and incident reports: pick a container and it opens as a conversation. |
 | Transcript | `/transcripts/{thread}` | One conversation laid out for review: per-turn outcome (answered, failed, no answer), duration, tool calls with arguments, results and latency, token counts, a per-tool table, and the raw JSON to download. |
@@ -201,7 +201,13 @@ TanStack Start with file-based routes in `web/src/routes/`:
 - **Streaming** goes through one server route, `POST /api/chat`. It relays the
   API's `/investigate/stream` events as an AI SDK UI message stream, which the
   chat renders with AI Elements (message, tool, confirmation, shimmer,
-  prompt input) on shadcn/ui.
+  prompt input) on shadcn/ui. The run belongs to the thread, not the request:
+  when the browser goes away the response ends and the run goes on. A chat page
+  that opens while its thread has a run going shows the transcript up to that
+  run's question and rejoins it through `GET /api/chat/{thread}/stream`
+  (`useChat`'s `resume`), which relays the API's
+  `GET /threads/{thread}/stream`. Stop calls `DELETE /threads/{thread}/run`
+  through the `stopRun` server function.
 
 The look follows `web/DESIGN.md` (from `npx getdesign@latest add framer`) with
 the palette cut to black, white and grays. The sidebar is shadcn's `sidebar-07`

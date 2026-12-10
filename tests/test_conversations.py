@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 
 from agent import agent as agent_mod
-from agent import api
+from agent import api, runtime
 from agent.workflows import conversations, investigate
 from tests.conftest import QueueLLM, use_fake_llm
 
@@ -49,15 +49,22 @@ def test_stream_reports_the_tool_call_its_result_and_the_answer(monkeypatch):
     assert events[0][1] == {"id": "call-1", "name": "docker_status", "args": {"container": "api"}}
     assert events[1][1]["content"] == "api: state=exited"
     assert events[2][1]["text"] == "`api` **exited**."
-    assert events[3][1] == {"thread_id": "t1"}
+    assert events[3][1]["thread_id"] == "t1" and events[3][1]["status"] == "done"
 
 
 def test_streamed_tokens_are_not_repeated_by_the_final_message(monkeypatch):
+    monkeypatch.setattr(runtime, "TOKEN_SECONDS", 0)  # a row per token, as streamed
     use_fake_llm(monkeypatch, StreamingLLM(messages=iter([AIMessage(content="all containers running")])))
     events = _events("status?")
     text = "".join(data["text"] for name, data in events if name == "token")
     assert text == "all containers running"
     assert sum(name == "token" for name, _ in events) > 1
+
+
+def test_streamed_text_is_stored_in_pieces_not_a_row_per_token(monkeypatch):
+    use_fake_llm(monkeypatch, StreamingLLM(messages=iter([AIMessage(content="all containers running")])))
+    events = _events("status?")
+    assert [(name, data["text"]) for name, data in events if name == "token"] == [("token", "all containers running")]
 
 
 def test_second_turn_does_not_replay_the_first(monkeypatch):
@@ -92,7 +99,7 @@ def test_api_streams_server_sent_events_and_serves_transcripts(monkeypatch):
         frames = [f for f in r.read().decode().split("\n\n") if f]
     names = [f.split("\n")[0].removeprefix("event: ") for f in frames]
     assert names == ["tool_call", "tool_result", "token", "done"]
-    assert json.loads(frames[-1].split("data: ", 1)[1]) == {"thread_id": "web-2"}
+    assert json.loads(frames[-1].split("data: ", 1)[1])["thread_id"] == "web-2"
 
     assert client.get("/threads").json()["threads"][0]["thread_id"] == "web-2"
     assert len(client.get("/threads/web-2").json()["messages"]) == 4

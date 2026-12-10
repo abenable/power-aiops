@@ -82,6 +82,12 @@ export function toUIMessages(messages: Array<TranscriptMessage>, awaiting: Array
   return out
 }
 
+// A run still going on the thread replays from its question, so the chat drops what the checkpoint holds after it.
+export function beforeRunInFlight(messages: Array<UIMessage>, running: boolean): Array<UIMessage> {
+  const asked = messages.findLastIndex((m) => m.role === 'user')
+  return running && asked >= 0 ? messages.slice(0, asked + 1) : messages
+}
+
 const FAILURES = [
   'investigation timed out',
   'investigation failed',

@@ -82,6 +82,22 @@ async def post_report(channel_id: int, title: str, chunks: list[str], bot: disco
     return True
 
 
+async def post_text(channel_id: int, body: str, bot: discord.Client) -> bool:
+    """Post plain text, in as many messages as it takes: the answer to a person's message."""
+    from agent.bot.utils import split_discord_text
+
+    channel = await _resolve_channel(channel_id, bot)
+    if channel is None:
+        return False
+    try:
+        for chunk in split_discord_text(body) or ["(empty answer)"]:
+            await channel.send(chunk)
+    except discord.DiscordException as exc:
+        logger.warning("Failed to post to channel %s: %s", channel_id, exc)
+        return _for_good(exc)
+    return True
+
+
 async def post_outbox(bot: discord.Client) -> None:
     """Post every row the API put on the outbox. A row whose post fails stays for the next round,
     unless its channel is gone or closed to the bot, at the fetch or at the send: retrying that
@@ -98,6 +114,8 @@ async def post_outbox(bot: discord.Client) -> None:
                 continue
         if row["severity"]:
             sent = await send_alert(row["channel_id"], row["body"], bot, severity=row["severity"], title=row["title"])
+        elif not row["title"]:
+            sent = await post_text(row["channel_id"], row["body"], bot)
         else:
             body = row["body"]
             chunks = [body[i : i + 3900] for i in range(0, len(body), 3900)] or [body]
