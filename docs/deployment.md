@@ -24,7 +24,7 @@ while `API_KEY` is empty. It has a Compose healthcheck
 against `/health`. To run the bot alone, `docker compose up -d bot`.
 
 `web` needs `BETTER_AUTH_SECRET` in `.env` (make one with
-`openssl rand -base64 32`) and exits at start without it. After the first
+`openssl rand -base64 32`, at least 32 characters) and exits at start without it. After the first
 start, create an admin with
 `docker compose exec web node .output/users.mjs add <email> "<name>" --role admin`;
 [web.md](web.md#signing-in-and-roles) covers roles, addresses and the rest.

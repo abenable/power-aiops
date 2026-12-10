@@ -226,7 +226,7 @@ async def tools() -> dict:
 
 # Who acted, as the web app's signed-in user, "email (role)", recorded in the audit log. Read only on
 # guarded routes, so it is trusted as far as the API key is: whoever holds the key, or anyone without one.
-Operator = Header(default=None, alias="X-Operator", max_length=200)
+Operator = Header(default=None, alias="X-Operator", max_length=320)
 
 
 @app.post("/investigate/stream", dependencies=guarded, tags=["agent"])

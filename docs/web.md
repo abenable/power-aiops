@@ -48,7 +48,9 @@ the API's `/threads` routes, can read them.
 Every page, server function and API route needs a signed-in user, except the
 sign-in page and the sign-in routes themselves (`/api/auth/*`, served by
 [Better Auth](https://better-auth.com)). A page opened while signed out sends
-you to `/login` and back again after you sign in; anything else gets `401`.
+you to `/login` and back again after you sign in; anything else gets `401`. If
+your session ends while a page is open, the next thing you open takes you to
+`/login`.
 There is no sign-up: an admin adds people. Sign out from the menu under your
 name at the bottom of the sidebar.
 
@@ -72,7 +74,7 @@ it as, for example, `by able@example.com (admin)`. See
 [api.md](api.md#who-acted-x-operator).
 
 Signing in allows 3 tries per 10 seconds from one address, then answers `429`
-until the window passes. Sessions last 7 days and are renewed while in use.
+until the window passes. A session ends 7 days after you sign in.
 Setting someone else's password from the Users page signs them out
 everywhere; removing them does too.
 
@@ -118,7 +120,7 @@ npm run dev                     # http://localhost:3000
 | `AGENT_API_URL` | `http://127.0.0.1:${API_PORT}` | Where the API is. Set it when the API is on another host or port. |
 | `API_KEY` | from `.env` | Sent as `X-API-Key` when the API requires one. It stays on the web server. |
 | `HOST` / `PORT` | `127.0.0.1` / `3000` in Compose | Where the built server listens. |
-| `BETTER_AUTH_SECRET` | none | Signs session cookies. The built server refuses to start without it; `npm run dev` uses a fixed development secret. Make one with `openssl rand -base64 32`. |
+| `BETTER_AUTH_SECRET` | none | Signs session cookies. The built server refuses to start without it, or with one shorter than 32 characters; `npm run dev` uses a fixed development secret. Make one with `openssl rand -base64 32`. |
 | `BETTER_AUTH_URL` | from each request | The usual address of the app, for example `http://192.168.88.10:3000`. |
 | `BETTER_AUTH_TRUSTED_ORIGINS` | none | Other addresses it is opened at, comma separated. Needed once `BETTER_AUTH_URL` is set. |
 | `AUTH_DB` | `data/auth.db` | The users and sessions database, relative to the working directory. |

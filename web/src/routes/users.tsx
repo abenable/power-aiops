@@ -31,7 +31,7 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/c
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { formatDate } from '@/lib/format'
 import { ROLES } from '@/lib/roles'
 import type { Role } from '@/lib/roles'
@@ -193,7 +193,7 @@ function Users() {
         )}
         <div className="overflow-hidden rounded-xl border bg-card">
           <Table>
-            <caption className="sr-only">People who can sign in, and their roles</caption>
+            <TableCaption className="sr-only">People who can sign in, and their roles</TableCaption>
             <TableHeader>
               <TableRow>
                 <TableHead scope="col">Name</TableHead>
