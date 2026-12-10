@@ -230,11 +230,13 @@ async def dream_question(now: datetime) -> str:
     """
     from agent.workflows.conversations import corrections  # here: it imports investigate, which imports this module
 
-    last = await (await checkpointer()).aget_tuple(thread_config(DREAM))
-    since = datetime.fromisoformat(last.checkpoint["ts"]) if last else now - DREAM_EVERY
+    # From where the last dream's message was built (its run's input checkpoint), so what was written while it ran comes next.
+    # ponytail: a dream whose model was down still moves this on; mark finished dreams if that loses a week that matters
+    last = [i async for i in (await checkpointer()).alist(thread_config(DREAM), filter={"source": "input"}, limit=1)]
+    since = datetime.fromisoformat(last[0].checkpoint["ts"]) if last else now - DREAM_EVERY
     after = since.isoformat(timespec="seconds")
     audit = [f"- {r['at'][:16]} {r['event']} `{r['action']}` {r['target']} on {r['thread_id']}: {r['detail'][:200]}"
-             for r in audit_log() if r["at"] >= after]
+             for r in audit_log() if r["at"] >= after and r["thread_id"] != DREAM]  # its own edits are in agent.md
     events = [f"- {e['at'][:16]} `{e['target']}` ({e['kind']}) {e['state']}" for e in events_since(since)]
     said = [f"- {c['at'][:16]} on {c['thread_id']}: {c['content'][:500]}"
             for c in await corrections(since, ("goal:", "incident:"))]

@@ -220,7 +220,9 @@ Notes that outlast a thread are markdown files under `data/memory/`, one
 A missing file is created empty on first use. `read_memory` reads a scope's
 whole file or one key; `write_memory` replaces one key's note, or removes it
 when the text is empty, and leaves the rest of the file as it is, hand edits
-included. A note is at most 2000 characters and goes through `scrub()` first.
+included. A note is at most 900 characters, so the new note and the old one both
+fit in its audit row, and it may not hold a `## ` line, which would start another
+note. The key and the note go through `scrub()` first.
 User memory needs the run's `actor` in its config, which the identity stage of
 `docs/plans/persistent-agent-runtime.md` adds; until then, and on a service run,
 the tool says there is no person on the run. Each write is an audit row (event

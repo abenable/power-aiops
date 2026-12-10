@@ -87,6 +87,7 @@ def test_agent_notes_outlast_the_thread_and_every_write_is_audited():
     assert _tool("write_memory", call_id="m-3", key="loki disk") == "Removed `loki disk` from agent memory."
     assert agent_md.read_text() == "## by hand\nA person's correction.\n"
     assert _tool("write_memory", key="never written") == "There is no note `never written` to remove."
+    assert _tool("write_memory", key="a", text="x\n## b\ny").startswith("`text` must not have a `## ` heading")
 
     rows = [(r["thread_id"], r["event"], r["action"], r["target"], r["detail"]) for r in policy.audit_log()]
     assert rows == [
@@ -95,6 +96,11 @@ def test_agent_notes_outlast_the_thread_and_every_write_is_audited():
          "loki disk: Loki's retention is 7 days now.\nwas: Loki fills /var on pi1 weekly."),
         ("t-1", "memory", "write_memory", "memory/agent.md", "removed loki disk\nwas: Loki's retention is 7 days now."),
     ]
+    # The longest note and the one it replaces both fit in the audit row, so an admin can put the old one back.
+    long = memory_files.MAX_NOTE * "o"
+    _tool("write_memory", call_id="m-4", key="k" * 80, text=long)
+    _tool("write_memory", call_id="m-5", key="k" * 80, text=long.upper())
+    assert policy.audit_log()[-1]["detail"].endswith(f"was: {long}")
 
 
 def test_org_memory_is_read_only_and_user_memory_is_the_run_actors_own():
@@ -166,20 +172,28 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
         outbox_before = outbox.pending()
 
         seen: list[str] = []
-        _model(monkeypatch, RecordingLLM(seen, reply="Added `loki stops`.", flat=True))
+
+        class Dreamer(RecordingLLM):  # a transition lands while the dream runs, which takes over a second
+            async def ainvoke(self, messages, **kw):
+                repo.record_event("grafana", "container", "down")
+                await asyncio.sleep(1.1)
+                return await super().ainvoke(messages, **kw)
+
+        _model(monkeypatch, Dreamer(seen, reply="Added `loki stops`.", flat=True))
         await runtime.fire_due(now + timedelta(minutes=1))
         await asyncio.gather(*supervisor.runs)
         message = next(s for s in seen if s.startswith("Dream:"))
         assert "refused `restart_container` loki on incident:loki: observe mode" in message
-        assert "`loki` (container) down" in message
+        assert "`loki` (container) down" in message and "grafana" not in message
         assert "on incident:loki: No: someone stopped loki by hand." in message
         assert "This alert was just posted" not in message and "Unrelated chat" not in message
         assert outbox.pending() == outbox_before  # the dream posts nothing
         assert [r["next_at"] for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"] == [
             schedule._at(now + timedelta(days=7, minutes=1))]
 
-        # The next dream starts where this one ended (the audit and the events keep whole seconds only).
+        # The next dream starts where this one started, so it has what was written while this one ran.
         again = await runtime.dream_question(now + timedelta(days=7))
         assert "on incident:loki: No: someone stopped loki by hand." not in again
+        assert "`grafana` (container) down" in again
 
     asyncio.run(scenario())

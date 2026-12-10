@@ -22,7 +22,7 @@ from agent.scrub import scrub
 MEMORY_DIR = DB_PATH.parent / "memory"
 SCOPES = ("agent", "user", "org")
 _CAP = 4000  # characters, like every other tool's result
-MAX_NOTE = 2000
+MAX_NOTE = 900  # so the key, the new note and the old one fit in the audit row's 2000-character detail
 _HEADING = re.compile(r"^## (.+?)[ \t]*$", re.MULTILINE)
 
 
@@ -81,11 +81,13 @@ async def write_memory(
     """
     if scope == "org":
         return "Refused: the org memory is the operator's and read-only to you. Use scope `agent` for your own notes."
-    key, text = key.strip(), scrub(text.strip())
+    key, text = scrub(key.strip()), scrub(text.strip())
     if not key or "\n" in key or len(key) > 80:
         return "`key` must be a short topic on one line."
     if len(text) > MAX_NOTE:
         return f"`text` must be at most {MAX_NOTE} characters: keep a note short."
+    if re.search(r"^## ", text, re.MULTILINE):
+        return "`text` must not have a `## ` heading line: that starts another note. Save it under its own key."
     path = _file(scope, config)
     if isinstance(path, str):
         return path

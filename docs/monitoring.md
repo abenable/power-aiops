@@ -195,12 +195,16 @@ and the delivery honors it only on those two kinds.
 ### The dream
 
 Once a week the dream schedule starts a run on the thread `dream`. Its message
-covers the time since the last dream ended (a week, the first time): the audit
-log rows, the monitor's transitions, and what people wrote on `goal:` and
-`incident:` threads. A message the runtime wrote, such as a goal check or an
-alert, is in a checkpoint that carries its run's kind, so it is left out; a
-person's message is in one that does not. Each list keeps its newest lines (100,
-100 and 30). The agent reads `data/memory/agent.md` with `read_memory` and
+covers the time since the last dream started (a week, the first time), so what
+was written while that dream ran comes in the next one: the audit log rows
+(except the dream's own edits), the monitor's transitions, and what people wrote
+on `goal:` and `incident:` threads. Those messages come from the input
+checkpoint each run writes, read newest first and only back to the start of the
+window. A message the runtime wrote, such as a goal check or an alert, is in a
+checkpoint that carries its run's kind, so it is left out; a person's message is
+in one that does not. Each list keeps its newest lines (100, 100 and 30). A
+dream whose model was unreachable still counts as the last dream, so the next
+one starts after it. The agent reads `data/memory/agent.md` with `read_memory` and
 rewrites it with `write_memory`, dropping notes that a newer correction
 contradicts. Each of those writes is an audit row on the thread `dream`. The run
 posts nothing: its record is the audit log and the file. Channel threads are not
