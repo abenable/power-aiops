@@ -162,37 +162,56 @@ def test_monitor_alerts_once_when_a_node_goes_down(monkeypatch):
     assert [c.kwargs["title"] for c in send.call_args_list] == ["Node down", "Node up"]
 
 
-def test_host_columns_reach_rows_and_the_line(cluster, monkeypatch):
+HOST_COLUMNS = (
+    "disk_percent",
+    "root_readonly",
+    "uptime_hours",
+    "clock_synced",
+    "clock_offset_s",
+    "oom_kills_1h",
+    "failed_units",
+    "reboot_required",
+)
+
+
+def test_host_columns_land_on_the_right_node_rows(cluster, monkeypatch):
     monkeypatch.setattr(settings, "prometheus_url", "http://prom:9090")
-    monkeypatch.setattr(nodes.docker, "containers_by_node", AsyncMock(return_value={"pi1": []}))
-    host = {
-        "disk_percent": {"pi1": 91.26},
-        "root_readonly": {"pi1": 1},
-        "uptime_hours": {"pi1": 3.04},
-        "clock_synced": {"pi1": 0},
-        "clock_offset_ms": {"pi1": -812.3},
-        "oom_kills_1h": {"pi1": 2.0},
-        "failed_units": {"pi1": 1},
-        "reboot_required": {"pi1": 1},
+    monkeypatch.setattr(nodes.docker, "containers_by_node", AsyncMock(return_value={"ctl": [], "pi1": []}))
+    pi1 = {
+        "disk_percent": 91.26,
+        "root_readonly": 1,
+        "uptime_hours": 3.04,
+        "clock_synced": 0,
+        "clock_offset_s": -1814400.04,  # three weeks behind ctl: the 21 Nov case
+        "oom_kills_1h": 2.0,
+        "failed_units": 1,
+        "reboot_required": 1,
     }
-    monkeypatch.setattr(nodes.prometheus, "query", _prom({"up": {"pi1": 1}, **host}))
-    [row] = asyncio.run(nodes.node_rows())
-    assert row["disk_percent"] == 91.3 and row["clock_synced"] == 0 and row["oom_kills_1h"] == 2
-    line = nodes._line(row)
+    # ctl reports only some columns; pi1 reports every one.
+    ctl = {"disk_percent": 40.0, "clock_synced": 1, "clock_offset_s": 0.0}
+    values = {col: {"pi1": v, **({"ctl": ctl[col]} if col in ctl else {})} for col, v in pi1.items()}
+    monkeypatch.setattr(nodes.prometheus, "query", _prom({"up": {"ctl": 1, "pi1": 1}, **values}))
+    rows = {r["name"]: r for r in asyncio.run(nodes.node_rows())}
+    assert {c: rows["pi1"][c] for c in HOST_COLUMNS} == {**pi1, "disk_percent": 91.3, "uptime_hours": 3.0, "clock_offset_s": -1814400.0}
+    assert {c: rows["ctl"][c] for c in HOST_COLUMNS} == {c: ctl.get(c) for c in HOST_COLUMNS}
+
+    line = nodes._line(rows["pi1"])
     for text in (
         "disk 91.3%",
         "booted 3.0 h ago",
         "2 OOM kills in the last hour",
-        "1 failed units",
+        "1 failed among the watched units (docker, containerd, chrony, power-metrics, unattended-upgrades)",
         "ROOT FILESYSTEM READ-ONLY",
-        "CLOCK NOT SYNCED (offset -812.3 ms)",
+        "CLOCK NOT SYNCED (-1814400.0 s vs ctl)",
         "reboot required",
     ):
         assert text in line
     # A healthy node says nothing about the clock, OOM kills, units or reboots.
-    healthy = {"root_readonly": 0, "clock_synced": 1, "oom_kills_1h": 0, "failed_units": None, "reboot_required": None}
-    quiet = nodes._line({**row, **healthy})
-    assert not any(word in quiet for word in ("CLOCK", "OOM", "failed", "reboot", "READ-ONLY"))
+    quiet = nodes._line(rows["ctl"])
+    assert "disk 40.0%" in quiet
+    assert not any(word in quiet for word in ("CLOCK", "OOM", "failed", "reboot", "READ-ONLY", "None"))
+    # Unsynced with no offset reading: no "None" in the line.
+    assert "CLOCK NOT SYNCED," in nodes._line({**rows["ctl"], "clock_synced": 0, "clock_offset_s": None}) + ","
 
 
 def _host(monkeypatch, answer=lambda argv: (0, f"{argv[0]} says hi\n", "")):
@@ -234,6 +253,29 @@ def test_host_check_output_is_trimmed_and_failures_shown(cluster, monkeypatch):
     _host(monkeypatch, lambda argv: (0, "x\n" * 5000, ""))
     out = asyncio.run(nodes.node_inspect.ainvoke({"node": "pi1", "check": "updates"}))
     assert out.count("(cut)") == 4 and len(out) <= 4000
+
+
+def test_a_hung_command_loses_only_its_own_block(cluster, monkeypatch):
+    def answer(argv):
+        if argv[0] == "apt":
+            raise TimeoutError("`pi1` did not answer within 30 s")
+        return 0, f"{argv[0]} says hi\n", ""
+
+    _host(monkeypatch, answer)
+    out = asyncio.run(nodes.node_inspect.ainvoke({"node": "pi1", "check": "updates"}))
+    assert "$ apt list --upgradable\n(failed: `pi1` did not answer within 30 s)" in out
+    assert "cat says hi" in out and "pgrep says hi" in out and "tail says hi" in out
+
+
+def test_run_on_node_names_the_node_that_timed_out(cluster, monkeypatch):
+    real_exec = asyncio.create_subprocess_exec
+
+    async def hang(*argv, **kw):
+        return await real_exec(sys.executable, "-c", "import time; time.sleep(30)", **kw)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", hang)
+    with pytest.raises(TimeoutError, match="`pi1` did not answer within 0 s"):
+        asyncio.run(nodes.run_on_node("pi1", ["uptime"], timeout=0.2))
 
 
 def test_config_check_says_when_bootstrap_has_not_set_it_up(cluster, monkeypatch):
@@ -351,6 +393,7 @@ def test_inspect_refuses_unknown_nodes_and_checks_before_any_ssh(cluster, monkey
         "/etc/testbed/.env",
         "/home/admin/agent/.env",
         "/etc/systemd/system/multi-user.target.wants/docker.service",
+        "/etc/systemd/system/some-later-unit.service",  # unit files only by name: Environment= may hold secrets
         "/etc/cloud/cloud.cfg.d/a/b.cfg",
         "/etc/ssh/sshd_config",
     ],
@@ -371,13 +414,15 @@ def test_read_node_file_resolves_on_the_node_then_reads_the_resolved_path(cluste
     out = asyncio.run(nodes.read_node_file.ainvoke({"node": "pi1", "path": "/etc/os-release"}))
     assert [a for _, a in seen] == [
         ["realpath", "-e", "--", "/etc/os-release"],
-        ["head", "-c", "16385", "--", "/usr/lib/os-release"],
+        ["head", "-c", "16384", "--", "/usr/lib/os-release"],
     ]
-    assert out.startswith("NAME=Ubuntu") and out.endswith("(cut at 16 KB)")
+    assert out.startswith("NAME=Ubuntu") and out.endswith("\n(truncated)") and len(out) == 4000 + len("\n(truncated)")
     # A link that leaves the list is refused before anything is read.
     seen.clear()
     out = asyncio.run(nodes.read_node_file.ainvoke({"node": "pi1", "path": "/etc/hosts"}))
     assert "resolves to '/etc/shadow'" in out and [a[0] for _, a in seen] == ["realpath"]
+    assert nodes._readable("/etc/systemd/system/power-metrics.service")
+    assert nodes._readable("/etc/systemd/system/power-aiops-deploy.timer")
     assert "no node named exactly" in asyncio.run(nodes.read_node_file.ainvoke({"node": "pi9", "path": "/etc/hosts"}))
 
 

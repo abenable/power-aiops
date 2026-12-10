@@ -28,12 +28,16 @@ QUERIES = {
     "root_readonly": 'max by (node) (node_filesystem_readonly{mountpoint="/"})',
     "uptime_hours": "max by (node) (time() - node_boot_time_seconds) / 3600",
     "clock_synced": "min by (node) (node_timex_sync_status)",
-    "clock_offset_ms": "1000 * max by (node) (node_timex_offset_seconds)",
+    # The node's clock against Prometheus's scrape time on ctl. node_timex_offset_seconds is the
+    # kernel's pending correction, which reads about 0 when chrony never synced at all.
+    "clock_offset_s": "max by (node) (node_time_seconds - timestamp(node_time_seconds))",
     "oom_kills_1h": "max by (node) (increase(node_vmstat_oom_kill[1h]))",
     # These two need node-exporter's systemd collector and a node_reboot_required textfile gauge.
+    # The collector's unit-include filter limits failed_units to the units in _FAILED_UNITS.
     "failed_units": 'sum by (node) (node_systemd_unit_state{state="failed"})',
     "reboot_required": "max by (node) (node_reboot_required)",
 }
+_FAILED_UNITS = "docker, containerd, chrony, power-metrics, unattended-upgrades"
 
 
 async def _per_node(promql: str) -> dict[str, float]:
@@ -103,7 +107,7 @@ async def run_on_node(node: str, remote: list[str], timeout: float = 30) -> tupl
     except TimeoutError:
         proc.kill()
         await proc.wait()
-        raise
+        raise TimeoutError(f"`{node}` did not answer within {timeout:.0f} s") from None
     return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
 
@@ -130,13 +134,14 @@ def _line(row: dict) -> str:
         "disk_percent": "disk {}%",
         "uptime_hours": "booted {} h ago",
         "oom_kills_1h": "{:g} OOM kills in the last hour",
-        "failed_units": "{:g} failed units",
+        "failed_units": "{:g} failed among the watched units (" + _FAILED_UNITS + ")",
     }
     parts += [fmt.format(row[k]) for k, fmt in host.items() if row.get(k)]  # zero or blank: nothing to say
     if row.get("root_readonly"):
         parts.append("ROOT FILESYSTEM READ-ONLY")
     if row.get("clock_synced") == 0:
-        parts.append(f"CLOCK NOT SYNCED (offset {row.get('clock_offset_ms')} ms)")
+        offset = row.get("clock_offset_s")
+        parts.append("CLOCK NOT SYNCED" + ("" if offset is None else f" ({offset:+.1f} s vs ctl)"))
     if row.get("reboot_required"):
         parts.append("reboot required")
     return ", ".join(parts)
@@ -144,7 +149,7 @@ def _line(row: dict) -> str:
 
 @tool
 async def list_nodes() -> str:
-    """List the cluster's nodes (machines) with health: up or down, Docker reachable, containers running, CPU, memory, temperature, Pi undervoltage/throttling, Jetson power draw, root disk use, time since boot, clock sync, OOM kills and failed units. Call this when containers are missing or several fail at once, to tell a node fault from a container fault."""
+    """List the cluster's nodes (machines) with health: up or down, Docker reachable, containers running, CPU, memory, temperature, Pi undervoltage/throttling, Jetson power draw, root disk use, time since boot, clock sync, OOM kills and failed units among docker, containerd, chrony, power-metrics and unattended-upgrades. Call this when containers are missing or several fail at once, to tell a node fault from a container fault."""
     rows = await node_rows()
     return "\n".join(_line(r) for r in rows) or "(no nodes configured)"
 
@@ -206,11 +211,14 @@ def _unknown_node(node: str) -> str | None:
     return None
 
 
-def _block(argv: list[str], result: tuple[int, str, str], budget: int) -> str:
-    rc, out, err = result
-    lines = out.strip().splitlines()[: 16 if argv[0] == "ps" else None]  # ps: header and the top 15
-    if rc:
-        lines.append(f"(exit {rc}{': ' + err.strip()[:300] if err.strip() else ''})")
+def _block(argv: list[str], result: tuple[int, str, str] | BaseException, budget: int) -> str:
+    if isinstance(result, BaseException):  # a timeout or ssh failure loses this command only
+        lines = [f"(failed: {result or type(result).__name__})"]
+    else:
+        rc, out, err = result
+        lines = out.strip().splitlines()[: 16 if argv[0] == "ps" else None]  # ps: header and the top 15
+        if rc:
+            lines.append(f"(exit {rc}{': ' + err.strip()[:300] if err.strip() else ''})")
     block = f"$ {shlex.join(argv)}\n" + ("\n".join(lines) or "(no output)")
     return block if len(block) <= budget else block[: budget - 6].rsplit("\n", 1)[0] + "\n(cut)"
 
@@ -260,8 +268,8 @@ async def node_inspect(node: str, check: str) -> str:
     if check not in CHECKS:
         return f"(unknown check '{check}'; use one of: docker, {', '.join(CHECKS)})"
     argvs = CHECKS[check]
-    results = await asyncio.gather(*(run_on_node(node, argv) for argv in argvs))
-    if check == "config" and "No such file" in results[0][2]:
+    results = await asyncio.gather(*(run_on_node(node, argv) for argv in argvs), return_exceptions=True)
+    if check == "config" and isinstance(results[0], tuple) and "No such file" in results[0][2]:
         return f"(`{node}` has no /etc/testbed/name or manifest: the config check is not set up by bootstrap.sh yet)"
     budget = 4000 // len(argvs) - 2  # each block's share, less the blank line between blocks
     return "\n\n".join(_block(a, r, budget) for a, r in zip(argvs, results, strict=True))
@@ -284,14 +292,13 @@ async def node_journal(node: str, unit: str = "", boot: int = 0, lines: int = 50
         return "(lines must be 1 to 200)"
     if priority and priority not in _PRIORITIES:
         return f"(priority must be one of {', '.join(_PRIORITIES)}, or blank)"
-    argv = ["journalctl", "--no-pager", "-o", "short-iso", f"--boot={int(boot)}", "-n", str(int(lines))]
+    argv = ["journalctl", "--no-pager", "-o", "short-iso", f"--boot={boot}", "-n", str(lines)]
     argv += ["-u", unit] if unit else []
     argv += ["-p", priority] if priority else []
     rc, out, err = await run_on_node(node, argv)
     if rc:
         return f"(journalctl on `{node}` exited {rc}: {err.strip()[:500]})"
-    text = "".join(c for c in out if c.isprintable() or c in "\n\t")
-    return text[-4000:] or "(no journal lines)"  # keep the end: newest lines are last
+    return docker.printable(out)[-4000:] or "(no journal lines)"  # keep the end: newest lines are last
 
 
 # The plan's list: config that bootstrap.sh and the OS keep, no secrets. Ubuntu's
@@ -305,13 +312,16 @@ _READABLE = (
     "/etc/cloud/cloud.cfg.d/*",
     "/etc/docker/daemon.json",
     "/etc/alloy/config.alloy",
-    "/etc/systemd/system/*.service",
+    # Units by name, not *.service: a unit added later may carry secrets in Environment= lines.
+    "/etc/systemd/system/power-metrics.service",
+    "/etc/systemd/system/power-aiops-deploy.service",
+    "/etc/systemd/system/power-aiops-deploy.timer",
     "/boot/firmware/cmdline.txt",
     "/etc/testbed/*",
 )
 _PATH = re.compile(r"(/[A-Za-z0-9_.@+-]+)+")
 _SECRET = re.compile(r"\.(env|key|keys|pem)$|/\.env|shadow|/id_[^/]*$", re.IGNORECASE)
-_FILE_CAP = 16384
+_FILE_CAP = 4000  # characters, like every other tool's result
 
 
 def _readable(path: str) -> bool:
@@ -326,7 +336,7 @@ def _readable(path: str) -> bool:
 
 @tool
 async def read_node_file(node: str, path: str) -> str:
-    """Read one config file on a node's host (read-only, first 16 KB). Only these paths: /etc/hostname, /etc/hosts, /etc/os-release, /etc/chrony/**, /etc/cloud/cloud.cfg.d/*, /etc/docker/daemon.json, /etc/alloy/config.alloy, /etc/systemd/system/*.service, /boot/firmware/cmdline.txt, /etc/testbed/*. A link is followed only if it ends on the list too. Use the exact node name from list_nodes."""
+    """Read one config file on a node's host (read-only, first 4000 characters). Only these paths: /etc/hostname, /etc/hosts, /etc/os-release, /etc/chrony/**, /etc/cloud/cloud.cfg.d/*, /etc/docker/daemon.json, /etc/alloy/config.alloy, /etc/systemd/system/power-metrics.service, /etc/systemd/system/power-aiops-deploy.service and .timer (ctl only), /boot/firmware/cmdline.txt, /etc/testbed/*. A link is followed only if it ends on the list too. Use the exact node name from list_nodes."""
     if refusal := _unknown_node(node):
         return refusal
     if not _readable(path):
@@ -338,8 +348,9 @@ async def read_node_file(node: str, path: str) -> str:
         return f"(could not resolve '{path}' on `{node}`: {err.strip()[:300]})"
     if not _readable(real):
         return f"('{path}' on `{node}` resolves to '{real}', which is not on the list)"
-    rc, out, err = await run_on_node(node, ["head", "-c", str(_FILE_CAP + 1), "--", real])
+    # 16 KB read, so a file cut at 4000 characters is seen to be cut whatever its encoding.
+    rc, out, err = await run_on_node(node, ["head", "-c", "16384", "--", real])
     if rc:
         return f"(could not read '{real}' on `{node}`: {err.strip()[:300]})"
-    text = "".join(c for c in out[:_FILE_CAP] if c.isprintable() or c in "\n\t")
-    return text + ("\n(cut at 16 KB)" if len(out) > _FILE_CAP else "") or "(empty file)"
+    text = docker.printable(out)
+    return text[:_FILE_CAP] + ("\n(truncated)" if len(text) > _FILE_CAP else "") or "(empty file)"

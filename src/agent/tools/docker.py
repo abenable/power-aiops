@@ -210,6 +210,11 @@ def _demux_docker_stream(data: bytes) -> str:
     return out.decode("utf-8", errors="replace")
 
 
+def printable(text: str) -> str:
+    """``text`` without control characters, newlines and tabs kept: safe to hand the model."""
+    return "".join(c for c in text if c.isprintable() or c in "\n\t")
+
+
 async def container_logs(container_id: str, tail: int = 50, node: str | None = None) -> str:
     """Fetch a container's last `tail` lines of combined stdout/stderr."""
     async with _docker_client(docker_nodes().get(node) if node else None) as client:
@@ -275,5 +280,4 @@ async def docker_logs(container: str, tail: int = 50) -> str:
     if target is None:
         return f"(no container matching '{container}')"
     raw = await container_logs(target.get("Id") or container_name(target), tail=tail, node=target.get("Node"))
-    cleaned = "".join(c for c in raw if c.isprintable() or c in "\n\t")
-    return cleaned[:4000] or "(no logs)"
+    return printable(raw)[:4000] or "(no logs)"

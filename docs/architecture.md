@@ -135,10 +135,14 @@ separately from container alerts, since a node that goes down takes its
 containers out of the container poll with it.
 
 `list_nodes` also shows each node's root disk use, a read-only root, time since
-boot, clock sync and offset, OOM kills in the last hour, failed units and
-whether a reboot is required, one PromQL query each (`QUERIES` in
-`agent/tools/nodes.py`). The last two stay blank until node-exporter's systemd
-collector and a `node_reboot_required` textfile gauge are set up on the nodes.
+boot, clock sync, OOM kills in the last hour, failed units and whether a reboot
+is required, one PromQL query each (`QUERIES` in `agent/tools/nodes.py`). The
+clock offset is the node's `node_time_seconds` against Prometheus's scrape time
+on `ctl`, because `node_timex_offset_seconds` reads about 0 when chrony never
+synced. Failed units counts only the units node-exporter's systemd collector is
+told to watch (docker, containerd, chrony, power-metrics, unattended-upgrades).
+It and the reboot flag stay blank until that collector and a
+`node_reboot_required` textfile gauge are set up on the nodes.
 
 The other three node tools read the host under the containers.
 `node_inspect(node, check)` gives the Docker daemon (`docker`, from the Engine
@@ -147,9 +151,12 @@ pending updates, or drift from what `bootstrap.sh` set up (`config`).
 `node_journal` reads the journal, including the previous boot; it is the
 fallback for when Loki or the node's Alloy is down, since journal lines are in
 Loki as `{node="pi1", job="journal"}`. `read_node_file` reads one file from a
-fixed list of config paths, 16 KB at most. All three run fixed argv over SSH
-(`nodes.run_on_node`), take only an exact node name from `NODES`, and check
-every argument in Python first: journal units against a unit-name pattern,
+fixed list of config paths (unit files by name, since a unit's `Environment=`
+lines may hold secrets), 4000 characters at most. All three run fixed argv over
+SSH (`nodes.run_on_node`). A command that hangs past its timeout fails with the
+node's name, and in `node_inspect` it loses only its own part of the result.
+The tools take only an exact node name from `NODES` and check every argument in
+Python first: journal units against a unit-name pattern,
 `boot` 0 or -1, at most 200 lines, a syslog priority name, and file paths
 against the list both before the call and again after `realpath` on the node.
 The SSH login has a shell today, so the argv are the only limit until the
