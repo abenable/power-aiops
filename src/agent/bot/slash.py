@@ -1,6 +1,7 @@
 """Discord slash (application) commands for the agent."""
 
 import discord
+import httpx
 from discord import app_commands
 from discord.ext import commands
 
@@ -9,7 +10,9 @@ from agent.bot.digest import post as post_digest
 from agent.bot.monitor import get_monitored_endpoints
 from agent.bot.summarize import clean
 from agent.bot.utils import format_container_list, split_discord_text
+from agent.config.settings import settings
 from agent.normalize import AmbiguousName
+from agent.policy import load_policy
 from agent.tools import docker
 from agent.watchlist.repository import (
     add_watched_container,
@@ -24,6 +27,27 @@ async def _send_chunks(interaction: discord.Interaction, text: str) -> None:
     """Send a possibly-long result as one or more followup messages."""
     for chunk in split_discord_text(text) or ["(empty result)"]:
         await interaction.followup.send(chunk)
+
+
+# The web app's words for each mode (web/src/lib/policy.ts).
+MODE_INFO = {
+    "observe": "Observe only: it reports and recommends, and takes no action.",
+    "recommend": "Recommend: it proposes each action and waits for your approval.",
+    "confirm": "Act with confirmation: it runs reversible actions on its own and asks before anything that cannot be undone.",
+    "self-heal": "Self-heal: it acts within the limits the policy sets, then reports what it did and why.",
+}
+
+
+async def _set_mode(mode: str, by: str) -> None:
+    """Set the mode through the API, the one writer of policy.toml (the bot's copy is read-only)."""
+    headers = {"X-Operator": by}
+    if settings.api_key:
+        headers["X-API-Key"] = settings.api_key
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.put(
+            f"http://127.0.0.1:{settings.api_port}/policy/mode", json={"mode": mode}, headers=headers
+        )
+        r.raise_for_status()
 
 
 def setup_slash_commands(bot: commands.Bot) -> None:
@@ -163,6 +187,38 @@ def setup_slash_commands(bot: commands.Bot) -> None:
         lines = ["**Watched containers**"] + [f"- `{name}`" for name in names]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
+    @bot.tree.command(name="mode", description="Show the agent's autonomy mode")
+    async def slash_mode(interaction: discord.Interaction):
+        mode = load_policy().mode
+        await interaction.response.send_message(
+            f"**Mode:** {MODE_INFO[mode]}\n`/stop` stops every action; an admin raises the mode "
+            "again on the web app's Actions page.",
+            ephemeral=True,
+        )
+
+    # The kill switch. Anyone who can use the bot may press it: it only lowers the mode, and
+    # the audit log names who did. Raising it again needs a web admin.
+    @bot.tree.command(name="stop", description="Kill switch: stop every agent action (observe mode)")
+    async def slash_stop(interaction: discord.Interaction):
+        await interaction.response.defer()
+        was = load_policy().mode
+        if was == "observe":
+            await interaction.followup.send("Already stopped: the agent is in observe mode.")
+            return
+        try:
+            await _set_mode("observe", by=f"discord:{interaction.user.name} ({interaction.user.id})")
+        except httpx.HTTPError as exc:
+            await interaction.followup.send(
+                f"⚠️ Couldn't reach the API to stop actions ({exc}). To stop the agent outright, "
+                "run `sudo docker compose stop bot` in `~/agent` on ctl."
+            )
+            return
+        await interaction.followup.send(
+            f"🛑 {interaction.user.mention} stopped every agent action: the mode is now observe "
+            f"(was {was}). It still watches, alerts and answers. An admin can raise the mode again "
+            "on the web app's Actions page."
+        )
+
     @bot.tree.command(name="help", description="List what the agent can do")
     async def slash_help(interaction: discord.Interaction):
         lines = [
@@ -175,6 +231,8 @@ def setup_slash_commands(bot: commands.Bot) -> None:
             "- `/watching` — list endpoints the monitor polls",
             "- `/watch <container>` / `/unwatch <container>` — manage the watch list",
             "- `/watchlist` — list watched containers",
+            "- `/mode` — show the autonomy mode",
+            "- `/stop` — kill switch: stop every agent action (sets observe mode)",
             "",
             (
                 "**Or just talk to me:** DM me, or `@mention` me in a channel, with a "

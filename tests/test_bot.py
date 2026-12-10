@@ -1,5 +1,9 @@
 """Smoke tests for Discord command wiring."""
 
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 from agent.bot.utils import split_discord_text
 
 
@@ -18,7 +22,8 @@ def test_split_discord_text_chunks_at_limit_and_prefers_newlines():
     assert "\n".join(chunks) == with_newlines
 
 
-def test_slash_commands_registered():
+def _slash_commands() -> dict:
+    """The slash commands setup_slash_commands registers, by name."""
     from agent.bot.slash import setup_slash_commands
 
     class FakeTree:
@@ -38,11 +43,40 @@ def test_slash_commands_registered():
 
     bot = FakeBot()
     setup_slash_commands(bot)
+    return bot.tree.commands
+
+
+def test_slash_commands_registered():
+    commands = _slash_commands()
     for name in (
         "status", "investigate", "report", "containers",
-        "watching", "watch", "unwatch", "watchlist", "help",
+        "watching", "watch", "unwatch", "watchlist", "help", "mode", "stop",
     ):
-        assert name in bot.tree.commands
+        assert name in commands
+
+
+def test_stop_sets_observe_through_the_api_and_names_who(monkeypatch):
+    import httpx
+
+    from agent import api, policy
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.ASGITransport(app=api.app), **kw))
+    monkeypatch.setattr(api.settings, "api_key", "k")  # the bot must send it
+    policy.POLICY_PATH.write_text('mode = "self-heal"\n[[rule]]\ntarget = "bot"\nmode = "observe"\n')
+    user = SimpleNamespace(name="able", id=42, mention="<@42>")
+    interaction = SimpleNamespace(user=user, response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+
+    asyncio.run(_slash_commands()["stop"](interaction))
+
+    assert policy.load_policy().mode == "observe"
+    assert "observe" in policy.POLICY_PATH.read_text() and 'target = "bot"' in policy.POLICY_PATH.read_text()
+    entry = policy.audit_log()[0]
+    assert (entry["event"], entry["detail"]) == ("mode", "self-heal → observe by discord:able (42)")
+    assert "was self-heal" in interaction.followup.send.call_args.args[0]
+
+    asyncio.run(_slash_commands()["stop"](interaction))
+    assert interaction.followup.send.call_args.args[0].startswith("Already stopped")
 
 
 def test_discord_log_handler_forwards_info_and_quiets_httpx(monkeypatch):

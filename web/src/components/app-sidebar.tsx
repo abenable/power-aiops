@@ -1,5 +1,5 @@
 import { Link, getRouteApi } from '@tanstack/react-router'
-import { ShieldIcon, UsersIcon } from 'lucide-react'
+import { SettingsIcon, ShieldIcon, UsersIcon } from 'lucide-react'
 import type * as React from 'react'
 import { NavMain } from '@/components/nav-main'
 import { NavRecent } from '@/components/nav-recent'
@@ -49,6 +49,14 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
       </SidebarContent>
       <SidebarFooter>
         <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton asChild tooltip="Settings">
+              <Link to="/settings" activeProps={{ 'data-active': true }}>
+                <SettingsIcon />
+                <span>Settings</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
           {user?.role === 'admin' && (
             <SidebarMenuItem>
               <SidebarMenuButton asChild tooltip="Users">

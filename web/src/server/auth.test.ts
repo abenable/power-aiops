@@ -53,10 +53,12 @@ test('after sign-in, only a path on this site is followed', () => {
   }
 })
 
-test('only an admin may change the mode', () => {
+test('only an admin may change the mode; anyone may stop', () => {
   assert.ok(can(adminUser.role, { policy: ['set-mode'] }))
   assert.ok(!can(opUser.role, { policy: ['set-mode'] }))
   assert.ok(!can('admin,operator', { policy: ['set-mode'] }))
+
+  assert.ok(can(opUser.role, { policy: ['stop'] }) && can(adminUser.role, { policy: ['stop'] }))
 })
 
 test('an operator gets 403 from every user-management route', async () => {

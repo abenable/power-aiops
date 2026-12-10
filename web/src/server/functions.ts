@@ -108,7 +108,8 @@ export const getPolicy = createServerFn().handler(async () => agentJson<Policy>(
 export const setPolicyMode = createServerFn({ method: 'POST' })
   .validator(z.object({ mode: z.enum(MODES) }))
   .handler(async ({ data }) => {
-    const user = await allowed({ policy: ['set-mode'] })
+    // Observe is the kill switch, open to operators too; any other mode needs an admin.
+    const user = await allowed({ policy: [data.mode === 'observe' ? 'stop' : 'set-mode'] })
     return agentJson<Policy>('/policy/mode', {
       method: 'PUT',
       body: JSON.stringify(data),

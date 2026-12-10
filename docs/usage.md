@@ -28,6 +28,8 @@ error message: the bot never goes silent.
 | `/watch <container>` | Add a container to the watch list. |
 | `/unwatch <container>` | Remove one. |
 | `/watchlist` | What is on the watch list. |
+| `/mode` | The autonomy mode now. |
+| `/stop` | Kill switch: sets the mode to observe, so the agent takes no action from its next step and refuses held actions even if someone approves them later. It still watches, alerts and answers. Anyone who can use the bot may run it, and the audit log names them; raising the mode again needs a web admin. It goes through the API (`PUT /policy/mode`), so the API must be up; if it is not, `sudo docker compose stop bot` stops the agent outright. |
 | `/help` | The list above, in Discord. |
 
 Container and service names are matched loosely, so `node_exporter`, `NODE.EXPORTER`,
