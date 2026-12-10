@@ -252,8 +252,8 @@ def _audit(thread_id):
 def test_observe_gives_the_agent_no_actions_and_keeps_the_read_only_prompt():
     assert not {t.name for t in configured_tools()} & set(ACTIONS)
     _set_policy('mode = "recommend"')
-    # Every action, except those whose access level is not configured (tools/network.py).
-    assert {a for a in ACTIONS if network.bound(a)} <= {t.name for t in configured_tools()}
+    # Every action, except those whose access level is not configured (tools/network.py) and node actions without NODES.
+    assert {a for a in ACTIONS if network.bound(a) and a not in actions.NODE_ACTIONS} <= {t.name for t in configured_tools()}
     assert "read-only" not in agent_mod.system_prompt(configured_tools())
 
 

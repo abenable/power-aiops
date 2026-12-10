@@ -8,7 +8,7 @@ match could reach a container the policy was never asked about.
 
 from langchain_core.tools import tool
 
-from agent.tools import docker, network, nodes
+from agent.tools import docker, network, nodes, security
 
 # Every action the agent may take, and whether it can be undone. The policy reads the
 # flag; a reversible action's result says how to undo it.
@@ -27,10 +27,23 @@ ACTIONS = {
     "set_node_power_cap": True,  # the other level undoes it
     "shed_load": True,  # restore_load undoes it
     "restore_load": True,
+    # Security responses (tools/security.py), each on one node: target node:<name>.
+    "block_address": True,  # unblock_address undoes it, and it expires
+    "unblock_address": True,
+    "remove_authorized_key": True,  # restore_authorized_key puts it back from quarantine
+    "restore_authorized_key": True,
+    "lock_account": True,  # unlock_account
+    "unlock_account": True,
+    "kill_session": False,  # the session's processes are gone
+    "isolate_node": True,  # release_node undoes it, and it expires
+    "release_node": True,
 }
 
+# Actions that act on a node over SSH, offered only with NODES.
+NODE_ACTIONS = tuple(t.name for t in security.SECURITY_ACTION_TOOLS)
+
 # Actions a person approves at every call, in every mode above observe, whatever the rules say.
-APPROVAL_ONLY: set[str] = {t.name for t in network.NETWORK_ACTION_TOOLS}
+APPROVAL_ONLY: set[str] = {t.name for t in network.NETWORK_ACTION_TOOLS} | security.SECURITY_APPROVAL_ONLY
 
 
 async def _exact(container: str) -> dict | None:
@@ -254,5 +267,6 @@ ACTION_TOOLS = [
     set_node_power_cap,
     shed_load,
     restore_load,
+    *security.SECURITY_ACTION_TOOLS,
 ]
 assert {t.name for t in ACTION_TOOLS} == set(ACTIONS)
