@@ -19,7 +19,8 @@ from `web/`:
 | `web` | The web app, on `WEB_HOST:WEB_PORT` (default `127.0.0.1:3000`), behind a sign-in |
 
 The API binds `127.0.0.1` unless `API_HOST` is set, because host networking
-would otherwise expose it on every interface. It has a Compose healthcheck
+would otherwise expose it on every interface. It refuses any other address
+while `API_KEY` is empty. It has a Compose healthcheck
 against `/health`. To run the bot alone, `docker compose up -d bot`.
 
 `web` needs `BETTER_AUTH_SECRET` in `.env` (make one with

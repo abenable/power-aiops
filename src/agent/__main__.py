@@ -34,15 +34,22 @@ def _run_bot(_args):
 
 
 def _run_api(args):
+    import ipaddress
+
     import uvicorn
 
     from agent.config.settings import settings
 
-    uvicorn.run(
-        "agent.api:app",
-        host=args.host or settings.api_host,
-        port=args.port or settings.api_port,
-    )
+    host = args.host or settings.api_host
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if not loopback and not settings.api_key:
+        # The API can change the mode and approve actions, and trusts X-Operator as far as the key.
+        sys.exit(f"power-aiops api: refusing to listen on {host} without API_KEY. "
+                 "Set API_KEY, or set API_HOST=127.0.0.1.")
+    uvicorn.run("agent.api:app", host=host, port=args.port or settings.api_port)
 
 
 if __name__ == "__main__":

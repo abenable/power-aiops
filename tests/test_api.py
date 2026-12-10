@@ -26,6 +26,25 @@ def client(monkeypatch):
     return TestClient(api.app)
 
 
+def test_the_api_refuses_a_non_loopback_address_without_a_key(monkeypatch):
+    import uvicorn
+
+    from agent.__main__ import main
+
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port: started.append(host))
+    monkeypatch.setattr(api.settings, "api_key", "")
+    for host in ("0.0.0.0", "::", "192.168.88.10", "ctl"):
+        with pytest.raises(SystemExit) as refused:
+            main(["api", "--host", host])
+        assert "API_KEY" in str(refused.value.code)
+    for host in ("127.0.0.1", "::1", "localhost"):
+        main(["api", "--host", host])
+    monkeypatch.setattr(api.settings, "api_key", "k")
+    main(["api", "--host", "0.0.0.0"])
+    assert started == ["127.0.0.1", "::1", "localhost", "0.0.0.0"]
+
+
 def test_health_needs_no_key_and_states_read_only(client):
     body = client.get("/health").json()
     assert body["status"] == "ok"
