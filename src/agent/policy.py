@@ -465,6 +465,9 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         # that reaches the call again never saw its result, so it may have landed: never run it twice.
         if _logged(thread, call, "started"):
             step.update(rule="started before; its result was never saved", status="skipped")
+            if not _logged(thread, call, "done"):  # a hard stop (power cut, SIGKILL) wrote no result; a cancel did
+                record(thread, call, "failed", "", "the run stopped while this action ran, so it may have taken "
+                       "effect; a resumed run did not run it again", actor=actor)
             return ToolMessage(content=RAN_BEFORE, name=call["name"], tool_call_id=call["id"], status="error")
         decision, mode, reason = decide(policy, call["name"], _target(call))
         if decision == "ask" and not _logged(thread, call, "approved"):

@@ -602,9 +602,11 @@ def test_a_rejection_is_the_outcome_of_the_run_that_carried_it_which_is_scored_o
                     (None, "rejected `restart_container` on `api` by able@example.com", 0, 2)]
 
 
-def test_a_resumed_run_does_not_run_an_action_again_that_may_have_landed(monkeypatch):
+@pytest.mark.parametrize("hard", [False, True])
+def test_a_resumed_run_does_not_run_an_action_again_that_may_have_landed(monkeypatch, hard):
     """The process stopped while an action ran, so its result never reached the checkpoint: the resume
-    tells the model it may have taken effect instead of running it a second time."""
+    tells the model it may have taken effect instead of running it a second time. A hard stop (a power cut)
+    left no `failed` row, so the resume writes one."""
     policy.POLICY_PATH.write_text('mode = "self-heal"\n[[rule]]\naction = "restart_container"\nmode = "self-heal"\n')
     ran = []
 
@@ -622,13 +624,18 @@ def test_a_resumed_run_does_not_run_an_action_again_that_may_have_landed(monkeyp
         supervisor.submit(_ask("restart the api"), thread_config("t"))
         await asyncio.sleep(0.2)
         await _cut_off(monkeypatch, "t")
+        if hard:  # no cancel handler ran
+            with runtime._db() as db:
+                db.execute("DELETE FROM audit WHERE event = 'failed'")
         assert await supervisor.resume() == ["t"]
         await _settle()
 
     asyncio.run(scenario())
     assert ran == ["api"]
     assert _transcript("t")[-2:] == [("tool", policy.RAN_BEFORE), ("ai", "It is running.")]
-    assert [r["event"] for r in policy.audit_log("t")] == ["started", "failed"]  # the cut-off, logged once
+    events = [(r["event"], r["detail"]) for r in policy.audit_log("t")]
+    assert [e for e, _ in events] == ["started", "failed"]  # the cut-off, logged once
+    assert ("a resumed run did not run it again" in events[1][1]) == hard
 
 
 def test_a_retry_asks_the_new_question_instead_of_resuming_the_run_it_replaced(monkeypatch):

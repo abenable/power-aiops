@@ -153,6 +153,8 @@ for an action is written before it runs, so when a resumed or retried run
 reaches a call that already has one, `PolicyMiddleware` does not run it again.
 The model gets a tool result saying the earlier attempt may or may not have
 taken effect and that it should check the state before calling it again.
+A cancel logs the action as `failed` when it cuts it off. A hard stop (a power
+cut, a killed process) logs nothing, so the skip logs that `failed` row then.
 
 ### Runs and their events
 
