@@ -11,7 +11,7 @@ from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
-from agent.runtime import supervisor
+from agent.runtime import Halted, supervisor
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS
 
@@ -58,6 +58,12 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
         await supervisor.submit({"messages": [HumanMessage(content=question)]}, config)
         state = await (await get_agent()).aget_state(config)
         waiting = _awaiting(state)
+    except Halted as exc:
+        return str(exc)
+    except asyncio.CancelledError:
+        if not _halted_run():
+            raise
+        return policy.HALTED
     except Exception as exc:
         logger.exception("investigation failed")
         return f"Investigation failed: {exc}"
@@ -81,6 +87,11 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
         return "The model returned an empty answer."
     # Every answer posted to Discord, /investigate, /report and incidents comes through here.
     return discordify(scrub(answer))
+
+
+def _halted_run() -> bool:
+    """Whether the run being awaited was cancelled by a halt, not this request by its client or a shutdown."""
+    return not asyncio.current_task().cancelling() and policy.halted() is not None
 
 
 class _Refused(Exception):
@@ -199,8 +210,12 @@ async def stream_investigation(
             yield "approval_required", {"tool_calls": [_held(c) for c in waiting]}
         elif not wrote_text:
             yield "error", {"message": "The model returned an empty answer."}
-    except _Refused as exc:
+    except (_Refused, Halted) as exc:
         yield "error", {"message": str(exc)}
+    except asyncio.CancelledError:
+        if not _halted_run():
+            raise
+        yield "error", {"message": policy.HALTED}
     except Exception as exc:
         logger.exception("investigation failed")
         yield "error", {"message": f"Investigation failed: {exc}"}

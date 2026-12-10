@@ -75,11 +75,11 @@ The dict exists for exactly that.
 | File | Covers |
 |---|---|
 | `test_investigate.py` | Tool call then answer, no-tool answer, a raising tool fed back, the tool-call limit, LLM failure, the report template and its thread, thread isolation |
-| `test_runtime.py` | The supervisor: resuming a cut-off run while an approval stays parked, stopping runs in flight, a stream client leaving, the API lifespan, the goal thread, and that the bot builds no agent |
+| `test_runtime.py` | The supervisor: resuming a cut-off run while an approval stays parked, stopping runs in flight, a stream client leaving, the halt cancelling and refusing runs and surviving a restart, the API lifespan, the goal thread, and that the bot builds no agent |
 | `test_memory.py` | `thread_config`, and a thread surviving a closed connection |
 | `test_monitor.py` | Baseline vs transition, scope, pruning, endpoint probes, event logging |
 | `test_digest.py` | Daily/weekly bodies, downtime pairing, the posted weekly's flap narrative and its thread, scheduling, status snapshots |
-| `test_api.py` | Every HTTP route, the API-key gate, and the 503-not-500 rule when Docker is down |
+| `test_api.py` | Every HTTP route (the halt's included, with who set it), the API-key gate, and the 503-not-500 rule when Docker is down |
 | `test_alert_rules.py` | PromQL rule parsing, firing checks, and the poll loop |
 | `test_docker_tools.py`, `test_services.py`, `test_normalize.py` | Tool behaviour, HTTP clients, name matching |
 | `test_summarize.py`, `test_alerting.py`, `test_bot.py`, `test_nl.py`, `test_watchlist.py` | Discord formatting, embeds, command wiring, mentions sent through the API, the watch list |

@@ -7,7 +7,7 @@ import { sourceOf } from '@/lib/transcript'
 import type { AgentNode } from '@/components/node-table'
 import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
-import type { AgentEvent, AuditEntry, Policy } from '@/lib/policy'
+import type { AgentEvent, AuditEntry, Halt, Policy } from '@/lib/policy'
 import { ROLES, can, modePermission } from '@/lib/roles'
 import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
@@ -114,6 +114,16 @@ export const setPolicyMode = createServerFn({ method: 'POST' })
       body: JSON.stringify(data),
       headers: { 'X-Operator': operator(user) },
     })
+  })
+
+export const getHalt = createServerFn().handler(async () => agentJson<Halt>('/halt'))
+
+// Halts every run of the agent, or lifts the halt. Admins only.
+export const setHalt = createServerFn({ method: 'POST' })
+  .validator(z.object({ halted: z.boolean() }))
+  .handler(async ({ data }) => {
+    const user = await allowed({ policy: ['halt'] })
+    return agentJson<Halt>('/halt', { method: data.halted ? 'POST' : 'DELETE', headers: { 'X-Operator': operator(user) } })
   })
 
 // Newest first; one thread's entries when threadId is given.

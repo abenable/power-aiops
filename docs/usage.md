@@ -29,7 +29,7 @@ error message: the bot never goes silent.
 | `/unwatch <container>` | Remove one. |
 | `/watchlist` | What is on the watch list. |
 | `/mode` | The autonomy mode now. |
-| `/stop` | Kill switch: sets the mode to observe, so from its next step the agent starts no action and refuses held actions even if someone approves them later. It still watches, alerts and answers, and after an outage the power fallback still undoes its own earlier steps. Anyone who can use the bot may run it, and the audit log names them; raising the mode again needs a web admin. It goes through the API (`PUT /policy/mode`), so the API must be up; if the reply says actions were not stopped, `sudo docker compose stop bot api` on ctl stops the agent outright. |
+| `/stop` | Kill switch: sets the mode to observe, so from its next step the agent starts no action and refuses held actions even if someone approves them later. It still watches, alerts and answers, and after an outage the power fallback still undoes its own earlier steps. Anyone who can use the bot may run it, and the audit log names them; raising the mode again needs a web admin. It goes through the API (`PUT /policy/mode`), so the API must be up; if the reply says actions were not stopped, `sudo docker compose stop bot api` on ctl stops the agent outright. To stop the agent answering as well, a web admin halts it on the Settings page; while halted, every reply is the halt sentence. |
 | `/help` | The list above, in Discord. |
 
 Container and service names are matched loosely, so `node_exporter`, `NODE.EXPORTER`,
@@ -65,7 +65,10 @@ It cannot change anything. Every tool is a read, so it will recommend a restart
 but cannot perform one.
 
 A run has a tool budget, `MAX_TOOL_STEPS`, which defaults to 20 tool calls.
-Hitting it ends the run with an explanation instead of looping.
+Hitting it ends the run with an explanation instead of looping. Across all
+runs, the agent makes at most `MAX_MODEL_CALLS_PER_HOUR` model calls (120 by
+default) in any hour; past that, a run ends with an explanation until the
+oldest call is an hour old.
 
 Memory is per channel with no cross-thread recall, so it does not know what you
 asked it somewhere else. Long answers get split across messages at Discord's

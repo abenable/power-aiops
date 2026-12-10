@@ -12,7 +12,7 @@ from langchain.chat_models import init_chat_model
 
 from agent.config.settings import settings
 from agent.memory import checkpointer
-from agent.policy import PolicyMiddleware
+from agent.policy import PolicyMiddleware, brake
 from agent.tools import ALL_TOOLS, configured_tools
 from agent.tools.actions import ACTIONS
 
@@ -90,6 +90,8 @@ def _build_agent(saver, tools: list, approval: bool = False):
                 run_limit=settings.max_tool_steps,
                 exit_behavior="end",
             ),
+            # Before every model call: the halt and the hourly cap end the run.
+            brake,
             # Reads only: retrying an action could run it twice.
             ToolRetryMiddleware(max_retries=1, tools=[t for t in tools if t.name not in ACTIONS]),
             ToolErrorMiddleware(aon_error=_tool_error),

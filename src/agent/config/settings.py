@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     loki_token: str = ""
 
     max_tool_steps: int = 20
+    # Model calls allowed across every run in the last hour; the hook in agent/policy.py ends a run at the cap.
+    max_model_calls_per_hour: int = 120
     max_context_tokens: int = 12000
     loki_max_limit: int = 500
     range_max_hours: int = 6

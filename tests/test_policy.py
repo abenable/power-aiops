@@ -2,7 +2,9 @@
 and the agent runs, holds or refuses each action accordingly, logging every step."""
 
 import asyncio
+import sqlite3
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -30,6 +32,7 @@ from agent.tools.actions import (
     start_container,
     stop_container,
 )
+from agent.runtime import supervisor
 from agent.workflows import investigate
 from tests.conftest import QueueLLM, use_fake_llm
 
@@ -317,6 +320,9 @@ def test_the_audit_log_names_who_approved_rejected_or_changed_the_mode(monkeypat
     decided = {r["call_id"]: r["detail"] for r in policy.audit_log("who") if r["event"] in ("approved", "rejected")}
     assert decided["c1"] == "by able@example.com (admin)"
     assert decided["c2"].startswith("by op@example.com (operator): The person reviewing")
+    actors = {r["call_id"]: r["actor"] for r in policy.audit_log("who") if r["event"] in ("approved", "rejected")}
+    assert actors == {"c1": "able@example.com (admin)", "c2": "op@example.com (operator)"}
+    assert policy.audit_log("web")[-1]["actor"] == "able@example.com (admin)"
 
 
 def test_lowering_the_mode_stops_an_action_already_approved(monkeypatch):
@@ -374,6 +380,91 @@ def test_a_change_of_mode_reaches_the_cached_agent_without_a_restart(monkeypatch
     set_mode("observe")
     assert asyncio.run(agent_mod.get_agent()) is not observing
     assert not set(agent_mod._AGENT[0]) & set(ACTIONS)  # rebuilt without the acting tools
+
+
+def test_an_audit_log_from_before_agent_id_and_actor_gains_both():
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        conn.execute(
+            "CREATE TABLE audit (at TEXT NOT NULL, thread_id TEXT NOT NULL, call_id TEXT NOT NULL, event TEXT NOT NULL, "
+            "action TEXT NOT NULL, target TEXT NOT NULL, args TEXT NOT NULL, mode TEXT NOT NULL, detail TEXT NOT NULL, "
+            "UNIQUE (thread_id, call_id, event))"
+        )
+        conn.execute("INSERT INTO audit VALUES ('2026-12-01T00:00:00+00:00', 't', 'c1', 'done', 'x', 'y', '{}', 'confirm', '')")
+    policy.record("t", _call(call_id="c2"), "approved", actor="able@example.com (admin)")
+    assert [(r["agent_id"], r["actor"]) for r in policy.audit_log("t")] == [
+        ("power-aiops", ""),
+        ("power-aiops", "able@example.com (admin)"),
+    ]
+
+
+# --- The brakes on the model: the halt and the hourly cap ---
+
+CHECK = {"name": "docker_status", "args": {"container": "api"}, "id": "call-s", "type": "tool_call"}
+
+
+def _agent_checks(monkeypatch, during=lambda: None) -> QueueLLM:
+    """A model that calls docker_status once and then answers; ``during`` runs inside the tool."""
+
+    @tool
+    async def docker_status(container: str) -> str:
+        """Return the state of a Docker container (read-only)."""
+        during()
+        return "running"
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", docker_status)
+    return use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CHECK]), AIMessage(content="Up.")]))
+
+
+def _model_calls() -> list[str]:
+    with policy._audit_db() as conn:
+        return [r[0] for r in conn.execute("SELECT thread_id FROM model_calls ORDER BY rowid")]
+
+
+def test_a_halt_ends_the_run_before_its_next_model_call(monkeypatch):
+    # Set inside the run, the way a halt that lands between two model calls would be.
+    llm = _agent_checks(monkeypatch, during=lambda: policy.set_halt(True, by="able@example.com (admin)"))
+    assert asyncio.run(investigate.investigate("is the api up?", thread_id="halt")) == policy.HALTED
+    assert len(llm._responses) == 1 and _model_calls() == ["halt"]
+
+
+def test_the_hourly_cap_counts_model_calls_from_the_last_hour_only(monkeypatch):
+    monkeypatch.setattr(policy.settings, "max_model_calls_per_hour", 2)
+    now = datetime.now(UTC)
+    with policy._audit_db() as conn:
+        conn.executemany(
+            "INSERT INTO model_calls VALUES (?, ?)",
+            [((now - timedelta(hours=2)).isoformat(timespec="seconds"), "old"),
+             ((now - timedelta(minutes=10)).isoformat(timespec="seconds"), "recent"),
+             ((now + timedelta(days=3)).isoformat(timespec="seconds"), "clock-stepped-back")],
+        )
+    llm = _agent_checks(monkeypatch)
+    answer = asyncio.run(investigate.investigate("is the api up?", thread_id="cap"))
+    assert "(MAX_MODEL_CALLS_PER_HOUR = 2)" in answer and len(llm._responses) == 1
+    # The old call and the one dated in the future fell out; the refused one is not counted.
+    assert _model_calls() == ["recent", "cap"]
+
+
+def test_an_action_cut_off_by_a_halt_is_logged(monkeypatch):
+    _set_policy(SELF_HEAL)
+
+    @tool
+    async def restart_container(container: str) -> str:
+        """Restart a container."""
+        await asyncio.sleep(5)
+        return "Restarted."
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "restart_container", restart_container)
+    use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[_call()]), AIMessage(content="Done.")]))
+
+    async def scenario():
+        asked = asyncio.create_task(investigate.investigate("lab-api is down", "heal"))
+        await asyncio.sleep(0.3)
+        await supervisor.halt(by="able@example.com (admin)")
+        return await asked
+
+    assert asyncio.run(scenario()) == policy.HALTED
+    (started, failed) = policy.audit_log("heal")
+    assert (started["event"], failed["event"]) == ("started", "failed") and "may have taken effect" in failed["detail"]
 
 
 # --- The acting tools themselves ---
