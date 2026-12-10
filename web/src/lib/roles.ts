@@ -1,4 +1,5 @@
 import { createAccessControl } from 'better-auth/plugins/access'
+import type { Mode } from './policy'
 
 // `user` and `session` name what the Better Auth admin plugin checks on its routes; `policy` is ours.
 export const ac = createAccessControl({
@@ -23,4 +24,9 @@ export const ROLES = ['operator', 'admin'] as const
 
 export function can(role: string | null | undefined, permissions: Parameters<(typeof roles)['admin']['authorize']>[0]) {
   return !!role && Object.hasOwn(roles, role) && roles[role as Role].authorize(permissions).success
+}
+
+// Observe is the kill switch, open to operators too; any other mode needs an admin.
+export function modePermission(mode: Mode) {
+  return { policy: [mode === 'observe' ? 'stop' : 'set-mode'] } as const
 }

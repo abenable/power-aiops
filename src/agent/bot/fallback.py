@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx2 as httpx
@@ -139,9 +140,10 @@ async def _undo(policy: Policy, entry: dict) -> bool:
     return True
 
 
-async def step(power: dict, policy: Policy) -> None:
+async def step(power: dict, policy_now: Callable[[], Policy] = load_policy) -> None:
     """One check against the power service's ``/state``."""
     global _failures
+    policy = policy_now()
     mains, soc = power["mains"], power["battery"]["soc"]
     state = _load()
     if mains["up"]:
@@ -158,9 +160,12 @@ async def step(power: dict, policy: Policy) -> None:
         return
     for s in policy.fallback:
         if _key(s) not in state["fired"] and soc < s.below_soc:
+            # Read again before each step: a stop (observe) mid-check stops the steps left.
+            if (current := policy_now()).mode == "observe":
+                return
             state["fired"].append(_key(s))
             _save(state)  # before acting: a crash mid-step must not run it again
-            await _do(policy, s, soc, state)
+            await _do(current, s, soc, state)
 
 
 _last_error = ""
@@ -170,7 +175,7 @@ async def tick() -> None:
     """The monitor's 5 s check; never raises, so the loop keeps running. Logs a failure once, not every 5 s."""
     global _last_error
     try:
-        await step(await power_json("/state"), load_policy())
+        await step(await power_json("/state"))
         _last_error = ""
     except Exception as exc:  # noqa: BLE001
         if str(exc) != _last_error:

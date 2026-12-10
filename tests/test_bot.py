@@ -56,7 +56,7 @@ def test_slash_commands_registered():
 
 
 def test_stop_sets_observe_through_the_api_and_names_who(monkeypatch):
-    import httpx
+    import httpx2 as httpx
 
     from agent import api, policy
 
@@ -65,18 +65,22 @@ def test_stop_sets_observe_through_the_api_and_names_who(monkeypatch):
     monkeypatch.setattr(api.settings, "api_key", "k")  # the bot must send it
     policy.POLICY_PATH.write_text('mode = "self-heal"\n[[rule]]\ntarget = "bot"\nmode = "observe"\n')
     user = SimpleNamespace(name="able", id=42, mention="<@42>")
-    interaction = SimpleNamespace(user=user, response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+    sent = AsyncMock()
+    interaction = SimpleNamespace(user=user, response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=sent))
+    stop = _slash_commands()["stop"]
 
-    asyncio.run(_slash_commands()["stop"](interaction))
+    # The API refuses it (here the bot sends a wrong key): the reply says so, and nothing changes.
+    with monkeypatch.context() as m:
+        m.setattr("agent.bot.slash.settings", SimpleNamespace(api_key="wrong", api_port=8000))
+        asyncio.run(stop(interaction))
+    assert "NOT stopped" in sent.call_args.args[0] and "stop bot api" in sent.call_args.args[0]
+    assert policy.load_policy().mode == "self-heal"
 
-    assert policy.load_policy().mode == "observe"
-    assert "observe" in policy.POLICY_PATH.read_text() and 'target = "bot"' in policy.POLICY_PATH.read_text()
+    asyncio.run(stop(interaction))
+    assert sent.call_args.args[0].startswith("🛑 <@42> stopped")
+    assert policy.load_policy().mode == "observe" and 'target = "bot"' in policy.POLICY_PATH.read_text()
     entry = policy.audit_log()[0]
     assert (entry["event"], entry["detail"]) == ("mode", "self-heal → observe by discord:able (42)")
-    assert "was self-heal" in interaction.followup.send.call_args.args[0]
-
-    asyncio.run(_slash_commands()["stop"](interaction))
-    assert interaction.followup.send.call_args.args[0].startswith("Already stopped")
 
 
 def test_discord_log_handler_forwards_info_and_quiets_httpx(monkeypatch):

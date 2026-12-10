@@ -1,7 +1,7 @@
 """Discord slash (application) commands for the agent."""
 
 import discord
-import httpx
+import httpx2 as httpx
 from discord import app_commands
 from discord.ext import commands
 
@@ -197,26 +197,26 @@ def setup_slash_commands(bot: commands.Bot) -> None:
         )
 
     # The kill switch. Anyone who can use the bot may press it: it only lowers the mode, and
-    # the audit log names who did. Raising it again needs a web admin.
+    # the audit log names who did. Raising it again needs a web admin. Always sent to the API,
+    # which writes the file both containers read, even if this one looks stopped already.
     @bot.tree.command(name="stop", description="Kill switch: stop every agent action (observe mode)")
     async def slash_stop(interaction: discord.Interaction):
         await interaction.response.defer()
-        was = load_policy().mode
-        if was == "observe":
-            await interaction.followup.send("Already stopped: the agent is in observe mode.")
-            return
+        user = interaction.user
+        name = user.name.encode("ascii", "replace").decode()  # a header value must be ASCII
         try:
-            await _set_mode("observe", by=f"discord:{interaction.user.name} ({interaction.user.id})")
-        except httpx.HTTPError as exc:
+            await _set_mode("observe", by=f"discord:{name} ({user.id})")
+        except Exception as exc:  # noqa: BLE001 - any failure must say so, not leave "thinking..."
+            why = exc.response.text[:300] if isinstance(exc, httpx.HTTPStatusError) else str(exc)
             await interaction.followup.send(
-                f"⚠️ Couldn't reach the API to stop actions ({exc}). To stop the agent outright, "
-                "run `sudo docker compose stop bot` in `~/agent` on ctl."
+                f"⚠️ Actions were NOT stopped: {why}\nTo stop the agent outright, run "
+                "`sudo docker compose stop bot api` in `~/agent` on ctl."
             )
             return
         await interaction.followup.send(
-            f"🛑 {interaction.user.mention} stopped every agent action: the mode is now observe "
-            f"(was {was}). It still watches, alerts and answers. An admin can raise the mode again "
-            "on the web app's Actions page."
+            f"🛑 {user.mention} stopped every agent action: the mode is now observe. It still "
+            "watches, alerts and answers. An admin can raise the mode again on the web app's "
+            "Actions page."
         )
 
     @bot.tree.command(name="help", description="List what the agent can do")

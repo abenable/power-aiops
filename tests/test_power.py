@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -454,7 +455,7 @@ def outage(cluster, monkeypatch, tmp_path):
 
 def _check(sim, p=FALLBACK, seconds=0):
     sim.step(seconds)
-    asyncio.run(fallback.step(sim.state(), p))
+    asyncio.run(fallback.step(sim.state(), lambda: p))
 
 
 def _events():
@@ -481,6 +482,18 @@ def test_the_fallback_waits_for_the_ride_through_and_two_failed_model_checks(out
     _check(sim, seconds=5)  # two failures in a row
     assert cluster.calls == ["pause pi1/batch", "pause pi2/render"]  # never ctl/alloy or pi2/prometheus
     assert _events() == [("started", "shed_load", "class:sheddable"), ("done", "shed_load", "class:sheddable")]
+
+
+def test_a_stop_mid_check_stops_the_steps_left(outage):
+    sim, cluster, ssh = outage
+    sim.counter.used_wh = 32  # 24%: shedding and the jetson cap are both due
+    _check(sim, seconds=31)  # past the ride-through: the first failed check
+    sim.step(5)
+    stopped = replace(FALLBACK, mode="observe")
+    reads = iter([FALLBACK, FALLBACK])  # the check's own read, then the shed step's; /stop lands after it
+    asyncio.run(fallback.step(sim.state(), lambda: next(reads, stopped)))
+    assert cluster.calls == ["pause pi1/batch", "pause pi2/render"] and ssh.calls == []
+    assert [e[1] for e in _events()] == ["shed_load", "shed_load"]
 
 
 def test_each_step_fires_once_as_the_charge_falls_never_on_ctl_and_is_undone_in_reverse(outage):

@@ -220,7 +220,7 @@ or `failed`. Actions are never retried, because a retry could run one twice.
 At observe the acting tools are not offered and the system prompt is the
 read-only one. The cached default agent is keyed on its tool set, so a change of
 mode reaches the bot's and the API's next run without a restart. The web app
-changes the mode through `PUT /policy/mode` (`set_mode`), which rewrites only the
+and the bot's `/stop` change the mode through `PUT /policy/mode` (`set_mode`), which rewrites only the
 `mode` line, in place, and logs a `mode` event. `docker.sock` is mounted `:ro` in Compose, but that only makes
 the socket *file* read only. The Engine API behind it is writable and
 root-equivalent on the host, so the policy is the only limit on what the agent

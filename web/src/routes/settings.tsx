@@ -7,9 +7,11 @@ import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Spinner } from '@/components/ui/spinner'
 import { MODE_INFO } from '@/lib/policy'
-import { setPolicyMode } from '@/server/functions'
+import { getPolicy, setPolicyMode } from '@/server/functions'
 
+// Its own read of the policy, not the root's cached one, so the page shows the mode now.
 export const Route = createFileRoute('/settings')({
+  loader: () => getPolicy().catch(() => null),
   head: () => ({ meta: [{ title: 'Settings · Power-Aware AIOps Agent' }] }),
   component: Settings,
 })
@@ -17,12 +19,13 @@ export const Route = createFileRoute('/settings')({
 const root = getRouteApi('__root__')
 
 // The kill switch: any signed-in user may lower the mode to observe; raising it again needs an admin.
+// The button is never disabled on what the page last read: stopping twice is harmless.
 function StopCard() {
-  const { policy, user } = root.useLoaderData()
+  const policy = Route.useLoaderData()
+  const { user } = root.useLoaderData()
   const router = useRouter()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const stopped = policy?.mode === 'observe'
   const stop = async () => {
     setSaving(true)
     setError(null)
@@ -36,18 +39,19 @@ function StopCard() {
     }
   }
   return (
-    <Card className={stopped ? undefined : 'border-destructive/50'}>
+    <Card className={policy?.mode === 'observe' ? undefined : 'border-destructive/50'}>
       <CardHeader>
         <CardTitle>Stop all actions</CardTitle>
         <CardDescription>
           Sets the mode to {MODE_INFO.observe.label} from the agent's next step, here and on Discord. It keeps watching,
-          alerting and answering, but takes no action, and refuses held actions even if someone approves them later. On
-          Discord, <code className="font-mono">/stop</code> does the same.
+          alerting and answering, but starts no action, and refuses held actions even if someone approves them later.
+          After an outage the power fallback still undoes its own earlier steps. On Discord,{' '}
+          <code className="font-mono">/stop</code> does the same.
         </CardDescription>
         <CardAction>
-          <Button variant="destructive" onClick={stop} disabled={saving || stopped}>
+          <Button variant="destructive" onClick={stop} disabled={saving}>
             {saving ? <Spinner data-icon="inline-start" /> : <OctagonXIcon data-icon="inline-start" />}
-            {stopped ? 'Stopped' : 'Stop all actions'}
+            Stop all actions
           </Button>
         </CardAction>
       </CardHeader>
@@ -70,7 +74,7 @@ function StopCard() {
           <Alert variant="destructive">
             <AlertTitle>Actions were not stopped</AlertTitle>
             <AlertDescription>
-              {error} To stop the agent outright, run <code className="font-mono">sudo docker compose stop bot</code> in{' '}
+              {error} To stop the agent outright, run <code className="font-mono">sudo docker compose stop bot api</code> in{' '}
               <code className="font-mono">~/agent</code> on ctl.
             </AlertDescription>
           </Alert>
