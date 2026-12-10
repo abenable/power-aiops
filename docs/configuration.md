@@ -68,7 +68,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `DOCKER_NAME_FILTER` | blank | Only track containers whose name contains this. Blank tracks every container. The watch list is added on top either way. |
 | `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. `llm=https://llm.marconilab.org/health/liveliness` checks the model endpoint without a key. |
 | `MONITOR_INTERVAL_SECONDS` | `60` | Poll interval. Floored at 10s. |
-| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules, evaluated every 5 s in their own loop, apart from the poll above. A rule fires when its query returns any series. Only the first `=` separates the name, so `up == 0` works. A rule can't contain a comma. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
+| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules, evaluated every 5 s in their own loop, apart from the poll above. A rule fires when its query returns any series. A rule opens at most one investigation every 10 minutes, however often it flaps. Only the first `=` separates the name, so `up == 0` works. A rule can't contain a comma. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
 
 Rules for the testbed's node health, one per line here but joined with commas in
 `.env`. A rule must not contain a comma itself, because the setting is split on
@@ -118,7 +118,7 @@ The power plan's alert rules, for a Prometheus that scrapes the power service (o
 ```
 PROMETHEUS_ALERT_RULES=mains_off=power_mains_up == 0,
   mains_off_sustained=max_over_time(power_mains_up[30s]) == 0,
-  brownout=power_supply_volts_min < 11.5,
+  brownout=power_supply_volts_min < 11.5 > 0,
   battery_low=power_battery_soc_ratio < 0.4,
   cut_soon=(power_shedding_next_start_timestamp_seconds - time()) < 1800 > 0,
   case_hot=power_node_temp_celsius > 70

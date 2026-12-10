@@ -109,3 +109,44 @@ def test_a_failed_query_never_reads_as_resolved(monkeypatch):
 
     assert sent == []
     assert monitor._rule_state["down"] is True
+
+
+def test_a_flapping_rule_opens_one_investigation_in_ten_minutes(monkeypatch):
+    """On the 5 s loop a rule can fire, clear and fire again; each flap must not start a new incident."""
+    import asyncio
+
+    monkeypatch.setattr(monitor.settings, "prometheus_url", "http://prom")
+    monkeypatch.setattr(monitor.settings, "prometheus_alert_rules", "brownout=power_supply_volts_min < 11.5 > 0")
+    monkeypatch.setattr(monitor.settings, "discord_alert_channel_id", 1)
+    monkeypatch.setattr(monitor.settings, "discord_status_channel_id", 1)
+    monkeypatch.setattr(monitor.settings, "discord_incident_channel_id", 2)
+    monkeypatch.setattr(monitor, "_rule_state", {"brownout": False})
+    monkeypatch.setattr(monitor, "_incident_at", {})
+    clock = [1000.0]
+    monkeypatch.setattr(monitor.time, "monotonic", lambda: clock[0])
+    firing = [True]
+
+    async def _query(_promql):
+        return {"status": "success", "data": {"result": [{"metric": {}}] if firing[0] else []}}
+
+    async def _send(*args, **kwargs):
+        pass
+
+    opened = []
+
+    async def _incident(_bot, name, _promql):
+        opened.append(name)
+
+    monkeypatch.setattr(monitor.prometheus, "query", _query)
+    monkeypatch.setattr(monitor.discord_alert, "send_alert", _send)
+    monkeypatch.setattr(monitor, "_open_incident", _incident)
+
+    async def run():
+        for step in range(130):  # 650 s of 5 s checks, the rule flipping each time
+            firing[0] = step % 2 == 0
+            clock[0] += 5
+            await monitor._poll_alert_rules(None)
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert opened == ["brownout", "brownout"]  # at 5 s and again once 600 s had passed
