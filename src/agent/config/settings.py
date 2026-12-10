@@ -101,6 +101,21 @@ class Settings(BaseSettings):
     # The operating policy (agent/policy.py). Relative to the repo root; missing means observe-only.
     policy_file: str = "policy.toml"
 
+    # Network tools (agent/tools/network.py). An access level is the credential the agent
+    # holds, the hard limit: router off | read | write, tailnet off | local | read | write.
+    router_access: str = "off"
+    router_host: str = ""
+    router_user: str = ""
+    router_password: str = ""
+    # Addresses router_block_address never blocks, besides the router and the nodes.
+    protected_addresses: str = ""
+    tailnet_access: str = "off"
+    tailscale_tailnet: str = "-"
+    tailscale_client_id: str = ""
+    tailscale_client_secret: str = ""
+    # Device names tailnet_deauthorize_device never touches, besides the agent's own host.
+    tailnet_protected: str = "ctl"
+
     @model_validator(mode="before")
     @classmethod
     def _blank_env_to_empty_string(cls, data):

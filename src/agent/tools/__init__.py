@@ -1,6 +1,7 @@
-"""LangChain tools the LLM can call, grouped by backend: docker, nodes, prometheus, loki, and the acting tools the policy gates."""
+"""LangChain tools the LLM can call, grouped by backend: docker, nodes, prometheus, loki, network, and the acting tools the policy gates."""
 
 from agent.config.settings import settings
+from agent.tools import network
 from agent.tools.actions import ACTION_TOOLS
 from agent.tools.docker import docker_logs, docker_status, list_services
 from agent.tools.loki import get_loki_label_values, query_loki, query_loki_range
@@ -16,8 +17,9 @@ DOCKER_TOOLS = [list_services, docker_status, docker_logs]
 PROMETHEUS_TOOLS = [query_prometheus, list_metric_names, get_label_values, query_prometheus_range]
 LOKI_TOOLS = [get_loki_label_values, query_loki, query_loki_range]
 NODE_TOOLS = [list_nodes, node_status, node_inspect, node_journal, read_node_file]
+NETWORK_TOOLS = network.NETWORK_TOOLS
 
-ALL_TOOLS = [*DOCKER_TOOLS, *NODE_TOOLS, *PROMETHEUS_TOOLS, *LOKI_TOOLS, *ACTION_TOOLS]
+ALL_TOOLS = [*DOCKER_TOOLS, *NODE_TOOLS, *PROMETHEUS_TOOLS, *LOKI_TOOLS, *NETWORK_TOOLS, *ACTION_TOOLS]
 
 
 def configured_tools() -> list:
@@ -29,19 +31,23 @@ def configured_tools() -> list:
     """
     from agent.policy import load_policy  # here: policy imports the tools package
 
-    return [
+    tools = [
         *DOCKER_TOOLS,
         *(NODE_TOOLS if settings.nodes else []),
         *(PROMETHEUS_TOOLS if settings.prometheus_url else []),
         *(LOKI_TOOLS if settings.loki_url else []),
+        *NETWORK_TOOLS,
         *(ACTION_TOOLS if load_policy().mode != "observe" else []),
     ]
+    # Network tools come only at the access level (and with the settings) each needs.
+    return [t for t in tools if network.bound(t.name)]
 
 __all__ = [
     "ACTION_TOOLS",
     "ALL_TOOLS",
     "DOCKER_TOOLS",
     "LOKI_TOOLS",
+    "NETWORK_TOOLS",
     "NODE_TOOLS",
     "PROMETHEUS_TOOLS",
     "configured_tools",

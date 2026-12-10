@@ -1,10 +1,10 @@
 # Network tools: plan
 
-Draft, 10 Dec 2026. Nothing here is built yet. Task numbers are those of the proposal's Table 3.5. The node operations, power and security plans sit beside this one.
+Draft, 10 Dec 2026. The agent side of phases 1 and 2 is built (`src/agent/tools/network.py`), with the access levels of section 5; the testbed side (blackbox_exporter, probe jobs, node_exporter flags, the router user) is not yet. Task numbers are those of the proposal's Table 3.5. The node operations, power and security plans sit beside this one.
 
 ## 1. What an operator does on this network
 
-The testbed has its own MikroTik RB951 (RouterOS 6.42.3) at 192.168.88.1, with its WAN on campus `ether1`. The nodes are cabled to a gigabit switch on the 12 V rail and have fixed DHCP leases: `ctl` .10, `pi1` .11, `pi2` .12, `pi3` .13, `jetson` .14. Each node also joins the router's "Marconi" SSID at cable+10 (`ctl` .20, `pi1` .21) at route metric 600 against the cable's 100. `ctl` is also on campus wifi (`wlan0`, 10.120.12.42), which is its preferred default route, so the agent reaches the LLM (`llm.marconilab.org`) and Discord over campus wifi and reaches the nodes over the testbed LAN. `ctl` is on the Marconi headscale as 100.64.0.38. The cloud VM does not exist yet.
+The testbed has its own MikroTik RB951 (RouterOS 6.42.3) at 192.168.88.1, with its WAN on campus `ether1`. The nodes are cabled to a gigabit switch on the 12 V rail and have fixed DHCP leases: `ctl` .10, `pi1` .11, `pi2` .12, `pi3` .13, `jetson` .14. Each node also joins the router's "Marconi" SSID at cable+10 (`ctl` .20, `pi1` .21) at route metric 600 against the cable's 100. Since 10 Dec `ctl`'s `wlan0` is on the router's "Marconi" SSID (192.168.88.20) rather than campus wifi, so the agent's traffic to the LLM (`llm.marconilab.org`) and Discord leaves through the router's WAN, as the nodes' does. Since 10 Dec `ctl` is on the testbed tailnet `springbok-shade.ts.net` (100.69.79.54), with its Marconi headscale login (100.64.0.38) kept as a second profile. The cloud VM does not exist yet.
 
 The jobs, with what has already gone wrong:
 
@@ -24,22 +24,26 @@ The jobs, with what has already gone wrong:
 | `interface_status(node)` | read | Per interface: oper state, carrier, speed, address, rx/tx bytes/s, errors, drops; the default route and its metric; wifi signal | node_exporter's `netdev` and `netclass` collectors (on by default) plus `network_route` and `wifi` (off by default; flags in `bootstrap.sh`). Phase 2 adds `iw dev wlan0 get power_save` over SSH, since a reflash loses the udev fix | none needed | every mode | 4, 5 | most of it today |
 | `path_check(node, target)` | read | On demand: `ping -c 5 -q` and `tracepath -n -m 10` from a node, so the agent can see where on the path loss starts. Works when Prometheus is down | SSH as `admin`, no sudo. Fixed argv; `target` must be a name from a list built from `NODES`, the router, the cloud VM, 1.1.1.1 and the LLM host | none needed | every mode | 4, 15 | needs `ssh_command` to take a remote command |
 | `tailnet_status(node)` | read | tailscaled state, peers online, direct or relayed, last handshake | SSH `tailscale status --json` as a non-root user (check that it works on `ctl`) | none needed | every mode | 4, 15 | today on `ctl` |
-| `router_view(table)` | read | One of `leases`, `arp`, `interfaces` (with counters), `routes`, `resource` (CPU, uptime) | RouterOS API on 8728 as a user in the built-in `read` group, allowed only from 192.168.88.10. 6.42.3 has no REST API (that came in v7) | none needed | every mode | 5, 16 | needs the account |
+| `router_view(table)` | read | One of `leases`, `arp`, `interfaces` (with counters), `routes`, `resource` (CPU, uptime), `address-list` | RouterOS API on 8728 as a user in a custom group with only `read` and `api` (section 5), allowed only from `ctl`'s addresses. 6.42.3 has no REST API (that came in v7) | none needed | every mode | 5, 16 | needs the account |
+| `tailnet_devices()` | read | Every tailnet device: OS, last seen, authorized, key expiry, tags, subnet routes | Tailscale API v2 with a read-only OAuth client (section 5) | none needed | every mode | 4, 15 | needs the OAuth client |
+| `router_block_address(address, minutes)`, `router_unblock_address(address)` | act | Drop one LAN host at the router for a set time | An expiring entry in the address list `power-aiops-blocked`, at the router's write level (section 5) | reversible: unblock, or the timeout | approval at every call | none yet | needs the write account and drop rule |
+| `tailnet_deauthorize_device(device)`, `tailnet_authorize_device(device)` | act | Revoke or restore one device's authorization on the tailnet | Tailscale API v2 with a write OAuth client (section 5) | reversible: each undoes the other | approval at every call | none yet | needs the OAuth client |
 | `prefer_link(node, link)` | act | Make `cable` or `wifi` the node's preferred route by swapping metrics | SSH plus sudo for one root-owned script, with a dead-man revert (section 4) | reversible: the script schedules its own revert before it changes anything | recommend | none yet | only if a task needs it |
 
 Detecting a degraded link (task 4) needs no new tool: one `PROMETHEUS_ALERT_RULES` entry over the probe metrics fires, and the monitor already hands a firing rule to the agent. Task 15's response is `pause_container`, which exists; the network tools supply the evidence that the link is down.
 
-Not proposed: shaping traffic, renewing DHCP, taking interfaces up or down, `tailscale up/down`, and any write to the router. None of them is in the proposal's bounded set of actions (3.6), and each can cut a path the agent or Able depends on. Add one only when a benchmark task needs it.
+Not proposed: shaping traffic, renewing DHCP, taking interfaces up or down, `tailscale up/down`, and any write to the router other than the agent's own address list (section 5). None of them is in the proposal's bounded set of actions (3.6), and each can cut a path the agent or Able depends on. Add one only when a benchmark task needs it.
 
 On the boundaries: blocking hosts, firewall rules and unknown devices in the lease table belong to the security plan (`router_view` supplies the data), as does restricting the agent's SSH key to a forced command. Clock sync (chrony, `node_timex_*`) belongs to the node plan. Shifting work to the cloud and excluding a node belong to the node plan, which should call `network_status` before shifting. Power to the switch and router belongs to the power plan.
 
 ## 3. What must exist first
 
 - blackbox_exporter on every node: one `run` line in `bootstrap.sh` (host network, pinned version), a `blackbox.yml` with `icmp`, `dns` and `http_2xx` modules, and probe jobs in `master.sh`. Add the wifi addresses to `hosts.env` as their own list rather than computing cable+10. ICMP without root needs `net.ipv4.ping_group_range` to cover the container's group: current Ubuntu sets it wide through systemd, but JetPack 4.6 (Ubuntu 18.04) may not, so set it in `bootstrap.sh` or give the container `NET_RAW`.
-- node_exporter flags `--collector.network_route --collector.wifi`. Try them on one Pi first; the wifi collector needs netlink and may not work in a container.
-- LLM probe today, no code: add `llm=https://llm.marconilab.org/health/liveliness` to `MONITORED_ENDPOINTS` (check that LiteLLM answers 200 there without a key). `/v1/models` would not do: it returns 401 without the key, and the monitor counts any 4xx as down.
+- node_exporter flags `--collector.network_route --collector.wifi --collector.netdev.address-info` (the last gives `interface_status` each interface's address). Try them on one Pi first; the wifi collector needs netlink and may not work in a container.
+- LLM probe today, no code: add `llm=https://llm.marconilab.org/health/liveliness` to `MONITORED_ENDPOINTS`. LiteLLM answers 200 there without a key (checked 10 Dec). `/v1/models` would not do: it returns 401 without the key, and the monitor counts any 4xx as down.
 - SSH: `ssh_command(target)` in `tools/docker.py` ends with `docker system dial-stdio`; let it take the remote argv, and have tools pass only fixed argv. Check `tracepath` is installed on each node.
-- Router: Able creates the read-only user (`/user add group=read address=192.168.88.10/32`) and enables `/ip service api` for 192.168.88.10 only. The password goes in the agent's `.env`. The Python client must support the login used before RouterOS 6.43 (`librouteros` has it; check), which adds one dependency. SSH with the legacy algorithms would avoid the dependency but means parsing `print terse` output.
+- Router: Able creates the groups, the agent's user and the API restriction of section 5, and puts the password in the agent's `.env`. The client is `librouteros` (one dependency, none of its own), which has the login used before RouterOS 6.43.
+- Tailnet: for the `read` and `write` levels, an OAuth client from the Tailscale admin console (section 5).
 - sudoers, only for `prefer_link`: `/etc/sudoers.d/power-aiops-net` letting `admin` run `/usr/local/sbin/power-aiops-link cable|wifi|revert` and nothing else. The read tools need no sudo.
 
 ## 4. Policy and safety
@@ -64,25 +68,138 @@ Never cut the agent's path to a node:
 - Dead-man revert: the script first schedules the revert with `systemd-run --on-active=90` (the pattern AGENTS.md already uses for `networkctl reconfigure`), then makes the change. The tool checks from `ctl` that Docker over SSH and a ping to the node's cable address still work, and only then cancels the timer. If the check fails or the agent dies, the revert runs anyway.
 - Refuse a switch to wifi when the wifi probe for that node is failing, and a switch to cable when the cable has no carrier.
 
-Never touch the operator's access: no tool changes sshd, tailscale (`up`, `down`, `logout`, `set`), headscale ACLs, the router's config, or `ctl`'s campus wifi. RouterOS enforces the router account's read-only rights, so that limit does not rest on our code.
+Never touch the operator's access: no tool changes sshd, tailscale (`up`, `down`, `logout`, `set`), tailnet ACLs, auth keys or users, the router's configuration beyond the `power-aiops-blocked` address list, or `ctl`'s own network settings. At the router's `read` level and the tailnet's `local` and `read` levels, RouterOS or Tailscale enforces this, so it does not rest on our code. At the `write` levels it does: section 5 says what each credential could do.
 
-Always needs approval: every network action in every mode. The shipped policy has no self-heal rule naming `prefer_link`, and `max_actions_per_incident` still applies.
+Always needs approval: every network action in every mode above observe. The router and tailnet actions are in `APPROVAL_ONLY`, so a person approves each call whatever the rules say, and `max_actions_per_incident` still applies. Their policy targets are `address:<ip>` and `tailnet:<device>`.
 
 Benchmark hygiene: no tool reads `tc qdisc` or lists the injector, because the injected fault is the ground truth and must stay out of the agent's view (evaluation plan, section 2).
 
-## 5. Phases
+## 5. Access levels to the router and the tailnet
 
-1. Now: the LLM entry in `MONITORED_ENDPOINTS`; blackbox_exporter and probe jobs; `network_status` and `interface_status`; alert rules for the router and internet paths. Use the week of baseline telemetry (proposal 3.4) to set the alert thresholds.
-2. Next: `path_check`, `tailnet_status`, and `router_view` once Able has made the router account.
+The agent can hold one of several levels of access to the MikroTik and to the tailnet. A level is the credential the agent holds, so RouterOS or Tailscale enforces it whatever the model asks for. Within a level, the operating policy still decides each action, and a person approves every router or tailnet action at every call in every mode above observe (`APPROVAL_ONLY` in `tools/actions.py`). The levels are set in `.env` (`ROUTER_ACCESS`, `TAILNET_ACCESS`), and a tool is offered only when its level and its settings are present. An unknown value counts as `off`, so a typo never grants access. Keep the level in `.env` and the credential's rights in step: a level above the credential's rights offers tools the router or Tailscale will refuse, and a level below leaves the credential with rights the agent never uses.
+
+### The router
+
+| Level | Tools | What the credential can do on the router |
+|---|---|---|
+| `off` (default) | none | nothing |
+| `read` | `router_view(table)`: `leases`, `arp`, `interfaces`, `routes`, `resource`, `address-list` | Read the configuration over the API. It cannot reboot the router, change a password, see secrets, or log in over SSH, WinBox, WebFig, Telnet, FTP or the console. |
+| `write` | adds `router_block_address(address, minutes=60)` and `router_unblock_address(address)` | Read and change the whole configuration except users. RouterOS cannot limit write access to one menu, so at this level the router trusts the agent's code to send only the address-list commands below. Choose this level knowing that. |
+
+`router_block_address` adds one entry to the address list `power-aiops-blocked` with a timeout of 1 to 1440 minutes (24 h) and the comment `power-aiops`; RouterOS removes it when the time is up, and refuses a second entry for an address already listed. `router_unblock_address` removes the entry. Both are reversible, and each logs in once. Before any call to the router, the code refuses:
+
+- anything that is not one IPv4 host address written plainly (a network such as `/24`, a hostname, IPv6, or an address with spaces or leading zeros), so the policy's `address:` target is always the address acted on;
+- anything outside the LAN 192.168.88.0/24, and its network and broadcast addresses;
+- the router (`ROUTER_HOST`);
+- every node in `NODES`, whatever form its target takes (`ssh://`, `tcp://`, `user@host` or a bare host): its cable address and its wifi address (cable + 10);
+- `ctl`: `NODES` names it by its Docker socket, so the agent takes the address it reaches the router from (`ctl`'s cable or wifi address, whichever is in use) and protects that address and the addresses 10 below and above it, so both of `ctl`'s links are covered;
+- `PROTECTED_ADDRESSES`: single addresses or networks such as `192.168.88.96/28`, each protecting every address inside it, separated by commas or spaces;
+- any block at all while `ctl`'s own address is unknown or off the LAN, while `NODES` names a node by hostname instead of address, or while `ROUTER_HOST` or an entry of `PROTECTED_ADDRESSES` does not parse. In the last case the write tools are not offered at all, and the agent logs an error.
+
+Then, in the same login and before the add, it reads the DHCP leases and refuses an address whose lease carries a node's name as its host name (compared in lower case, first label only). That covers a node whose lease is not reserved yet, such as `pi2` on a pool address.
+
+What a block stops: the drop rule below is in the router's `raw` table, so it drops packets the blocked host sends into the router, whether to the internet or to the router itself. Traffic from the router's wifi to the cabled nodes passes through the router's bridge, and the IP firewall sees it only with the bridge setting below; check with the rule's counters. Traffic between devices on the gigabit switch never reaches the router, so a block does not stop it. For a host on the switch, the security plan's per-node `block_address` is the tool.
+
+The client is `librouteros`, which has the challenge login RouterOS used before 6.43 (`async_token`). The testbed's 6.42.3 needs it. After an upgrade to 6.43 or later, change `_router` in `tools/network.py` to `async_plain`. The API runs on port 8728 without TLS. With the pre-6.43 login the password itself does not cross the network, but someone on the LAN who captures the challenge and the response can try to crack the password offline, so use a long random one; the replies cross the testbed LAN in clear. A login failure is reported with the router's own message or a fixed one, never with any part of the password.
+
+What Able runs on the router, once (RouterOS 6 terminal):
+
+```
+# Groups: an API login with read rights, and one with write rights too. Nothing else.
+/user group add name=power-aiops-read policy=read,api comment="power-aiops read level"
+/user group add name=power-aiops-write policy=read,write,api comment="power-aiops write level"
+/user group print
+```
+
+`/user group print` must show `read` and `api` (and `write` for the second group) without a `!` in front, and every other policy with one. Do not use the built-in `read` group: it also has `reboot`, `password`, `sensitive`, `sniff`, `test` and the SSH, WinBox and web logins.
+
+```
+# The agent's user, allowed to log in only from ctl's cable and wifi addresses.
+# The password must be ASCII (a librouteros limit), e.g. from `openssl rand -base64 24`.
+/user add name=power-aiops group=power-aiops-read address=192.168.88.10/32,192.168.88.20/32 password="..." comment="power-aiops agent"
+/user print detail
+
+# The API service, reachable only from ctl.
+/ip service set api address=192.168.88.10/32,192.168.88.20/32 disabled=no
+
+# Write level only: drop what blocked hosts send, ahead of any other raw rule.
+/ip firewall raw add chain=prerouting src-address-list=power-aiops-blocked action=drop comment="power-aiops: drop blocked hosts"
+/ip firewall raw print
+# If other raw rules come before it, move it to the top:
+#   /ip firewall raw move [find comment="power-aiops: drop blocked hosts"] destination=0
+# Optional: let the IP firewall see wifi clients bridged to the cabled LAN. It costs router CPU.
+#   /interface bridge settings set use-ip-firewall=yes
+/user set power-aiops group=power-aiops-write
+```
+
+Check the drop rule once: block a test address (the security plan's 192.168.88.50 test source), send traffic from it through the router, and watch the counters with `/ip firewall raw print stats`. To take the agent's access away, `/user disable power-aiops`; to lift every block at once, `/ip firewall address-list remove [find list=power-aiops-blocked]`.
+
+### The tailnet
+
+| Level | Tools | What the credential can do |
+|---|---|---|
+| `off` (default) | none | nothing |
+| `local` | `tailnet_status(node)` | No API credential. `tailscale status --json` on a node over the agent's SSH: what that node's tailscaled sees (itself, its peers, direct or relayed, last handshake). |
+| `read` | adds `tailnet_devices()` | An OAuth client with the scopes `devices:core:read` and `devices:routes:read`: list every device with its OS, last seen, authorization, key expiry, tags and subnet routes (advertised and enabled). |
+| `write` | adds `tailnet_deauthorize_device(device)` and `tailnet_authorize_device(device)` | An OAuth client with `devices:core` and `devices:routes:read`. `devices:core` also allows deleting devices, expiring their keys, renaming them and changing their tags and addresses; the agent's code sends only the authorize call. As with the router, choose this level knowing that. |
+
+No level offers ACL or policy-file changes, auth keys, users or DNS: neither OAuth client has those scopes. The two actions are reversible. A device is named as `tailnet_devices` shows it (its MagicDNS name without the domain, or its hostname); an unknown or ambiguous name is refused. Before any API call the code refuses a name in `TAILNET_PROTECTED` (default `ctl`) or the agent's own hostname, and it checks the resolved device's names against the same list before the write call. Names are compared in lower case on their first label, so `pentium.hornbill-monitor.ts.net` in the list protects a device named `pentium`.
+
+The API covers a tailnet on Tailscale's own coordination server, such as `ctl`'s `springbok-shade.ts.net`. It does not cover the Marconi headscale. Tailscale's API docs say the authorize call "marks a device as authorized or revokes its authorization", but they describe authorization under the device approval setting and do not say what a revoked device can still reach. Test it on a spare device before relying on it, and check whether device approval must be on.
+
+What Able does in the Tailscale admin console:
+
+1. For the write level only: a client with the `devices:core` scope must have at least one tag. Add a tag for it to the tailnet policy file, e.g. `"tagOwners": {"tag:power-aiops": ["autogroup:admin"]}`.
+2. Open the Trust credentials page (Settings), select Credential, then OAuth.
+3. For the read level, select the scopes `devices:core:read` and `devices:routes:read` (Devices: Core read, Routes read) and nothing else. For the write level, select `devices:core` (Core write, with `tag:power-aiops`) and `devices:routes:read`, and nothing else.
+4. Select Generate credential and copy the client ID and secret. The secret is shown only once.
+5. On `ctl`, put them in `.env` as `TAILSCALE_CLIENT_ID` and `TAILSCALE_CLIENT_SECRET`, and set `TAILNET_ACCESS` to the matching level. When moving between levels, revoke the old client, so the agent holds one credential at a time.
+
+The agent gets a fresh access token from `https://api.tailscale.com/api/v2/oauth/token` for each call (a token lasts one hour), lists devices with `GET /api/v2/tailnet/{tailnet}/devices?fields=all` (`fields=all` adds the route fields) and authorizes with `POST /api/v2/device/{id}/authorized`. `TAILSCALE_TAILNET` defaults to `-`, the token's own tailnet.
+
+### Settings on `ctl`
+
+```
+ROUTER_ACCESS=read
+ROUTER_HOST=192.168.88.1
+ROUTER_USER=power-aiops
+ROUTER_PASSWORD=...
+PROTECTED_ADDRESSES=<the laptop's address>
+TAILNET_ACCESS=local
+TAILSCALE_CLIENT_ID=
+TAILSCALE_CLIENT_SECRET=
+TAILNET_PROTECTED=ctl,pentium
+```
+
+`ROUTER_HOST` is also the `router` target of `path_check`, so set it at every level. The laptop and threadripper are on pool addresses today, so `PROTECTED_ADDRESSES` can cover them only once they have fixed leases (or by listing a whole range of the pool).
+
+### Probes and alert rules
+
+blackbox_exporter runs on every node on port 9115 and is scraped as Prometheus job `probe`. Each series carries `node` (the vantage node), `path` (what was probed: a node's name such as `pi2`, its wifi address as `pi2-wifi`, `router`, `internet`, `dns`, `llm`) and `module` (`icmp`, `dns` or `http_2xx`). `network_status` reads `probe_success`, `probe_duration_seconds` and `probe_icmp_duration_seconds`. It does not say since when a path has been down; add that if incidents need it.
+
+`interface_status` reads node_exporter's `node_network_up`, `node_network_carrier`, `node_network_speed_bytes`, the byte, error and drop counters, `node_network_route_info`, `node_wifi_station_signal_dbm` and `node_network_address_info` (the flags in section 3), plus `iw dev wlan0 get power_save` over SSH.
+
+Alert rules for `PROMETHEUS_ALERT_RULES`. That setting splits on commas, so each rule has a single label matcher. The thresholds are a first guess; set them from the week of baseline telemetry.
+
+```
+PROMETHEUS_ALERT_RULES=router_unreachable=max_over_time(probe_success{path="router"}[2m]) == 0,internet_down=max_over_time(probe_success{path="internet"}[2m]) == 0,internet_lossy=avg_over_time(probe_success{path="internet"}[5m]) < 0.8,internet_slow=avg_over_time(probe_duration_seconds{path="internet"}[5m]) > 0.3,dns_failing=max_over_time(probe_success{path="dns"}[2m]) == 0,llm_unreachable=max_over_time(probe_success{path="llm"}[5m]) == 0
+```
+
+Each rule returns one series per vantage node. `router_unreachable` from one node points at that node's link; from every node, at the router.
+
+## 6. Phases
+
+1. Now: the LLM entry in `MONITORED_ENDPOINTS`; blackbox_exporter and probe jobs; `network_status` and `interface_status`; alert rules for the router and internet paths. Use the week of baseline telemetry (proposal 3.4) to set the alert thresholds. The agent side is done.
+2. Next: `path_check`, `tailnet_status`, and `router_view` once Able has made the router account; the write levels when the security plan needs them. The agent side is done.
 3. When the cloud VM exists: join it to the tailnet, run node_exporter and blackbox_exporter there, add it to `NODES` and the probe lists, add an HTTP probe of a service on it (the proposal's "failed remote calls" signal) and the alert rule for task 4, then run the Pumba injections for tasks 4 and 15.
 4. Only if a task needs it: `prefer_link`.
 
-## 6. Tests
+## 7. Tests
 
 Unit tests, no network, following `tests/test_nodes.py`:
 - `network_status` and `interface_status`: fake `prometheus.query` with canned vectors; a missing metric leaves a blank column instead of failing.
 - `path_check`: fake `asyncio.create_subprocess_exec`; assert the argv is fixed, an unknown target is refused without spawning anything, and an SSH failure reads as "unreachable".
-- `router_view`: a fake client returning lists of dicts; an unknown table name is refused.
+- `router_view`: a fake session returning lists of dicts; an unknown table name is refused. A fake RouterOS 6.42 server checks the challenge login.
 - `tailnet_status`: a fixture from a real `tailscale status --json` on `ctl`, with keys and hostnames scrubbed.
 - Policy: `_target()` reads `node`; `prefer_link` on `ctl` is refused in every mode; an action with no target is refused; with the shipped policy `prefer_link` asks in confirm and self-heal.
 - `prefer_link`: the order is schedule revert, change, verify, cancel; a failed verify leaves the timer running.
@@ -93,12 +210,12 @@ Faults on a spare node (never `ctl`):
 - Cloud link (phase 3): `pumba netem --duration 10m --target <cloud IP> delay --time 300 <container>`, against a bridge-network workload container only. On a host-network container (node-exporter, Alloy, the agent) Pumba shapes the host's interface, and with it the agent's SSH. Run the Pumba binary, not its container, so `list_services` does not show the injector.
 - Harbor: the dind lab could carry a link fault (Pumba on `lab-cache`, seen as `lab-api` latency), but tasks added after dataset v1 is tagged break the evaluation plan's freeze rule, so decide before the tag.
 
-## 7. Open questions for Able
+## 8. Open questions for Able
 
 1. Are the router and the switch on the battery? If the router is not, an outage takes the LAN down and the agent on `ctl` loses every node, wifi backup included.
-2. May the agent have a read-only RouterOS API account? Or should RouterOS be upgraded first (the security plan may ask for that anyway)?
+2. Which level should the agent start at, on the router and on the tailnet (section 5)? Should RouterOS be upgraded first (the security plan may ask for that anyway)? After 6.43 the router client needs the other login.
 3. Which tailnet will the cloud VM join, the Marconi headscale or your own? The agent on `ctl` must reach it.
 4. Do you want any network action at all, or should network faults only be detected and handled with the existing actions and the node plan's shift and exclude?
 5. Should network tasks go into the Harbor dataset before v1 is tagged?
 6. Which node is the spare for fault injection?
-7. Should the agent's LLM traffic stay on campus wifi, or go out through the router's WAN like the nodes? The probes measure whichever path is in use.
+7. The agent's LLM traffic now goes out through the router's WAN like the nodes'. Should it keep a second path (campus wifi) for when the router's WAN is down? The probes measure whichever path is in use.
