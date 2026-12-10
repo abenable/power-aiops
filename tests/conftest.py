@@ -107,6 +107,13 @@ def use_fake_llm(monkeypatch, llm):
 
 
 @pytest.fixture(autouse=True)
+def no_real_model(monkeypatch):
+    """Settings load the nearest .env, model key included (from a worktree too, it is agent/.env), so a test
+    that forgets its fake would call the real model. Unless the test sets its own, the model is unreachable."""
+    use_fake_llm(monkeypatch, DeadLLM())
+
+
+@pytest.fixture(autouse=True)
 def tmp_database(tmp_path, monkeypatch):
     """Point the repository, the audit log, the policy, the checkpointer, the goal file, the memory
     files and the runtime's tables at temp files, and keep the tick from starting with the API."""

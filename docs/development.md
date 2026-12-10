@@ -69,6 +69,11 @@ once), `RecordingLLM` (captures what the model was handed), `DeadLLM` (fails),
 `LoopLLM` (never stops calling tools, to drive the budget), `ToolsSeenLLM`
 (records the tool names each model call was offered).
 
+Settings load the nearest `.env`, and from a worktree under `agent/` that is
+the checkout's own, model key included. So an autouse fixture gives every test
+`DeadLLM` unless the test sets its own fake: a test that forgets one gets an
+unreachable model, never the real one.
+
 An autouse fixture points both SQLite paths at `tmp_path`, swaps the
 checkpointer for an `InMemorySaver`, and resets the cached agent so each test
 builds against its own saver and patched tools.

@@ -2,6 +2,7 @@
 the power tools and actions, the [power] policy table and the outage fallback."""
 
 import asyncio
+import json
 import os
 import subprocess
 from dataclasses import replace
@@ -13,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from agent import api, memory, policy, traces
+from agent import api, memory, policy, runtime, traces
 from agent.watchlist import repository as repo
 from agent.bot import fallback
 from agent.config.settings import settings
@@ -628,6 +629,27 @@ def test_a_step_cut_off_mid_run_is_not_run_again_and_the_next_check_goes_on(outa
     sim.counter.used_wh = 32  # 24%: the next step still runs
     _check(sim, seconds=5)
     assert ssh.calls == [("jetson", "low")]
+
+
+def test_the_undos_owed_in_an_old_fallback_json_are_carried_over_once_at_startup(outage, monkeypatch, tmp_path):
+    """Before the graph, the fallback kept its state in data/fallback.json: a deploy mid-outage must not lose an undo."""
+    sim, cluster, ssh = outage
+    cluster.state["pi1/batch"] = "paused"
+    old = {"fired": [fallback._key(STEPS[0]), fallback._key(STEPS[1])],
+           "undo": [{"id": "u1", "action": "restore_load", "args": {"criticality": "sheddable", "containers": ["pi1/batch"]}},
+                    {"id": "u2", "action": "set_node_power_cap", "args": {"node": "jetson", "level": "full"}}]}
+    path = tmp_path / "fallback.json"  # beside the test's agent.db
+    path.write_text(json.dumps(old))
+    use_fake_llm(monkeypatch, QueueLLM([]))
+    asyncio.run(runtime.supervisor.start())
+    assert _owed() == old and not path.exists() and (tmp_path / "fallback.json.migrated").exists()
+    asyncio.run(runtime.supervisor.start())  # the next start finds no file and changes nothing
+    assert _owed() == old
+    sim.supply_on = True
+    _check(sim, seconds=5)
+    _check(sim, seconds=30)  # mains back for the ride-through: undone in reverse
+    assert ssh.calls == [("jetson", "full")] and cluster.calls == ["unpause pi1/batch"]
+    assert _owed() == {"fired": [], "undo": []}
 
 
 def test_an_undo_that_fails_stays_queued_and_is_retried_until_it_works(outage):
