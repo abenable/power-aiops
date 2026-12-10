@@ -366,6 +366,15 @@ def test_unexpected_containers_refuses_an_unknown_node(monkeypatch):
     assert "no node named exactly" in asyncio.run(security.unexpected_containers.ainvoke({"node": "pi9"}))
 
 
+def test_unexpected_containers_checks_the_local_docker_without_nodes(monkeypatch):
+    monkeypatch.setattr(settings, "nodes", "")
+    monkeypatch.setattr(settings, "expected_containers", "*=cadvisor,alloy,lab-*")
+    _fake_docker(monkeypatch)
+    out = asyncio.run(security.unexpected_containers.ainvoke({}))
+    assert out == "- `miner` (miner:1, running): not expected; privileged, host PID namespace, mounts /, mounts the Docker socket"
+    assert "none, NODES is not set" in asyncio.run(security.unexpected_containers.ainvoke({"node": "pi1"}))
+
+
 # --- the LogQL alert rules ---
 
 def test_the_rules_leave_out_known_keys(monkeypatch):

@@ -323,32 +323,27 @@ def risks(info: dict) -> list[str]:
     ]
 
 
-async def _check_node(node: str, target: str, expected: list[str]) -> list[str]:
-    if not docker._docker_available(target):
-        return [f"{node}: Docker could not be reached"]
-    found: list[str] = []
+async def _check_node(node: str, target: str | None, expected: list[str]) -> list[str]:
+    """One Docker host's unexpected containers; ``target`` None is the local DOCKER_HOST (NODES unset)."""
+    label = node or "this host"
+    if (containers := await docker._list(target, True)) is None:
+        return [f"{label}: Docker could not be reached"]
+    found = [docker.container_name(c) for c in containers]
+    odd = [(c, n) for c, n in zip(containers, found, strict=True) if not any(fnmatch.fnmatchcase(n, p) for p in expected)]
     lines: list[str] = []
     try:
-        async with docker._docker_client(target) as client:
-            listed = await client.get("/v1.40/containers/json", params={"all": "true"})
-            listed.raise_for_status()
-            for c in listed.json():
-                name = (c.get("Names") or ["/" + c.get("Id", "")[:12]])[0].lstrip("/")
-                found.append(name)
-                if any(fnmatch.fnmatchcase(name, p) for p in expected):
-                    continue
+        async with docker._docker_client(target) as client:  # one connection for every inspect
+            for c, name in odd:
                 inspected = await client.get(f"/v1.40/containers/{c['Id']}/json")
                 inspected.raise_for_status()
                 flags = risks(inspected.json())
-                lines.append(
-                    f"- `{node}/{name}` ({c.get('Image')}, {c.get('State')}): not expected"
-                    + (f"; {', '.join(flags)}" if flags else "")
-                )
+                shown = f"{node}/{name}" if node else name
+                lines.append(f"- `{shown}` ({c.get('Image')}, {c.get('State')}): not expected" + (f"; {', '.join(flags)}" if flags else ""))
     except (httpx.HTTPError, OSError, TimeoutError):
-        return [f"{node}: Docker could not be reached"]
+        return [f"{label}: Docker could not be reached"]
     if absent := [p for p in expected if not any(ch in p for ch in "*?[") and p not in found]:
-        lines.append(f"- {node}: expected but absent: {', '.join(absent)}")
-    return lines or [f"{node}: nothing unexpected ({len(found)} containers)"]
+        lines.append(f"- {label}: expected but absent: {', '.join(absent)}")
+    return lines or [f"{label}: nothing unexpected ({len(found)} containers)"]
 
 
 @tool
@@ -356,9 +351,10 @@ async def unexpected_containers(node: str = "") -> str:
     """Containers on one node (a name from list_nodes), or on every node if `node` is empty, that are not in the expected list for that node, and whether each is privileged, shares the host's PID namespace, or mounts / or the Docker socket (any of which gives it control of the host). Also names expected containers that are absent."""
     nodes = docker.docker_nodes()
     if node and node not in nodes:
-        return f"(no node named exactly '{node}'; known: {', '.join(nodes)})"
+        return f"(no node named exactly '{node}'; known: {', '.join(nodes) or 'none, NODES is not set'})"
     expected = expected_containers()
-    picked = {n: t for n, t in nodes.items() if not node or n == node}
+    # Without NODES: the one local Docker host, as the other Docker tools see it.
+    picked = {n: t for n, t in nodes.items() if not node or n == node} if nodes else {"": None}
     results = await asyncio.gather(
         *(_check_node(n, t, expected.get("*", []) + expected.get(n, [])) for n, t in picked.items())
     )
