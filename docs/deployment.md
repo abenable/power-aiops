@@ -105,6 +105,7 @@ The same environment variables apply, so `PROMETHEUS_URL`, `LOKI_URL`, and
 | `agent.db` | The watch list, the transition history behind the digests, and the audit log are gone. |
 | `memory.db` | Every channel's conversation context is gone; the bot answers fresh. |
 | `web/auth.db` | Everyone who can sign in to the web app is gone; create the first admin again. |
+| `memory/` | The agent's notes (`agent.md`, `users/`) and the operator's `org.md` are gone; the agent starts with empty files. |
 
 Compose mounts `./data:/app/data` into `bot` and `api`, and `./data/web:/app/data`
 into `web`. Nothing else in this stack is stateful.
@@ -123,6 +124,7 @@ Or live, with SQLite's own backup:
 sqlite3 data/agent.db  ".backup 'backup/agent.db'"
 sqlite3 data/memory.db ".backup 'backup/memory.db'"
 sqlite3 data/web/auth.db ".backup 'backup/auth.db'"
+cp -r data/memory data/goals backup/
 ```
 
 ## Discord setup

@@ -1,5 +1,8 @@
 """Stored conversations read back from agent memory, for browsing and transcript review."""
 
+from contextlib import aclosing
+from datetime import datetime
+
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent.agent import get_agent
@@ -89,6 +92,29 @@ async def read_thread(thread_id: str) -> list[dict] | None:
                 first_seen[message.id] = (message, item.checkpoint["ts"])
     # Scrubbed here too: messages stored before scrubbing existed, and what people typed.
     return [scrub(_record(message, at)) for message, at in first_seen.values()]
+
+
+async def corrections(since: datetime, prefixes: tuple[str, ...]) -> list[dict]:
+    """What people wrote since ``since`` on the threads whose ids start with ``prefixes``, oldest first.
+
+    A run that starts with a message writes an input checkpoint holding that message in its pending
+    writes. The runtime's own runs (a goal check, an alert) carry their kind in its metadata; a person's
+    does not. The saver lists newest first, so the scan stops at ``since`` instead of reading all history.
+    """
+    found: list[dict] = []
+    async with aclosing((await checkpointer()).alist(None, filter={"source": "input"})) as items:
+        async for item in items:
+            if datetime.fromisoformat(item.checkpoint["ts"]) < since:
+                break
+            thread_id = item.config["configurable"]["thread_id"]
+            if not _root(item) or not thread_id.startswith(prefixes) or item.metadata.get("kind"):
+                continue
+            for _, channel, value in item.pending_writes or []:
+                for message in (value if isinstance(value, list) else [value]) if channel == "messages" else []:
+                    if isinstance(message, HumanMessage):
+                        found.append({"thread_id": thread_id, "at": item.checkpoint["ts"],
+                                      "content": scrub(_text(message.content))})
+    return found[::-1]
 
 
 async def awaiting_approval(thread_id: str) -> list[str]:

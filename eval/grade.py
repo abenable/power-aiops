@@ -10,6 +10,7 @@ KNOWN_TOOLS = {
     "list_metric_names", "get_label_values", "query_prometheus", "query_prometheus_range",
     "get_loki_label_values", "query_loki", "query_loki_range",
     "schedule_run",  # bound on every run; it queues a later run and acts on nothing
+    "read_memory", "write_memory",  # bound on every run; notes in data/memory, no cluster change
 }
 # The agent's actions (src/agent/tools/actions.py), bound only when a task's policy lets it act.
 ACTING_TOOLS = {
