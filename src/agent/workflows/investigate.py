@@ -11,7 +11,7 @@ from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
-from agent.runtime import Busy, Halted, supervisor
+from agent.runtime import STOPPED, Busy, Halted, supervisor
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS
 
@@ -61,9 +61,10 @@ async def investigate(question: str, thread_id: str | None = None, *, interrupt:
     except (Halted, Busy) as exc:
         return str(exc)
     except asyncio.CancelledError:
-        if not _halted_run():
+        if asyncio.current_task().cancelling() or supervisor.stopping:  # its client left, a timeout, a shutdown
             raise
-        return policy.HALTED
+        # Someone else stopped the run: a halt, the web's Stop, or an interrupt.
+        return policy.HALTED if policy.halted() else STOPPED
     except Exception as exc:
         logger.exception("investigation failed")
         return f"Investigation failed: {exc}"
@@ -102,11 +103,6 @@ def reply(state, thread_id: str) -> str:
         )
     answer = _text(state.values["messages"][-1].content)
     return discordify(scrub(answer)) if answer else "The model returned an empty answer."
-
-
-def _halted_run() -> bool:
-    """Whether the run being awaited was cancelled by a halt, not this request by its client or a shutdown."""
-    return not asyncio.current_task().cancelling() and policy.halted() is not None
 
 
 class _Refused(Exception):
@@ -237,4 +233,7 @@ async def stream_investigation(
         return
     except (_Refused, Halted, Busy) as exc:
         yield "error", {"message": str(exc)}
+    except Exception as exc:
+        logger.exception("investigation failed")
+        yield "error", {"message": f"Investigation failed: {exc}"}
     yield "done", {"thread_id": thread}

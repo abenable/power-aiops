@@ -29,6 +29,7 @@ from agent.bot.digest import _downtime
 from agent.config.settings import DB_PATH, settings
 from agent.memory import checkpointer, close_memory, thread_config
 from agent.policy import HALTED, audit_log, halted, set_halt
+from agent.scrub import scrub
 from agent.tools import schedule
 from agent.tools.schedule import QUIET_KINDS
 from agent.watchlist.repository import events_since
@@ -128,7 +129,7 @@ def _append(run: Run, event: str, data: dict) -> None:
     with _db() as db:
         db.execute(
             "INSERT INTO run_events (run_id, thread_id, event, data) VALUES (?, ?, ?, ?)",
-            (run.id, run.thread_id, event, json.dumps(data, default=str)),
+            (run.id, run.thread_id, event, json.dumps(scrub(data), default=str)),  # scrubbed, as the audit and transcripts are
         )
 
 
@@ -280,6 +281,7 @@ class Supervisor:
 
         agent = await get_agent(run.tools, approval=run.approval)
         state = await agent.aget_state(run.config)
+        before = state.config["configurable"].get("checkpoint_id")
         payload = _answer_cut_off(state, run.payload)
         relay, events = Relay(state), _Events(run)
         try:
@@ -296,10 +298,12 @@ class Supervisor:
                         await _deliver(agent, run.config, exc)
                         await self._to_parent(run, agent, exc)
                         raise
-                    # Once, from the last checkpoint; the middleware has already retried the model and the reads.
+                    # Once; the middleware has already retried the model and the reads.
                     logger.warning("run on %s raised (%s); retrying it once", run.thread_id, exc)
-                    state = await agent.aget_state(run.config)
-                    payload = None if state.next and not state.interrupts else payload
+                    # Its input was saved if a checkpoint was written: go on from there. Otherwise send it again;
+                    # ``state.next`` alone could be a cut-off run this one replaced.
+                    if (await agent.aget_state(run.config)).config["configurable"].get("checkpoint_id") != before:
+                        payload = None
             for event in await relay.end(agent, run.config):
                 events(*event)
         finally:
@@ -345,11 +349,9 @@ class Supervisor:
         # A halt cancelled them (the process went down before their rows changed): they stay cancelled.
         for run_id, thread_id, tools, approval, kind, priority, actor, parent, message, status in [] if halted() else rows:
             config = _config(thread_id, kind)  # with its kind, so its reply is still delivered
-            if status == "queued":
-                if not message:  # an approval's decision is sent again by the web, not replayed
-                    continue
+            if status == "queued" and message:
                 payload = {"messages": [HumanMessage(content=message)]}
-            else:
+            else:  # in flight, or a queued resume of one; a queued approval decision is sent again by the web
                 if thread_id in resumed:
                     continue
                 state = await agent.aget_state(config)

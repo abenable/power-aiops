@@ -134,11 +134,17 @@ A call the cancel cut off has no result in the checkpoint, so the next run
 first gives it one saying it was cut off and may or may not have run; the
 model never sees a tool call without a result. The same applies after the web's
 Stop and after a halt. Cancelling the future (a caller that stops waiting, as
-`investigate()` does when its own task is cancelled) cancels the run.
+`investigate()` does when its own task is cancelled) cancels the run. When
+a halt, the web's Stop or another client's interrupt stops the run,
+`investigate()` returns the halt sentence or a line saying the run was stopped.
 
-A run that raises is retried once from its last checkpoint, then marked
-failed. The middleware has already retried the model call and the read tools
+A run that raises is retried once, then marked failed. If the first attempt
+wrote a checkpoint, the retry goes on from the last one; if not, it sends the
+run's message again, so it never resumes a cut-off run that the message
+replaced. The middleware has already retried the model call and the read tools
 inside the run, so this catches what escapes them, such as a database error.
+A retry from a checkpoint can run a tool call again whose result was never
+saved, as a resume after a crash can.
 
 ### Runs and their events
 
@@ -152,7 +158,8 @@ Everything a run streams goes to `run_events`: `token` (answer text, gathered
 for a quarter of a second per row rather than a row per token), `tool_call`,
 `tool_result`, `approval_required`, `error`, and a last `done` with the run's
 status. A cancelled run also gets an `error` saying why (stopped, or halted).
-Rows older than a day are deleted. The stream belongs to the thread, not to an
+Event data goes through `scrub()` before it is stored, as the audit and the
+transcripts do. Rows older than a day are deleted. The stream belongs to the thread, not to an
 HTTP response: a web client that disconnects ends its response and the run goes
 on. `GET /threads/{thread_id}/stream` replays a thread's events and follows new
 ones, so the same tab after a reload, or another device, sees the run in flight
@@ -164,7 +171,8 @@ On shutdown the supervisor cancels the runs in flight and leaves their rows
 `running`, sets the queued ones aside as `queued`, and closes the checkpointer.
 On startup it reads those rows. A thread whose last checkpoint still has work
 to do and no interrupt is resumed from that checkpoint, with the same tools and
-approval. A queued question is asked again, after the resumed run on its
+approval. That includes a resume that was still queued when the process
+stopped again. A queued question is asked again, after the resumed run on its
 thread. A thread paused for the operator's approval stays paused until the web
 sends the decision. A run a person stopped is not resumed.
 
