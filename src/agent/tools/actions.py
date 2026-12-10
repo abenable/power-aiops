@@ -8,7 +8,7 @@ match could reach a container the policy was never asked about.
 
 from langchain_core.tools import tool
 
-from agent.tools import docker
+from agent.tools import docker, network
 
 # Every action the agent may take, and whether it can be undone. The policy reads the
 # flag; a reversible action's result says how to undo it.
@@ -19,10 +19,15 @@ ACTIONS = {
     "set_cpu_limit": True,
     "stop_container": False,  # work in progress inside the container is lost
     "start_container": True,
+    # Network actions (tools/network.py), offered only at the access level they need.
+    "router_block_address": True,
+    "router_unblock_address": True,
+    "tailnet_deauthorize_device": True,
+    "tailnet_authorize_device": True,
 }
 
 # Actions a person approves at every call, in every mode above observe, whatever the rules say.
-APPROVAL_ONLY: set[str] = set()
+APPROVAL_ONLY: set[str] = {t.name for t in network.NETWORK_ACTION_TOOLS}
 
 
 async def _exact(container: str) -> dict | None:
@@ -122,5 +127,6 @@ ACTION_TOOLS = [
     set_cpu_limit,
     stop_container,
     start_container,
+    *network.NETWORK_ACTION_TOOLS,
 ]
 assert {t.name for t in ACTION_TOOLS} == set(ACTIONS)

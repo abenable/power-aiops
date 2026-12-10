@@ -22,7 +22,7 @@ from agent.policy import (
     parse_policy,
     set_mode,
 )
-from agent.tools import actions, configured_tools
+from agent.tools import actions, configured_tools, network
 from agent.tools.actions import (
     ACTIONS,
     restart_container,
@@ -54,7 +54,7 @@ EXPECTED = {
 }
 
 
-@pytest.mark.parametrize("action", sorted(ACTIONS))
+@pytest.mark.parametrize("action", sorted(set(ACTIONS) - actions.APPROVAL_ONLY))
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("named", [False, True])
 def test_every_action_in_every_mode_gets_the_stated_verdict(action, mode, named):
@@ -233,7 +233,8 @@ def _audit(thread_id):
 def test_observe_gives_the_agent_no_actions_and_keeps_the_read_only_prompt():
     assert not {t.name for t in configured_tools()} & set(ACTIONS)
     _set_policy('mode = "recommend"')
-    assert set(ACTIONS) <= {t.name for t in configured_tools()}
+    # Every action, except those whose access level is not configured (tools/network.py).
+    assert {a for a in ACTIONS if network.bound(a)} <= {t.name for t in configured_tools()}
     assert "read-only" not in agent_mod.system_prompt(configured_tools())
 
 

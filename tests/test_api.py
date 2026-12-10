@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent import api, policy
+from agent.tools import network
 from agent.watchlist.repository import add_watched_container, record_event
 
 CONTAINERS = [
@@ -152,7 +153,9 @@ def test_audit_is_newest_first_with_parsed_args_and_a_bounded_limit(client):
 def test_tools_mark_whether_each_action_can_be_undone(client):
     policy.POLICY_PATH.write_text('mode = "recommend"')
     found = {t["name"]: t for t in client.get("/tools").json()["tools"]}
-    assert {n: found[n]["reversible"] for n in policy.ACTIONS} == policy.ACTIONS
+    # Every action whose access level is configured (tools/network.py), with its flag.
+    offered = {n: t["reversible"] for n, t in found.items() if "reversible" in t}
+    assert offered == {n: r for n, r in policy.ACTIONS.items() if network.bound(n)}
     assert "reversible" not in found["docker_status"]
 
 
@@ -164,7 +167,7 @@ def test_the_mode_can_be_changed_at_once_and_the_change_is_logged(client):
     raised = client.put("/policy/mode", json={"mode": "recommend"})
     assert raised.status_code == 200 and raised.json() == client.get("/policy").json()
     assert raised.json()["mode"] == "recommend" and raised.json()["rules"][0]["mode"] == "observe"
-    assert set(policy.ACTIONS) <= tools()
+    assert {a for a in policy.ACTIONS if network.bound(a)} <= tools()
     entry = client.get("/audit").json()["entries"][0]
     assert (entry["event"], entry["detail"], entry["thread_id"]) == ("mode", "observe → recommend", "web")
 

@@ -16,6 +16,7 @@ from agent.policy import MODES, audit_log, load_policy, set_mode
 from agent.tools import (
     ACTION_TOOLS,
     DOCKER_TOOLS,
+    NETWORK_TOOLS,
     NODE_TOOLS,
     PROMETHEUS_TOOLS,
     configured_tools,
@@ -188,6 +189,8 @@ async def tools() -> dict:
             return "nodes"
         if tool in ACTION_TOOLS:
             return "actions"
+        if tool in NETWORK_TOOLS:
+            return "network"
         return "docker" if tool in DOCKER_TOOLS else "prometheus" if tool in PROMETHEUS_TOOLS else "loki"
 
     return {
