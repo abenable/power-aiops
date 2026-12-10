@@ -30,9 +30,17 @@ _SHAPES = (
     (re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b"), "[email]"),
 )
 
-# The name runs to the last " <addr> port <n>" on the line, so a name that fakes an address
-# is still hashed whole. A name already hashed is left alone.
-_INVALID_USER = re.compile(r"(?i)(\binvalid user )(?!unknown#[0-9a-f]{6}\b)(.*)( (?:from )?[0-9A-Fa-f.:]+ port \d+)")
+# Text an SSH client chooses and sshd logs: a disconnect reason, a protocol banner. Hashed to the end of the line.
+_CLIENT_TEXT = re.compile(
+    r"(?m)(Received disconnect from [0-9A-Fa-f.:]+ port \d+:\d+: |client sent invalid protocol identifier "
+    r"|Bad protocol version identification )(?!unknown#[0-9a-f]{6}\b)(.*?)( \[preauth\])?$"
+)
+# A username sshd calls invalid (PAM: illegal). It runs to the last " <addr> port <n>" on its
+# line, so a name that fakes an address is still hashed whole, and never past the line's end.
+# A name already hashed is left alone.
+_INVALID_USER = re.compile(
+    r"(?im)(\b(?:invalid|illegal) user )(?!unknown#[0-9a-f]{6}\b)(.*)( (?:from )?[0-9A-Fa-f.:]+ port \d+| from [0-9A-Fa-f.:]+$)"
+)
 
 _SECRET_SUFFIXES = ("token", "key", "password", "secret")
 
@@ -67,4 +75,5 @@ def scrub(value):
         value = value.replace(secret, REDACTED)
     for pattern, replacement in _SHAPES:
         value = pattern.sub(replacement, value)
+    value = _CLIENT_TEXT.sub(lambda m: m[1] + hash_user(m[2]) + (m[3] or ""), value)
     return _INVALID_USER.sub(_hash_invalid, value)

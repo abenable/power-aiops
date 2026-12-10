@@ -26,7 +26,7 @@ from agent.tools import docker, loki
 SSHD_UNIT = "sshd?(@.+)?.service"
 SSHD = f'unit=~"{SSHD_UNIT}"'
 NOT_SSHD = f'unit!~"{SSHD_UNIT}"'
-_FAILED = "Failed |Invalid user |(Connection closed by|Disconnected from) (invalid|authenticating) user "
+_FAILED = "Failed |Invalid user |(Connection closed by|Connection reset by|Disconnected from) (invalid|authenticating) user "
 SSH_LINES = f"|~ `^(Accepted |{_FAILED})`"
 # Privilege lines are matched only from the start of the message, as sudo, useradd, usermod,
 # gpasswd, userdel and pam_unix write them, and never from sshd's unit: anyone who can reach
@@ -50,7 +50,7 @@ _SSHD = (
     re.compile(rf"^Accepted (?P<method>[\w/-]+) for (?P<user>.*) from{_ADDR} ssh2(?:: (?P<keytype>[\w-]+) (?P<fp>{_FINGERPRINT.pattern}))?"),
     re.compile(rf"^Failed (?P<method>[\w/-]+) for (?P<invalid>invalid user )?(?P<user>.*) from{_ADDR} ssh2"),
     re.compile(rf"^(?P<invalid>Invalid) user (?P<user>.*) from{_ADDR}$"),
-    re.compile(rf"^(?:Connection closed by|Disconnected from) (?:(?P<invalid>invalid)|authenticating) user (?P<user>.*){_ADDR} \[preauth\]$"),
+    re.compile(rf"^(?:Connection closed by|Connection reset by|Disconnected from) (?:(?P<invalid>invalid)|authenticating) user (?P<user>.*){_ADDR} \[preauth\]$"),
 )
 _PRIVILEGE = (
     ("sudo", re.compile(r"^\s*(?P<user>\S+) : (?:(?P<problem>[^;=]*?) ; )?(?:TTY=\S+ ; )?PWD=.*? ; USER=(?P<runas>\S+) ;.*?COMMAND=(?P<command>.*)$")),

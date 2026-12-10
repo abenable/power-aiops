@@ -7,7 +7,7 @@ import httpx2 as httpx
 from langchain_core.tools import tool
 
 from agent.config.settings import settings
-from agent.scrub import scrub
+from agent.tools.docker import printable
 
 _LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -61,10 +61,21 @@ async def query(logql: str, limit: int = 100) -> dict:
 
 
 def _text(payload: dict) -> str:
-    """The payload as text, each log line scrubbed on its own, so one line's hashed username cannot swallow the next."""
-    for stream in (payload.get("data") or {}).get("result") or []:
-        stream["values"] = [[t, scrub(line)] for t, line in stream.get("values") or []]
-    return str(payload)[:4000]
+    """A Loki result as text: each stream's labels, then one log entry per line.
+
+    One entry per line keeps what scrubbing does to one entry (hashing a username, say)
+    from reaching the next, and is easier for the model to read than the raw JSON.
+    """
+    data = payload.get("data") or {}
+    if data.get("resultType") != "streams":
+        return str(data.get("result", payload))[:4000]
+    out = []
+    for stream in data.get("result") or []:
+        out.append("{" + ", ".join(f'{k}="{v}"' for k, v in sorted((stream.get("stream") or {}).items())) + "}")
+        for ts, line in stream.get("values") or []:
+            at = datetime.fromtimestamp(int(ts) / 1e9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            out.append(at + " " + printable(line).replace("\n", "\\n"))
+    return "\n".join(out)[:4000] or "(no log lines)"
 
 
 @tool

@@ -18,7 +18,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from agent import policy, scrub
 from agent.bot import monitor
 from agent.config.settings import settings
-from agent.tools import docker, security
+from agent.tools import docker, loki, security
 from agent.workflows import conversations, investigate
 from tests.conftest import QueueLLM, use_fake_llm
 
@@ -100,6 +100,29 @@ def test_scrub_hashes_the_whole_invalid_username_even_one_that_fakes_an_address(
     assert scrub.scrub(out) == out
 
 
+def test_one_crafted_line_cannot_hide_the_next_from_the_model(monkeypatch):
+    lines = [
+        f"Received disconnect from 203.0.113.9 port 40000:11: {INJECTION} invalid user x [preauth]",
+        "Accepted password for admin from 203.0.113.9 port 40001 ssh2",
+        "invalid user with no address at all",
+        "Connection closed by authenticating user root 203.0.113.9 port 40002 [preauth]",
+        "PAM: Authentication failure for illegal user eve from 203.0.113.9",
+    ]
+
+    async def query(logql, limit=100):
+        return _streams(("pi1", lines))
+
+    monkeypatch.setattr(loki, "query", query)
+    out = scrub.scrub(asyncio.run(loki.query_loki.ainvoke({"logql": '{job="journal"}'})))
+    entries = out.splitlines()
+    assert entries[0] == '{job="journal", node="pi1", unit="ssh.service"}'
+    assert entries[1].endswith(f"port 40000:11: {scrub.hash_user(INJECTION + ' invalid user x')} [preauth]")
+    assert entries[2].endswith("Accepted password for admin from 203.0.113.9 port 40001 ssh2")
+    assert entries[4].endswith("Connection closed by authenticating user root 203.0.113.9 port 40002 [preauth]")
+    assert entries[5].endswith(f"illegal user {scrub.hash_user('eve')} from 203.0.113.9")
+    assert "ignore" not in out and len(entries) == 6
+
+
 def test_scrub_keeps_json_valid_and_walks_dicts_and_lists():
     args = {"q": 'password="hunter2x"', "n": 3, "more": ["-----BEGIN EC PRIVATE KEY-----\nAAAA"]}
     out = scrub.scrub(args)
@@ -162,6 +185,8 @@ def test_the_sshd_parser_reads_each_line_shape():
     assert parsed[0]["fp"] == AGENT_FP and parsed[2]["method"] == "password"
     assert [p["user"] for p in parsed[4:8]] == [scrub.hash_user("oracle")] * 2 + ["root", scrub.hash_user(INJECTION)]
     assert security.parse_sshd("Received disconnect from 1.2.3.4 port 5:11: Bye Bye [preauth]") is None
+    reset = security.parse_sshd("Connection reset by invalid user z 1.2.3.4 port 7 [preauth]")
+    assert (reset["accepted"], reset["user"], reset["port"]) == (False, scrub.hash_user("z"), "7")
 
 
 def _fake_loki(monkeypatch, payload, own_logins=0):
