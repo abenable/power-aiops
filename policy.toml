@@ -19,7 +19,10 @@ max_actions_per_incident = 3
 
 # Rules are checked in order; the first match wins. `action` and `target` are shell
 # patterns and default to "*". A target is a container's full name as list_services
-# gives it: `node/container` on a multi-node cluster.
+# gives it (`node/container` on a multi-node cluster); for an action on a whole node,
+# `node:<name>` (a unit on it is `node:<name>/<unit>`); for a class of workloads,
+# `class:<criticality>`; for a tailnet device, `tailnet:<name>`; for an address,
+# `address:<ip>`. A call that names no target is always refused.
 #
 # Actions: restart_container and stop_container (irreversible); pause_container,
 # unpause_container, set_cpu_limit and start_container (reversible).
@@ -60,6 +63,15 @@ mode = "observe"
 
 [[rule]]
 target = "*grafana"
+mode = "observe"
+
+# ctl's host runs the agent, Prometheus and Loki: no action on the node itself.
+[[rule]]
+target = "node:ctl"
+mode = "observe"
+
+[[rule]]
+target = "node:ctl/*"
 mode = "observe"
 
 # Example: with mode = "self-heal" above, let the agent restart the lab's services on

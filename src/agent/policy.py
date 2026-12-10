@@ -23,7 +23,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.config import get_config
 
 from agent.config.settings import DB_PATH, POLICY_PATH
-from agent.tools.actions import ACTIONS
+from agent.tools.actions import ACTIONS, APPROVAL_ONLY
 
 logger = logging.getLogger(__name__)
 
@@ -145,19 +145,39 @@ def decide(policy: Policy, action: str, target: str) -> tuple[str, str, str]:
     """
     if action not in ACTIONS:
         return "refuse", "", f"`{action}` is not one of the actions the agent may take"
+    if not target:
+        # An empty target would match a `*` rule, so a call that names nothing is never run.
+        return "refuse", "", f"`{action}` was called without a container, node or other target"
     reversible = ACTIONS[action]
     mode, named = policy.mode_for(action, target)
     what = f"`{action}` on `{target}` is in {mode} mode"
     if mode == "observe":
         return "refuse", mode, what
+    if action in APPROVAL_ONLY:
+        return "ask", mode, what + ", and a person approves every call of it"
     if mode == "recommend" or not (reversible or (mode == "self-heal" and named)):
         return "ask", mode, what + ("" if reversible else " and cannot be undone")
     return "run", mode, what
 
 
+# What a rule's `target` matches, by the argument an action takes. The prefixes keep a node,
+# a workload class or a tailnet device from matching a container rule of the same name.
+_TARGET_ARGS = (("criticality", "class:"), ("device", "tailnet:"), ("address", "address:"))
+
+
 def _target(call: dict) -> str:
-    # ponytail: every action so far takes `container`; read the node arg once power tools exist
-    return str(call["args"].get("container", ""))
+    """The name the policy checks an action against; empty when the call names none.
+
+    A container's full name (`pi1/lab-api`); else `node:<name>`, or `node:<name>/<unit>`
+    for a unit on it; else `class:<criticality>`, `tailnet:<device>` or `address:<ip>`.
+    """
+    args = call["args"]
+    if args.get("container"):
+        return str(args["container"])
+    if args.get("node"):
+        unit = args.get("unit")
+        return f"node:{args['node']}" + (f"/{unit}" if unit else "")
+    return next((f"{prefix}{args[key]}" for key, prefix in _TARGET_ARGS if args.get(key)), "")
 
 
 def verdict(call: dict) -> tuple[str, str, str]:

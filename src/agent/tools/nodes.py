@@ -66,6 +66,35 @@ async def node_rows(by_node: dict[str, list[dict] | None] | None = None) -> list
     return rows
 
 
+async def run_on_node(node: str, remote: list[str], timeout: float = 30) -> tuple[int, str, str]:
+    """Run a fixed argv on a node's host over SSH: ``(exit code, stdout, stderr)``.
+
+    ``node`` is an exact ``NODES`` name. The node whose target is the local Docker socket
+    (``ctl``, where the agent runs with host networking) is reached at 127.0.0.1.
+    """
+    target = docker.docker_nodes().get(node)
+    if target is None:
+        raise ValueError(f"no node named exactly '{node}'; use a name from list_nodes")
+    if target.startswith("unix://"):
+        user = settings.node_ssh_user
+        target = f"ssh://{user}@127.0.0.1" if user else "ssh://127.0.0.1"
+    elif not target.startswith("ssh://"):
+        raise ValueError(f"node '{node}' is not reached over SSH ({target})")
+    proc = await asyncio.create_subprocess_exec(
+        *docker.ssh_command(target, remote),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise
+    return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+
+
 def is_down(row: dict) -> bool:
     """Down when Prometheus can't scrape node-exporter, or, without Prometheus, Docker can't be reached."""
     if row.get("up") is not None:

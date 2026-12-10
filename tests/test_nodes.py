@@ -46,6 +46,27 @@ def test_ssh_command_reaches_docker_through_dial_stdio(monkeypatch):
     assert argv[-4:] == ["admin@pi1", "docker", "system", "dial-stdio"]
 
 
+def test_ssh_command_quotes_a_fixed_remote_argv():
+    argv = docker.ssh_command("ssh://admin@pi1", ["journalctl", "-u", "a b;id"])
+    assert argv[-2:] == ["admin@pi1", "journalctl -u 'a b;id'"]
+
+
+def test_run_on_node_reaches_ctl_over_loopback_and_refuses_unknown_names(cluster, monkeypatch):
+    seen, real_exec = [], asyncio.create_subprocess_exec
+
+    async def fake_exec(*argv, **kw):
+        seen.append(argv)
+        return await real_exec(sys.executable, "-c", "print('ok')", **kw)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    assert asyncio.run(nodes.run_on_node("ctl", ["uptime"])) == (0, "ok\n", "")
+    assert seen[-1][-2:] == ("admin@127.0.0.1", "uptime")
+    asyncio.run(nodes.run_on_node("pi1", ["uptime"]))
+    assert seen[-1][-2:] == ("admin@192.168.88.11", "uptime")
+    with pytest.raises(ValueError, match="no node named exactly"):
+        asyncio.run(nodes.run_on_node("pi", ["uptime"]))
+
+
 def test_command_transport_speaks_http_over_a_pipe():
     async def run(argv):
         async with httpx.AsyncClient(base_url="http://docker", transport=docker.command_transport(argv)) as client:

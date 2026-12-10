@@ -97,6 +97,39 @@ def test_the_shipped_policy_is_observe_only_and_protects_the_agent():
     for target in ("bot", "ctl/api", "pi1/web", "ctl/prometheus", "loki", "ctl/grafana"):
         assert decide(raised, "pause_container", target)[0] == "refuse", target
     assert decide(raised, "pause_container", "ctl/lab-api")[0] == "run"  # only the agent's own api
+    for target in ("node:ctl", "node:ctl/docker.service"):
+        assert decide(raised, "pause_container", target)[0] == "refuse", target
+    assert decide(raised, "pause_container", "node:pi1")[0] == "run"
+
+
+@pytest.mark.parametrize(
+    ("args", "target"),
+    [
+        ({"container": "pi1/lab-api"}, "pi1/lab-api"),
+        ({"node": "pi1"}, "node:pi1"),
+        ({"node": "pi1", "unit": "chrony.service"}, "node:pi1/chrony.service"),
+        ({"node": "pi1", "address": "192.168.88.50"}, "node:pi1"),  # the node, not what is done on it
+        ({"criticality": "sheddable"}, "class:sheddable"),
+        ({"device": "laptop"}, "tailnet:laptop"),
+        ({"address": "192.168.88.50", "minutes": 60}, "address:192.168.88.50"),
+        ({"cpus": 1}, ""),
+    ],
+)
+def test_each_kind_of_target_gets_its_own_name(args, target):
+    assert policy._target({"name": "x", "id": "1", "args": args}) == target
+
+
+def test_a_call_without_a_target_is_refused_even_under_a_catch_all_rule():
+    everything = Policy("self-heal", 3, (Rule("*", "*", "self-heal"),))
+    assert decide(everything, "pause_container", "")[0] == "refuse"
+
+
+def test_an_approval_only_action_asks_in_every_mode_above_observe(monkeypatch):
+    monkeypatch.setattr(policy, "APPROVAL_ONLY", {"pause_container"})
+    named = (Rule("pause_container", "*", "self-heal"),)
+    assert decide(Policy("observe", 3, named), "pause_container", "pi1/x")[0] == "refuse"
+    for mode in ("recommend", "confirm", "self-heal"):
+        assert decide(Policy(mode, 3, named), "pause_container", "pi1/x")[0] == "ask", mode
 
 
 @pytest.mark.parametrize("text", [

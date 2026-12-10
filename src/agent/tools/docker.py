@@ -7,6 +7,7 @@ With ``NODES`` set, every node has its own Docker endpoint, containers carry a
 import asyncio
 import os
 import re
+import shlex
 from urllib.parse import urlparse
 
 import httpcore2
@@ -37,8 +38,12 @@ def docker_nodes() -> dict[str, str]:
     return out
 
 
-def ssh_command(target: str) -> list[str]:
-    """The ssh argv that bridges stdin/stdout to the Docker daemon on ``target`` (ssh://[user@]host[:port])."""
+def ssh_command(target: str, remote: list[str] | None = None) -> list[str]:
+    """The ssh argv that runs ``remote`` on ``target`` (ssh://[user@]host[:port]).
+
+    By default it bridges stdin/stdout to the host's Docker daemon. ``remote`` is a fixed
+    argv, quoted here, because ssh hands the command to the remote shell as one string.
+    """
     parsed = urlparse(target)
     host = f"{parsed.username}@{parsed.hostname}" if parsed.username else parsed.hostname
     argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new"]
@@ -48,6 +53,8 @@ def ssh_command(target: str) -> list[str]:
         # Keep known_hosts beside the key, so a container's mounted key dir persists it.
         known = os.path.join(os.path.dirname(key), "known_hosts")
         argv += ["-i", key, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={known}"]
+    if remote is not None:
+        return [*argv, host, shlex.join(remote)]
     # `docker system dial-stdio` is how the Docker CLI itself talks to ssh:// hosts.
     return [*argv, host, "docker", "system", "dial-stdio"]
 

@@ -21,6 +21,9 @@ ACTIONS = {
     "start_container": True,
 }
 
+# Actions a person approves at every call, in every mode above observe, whatever the rules say.
+APPROVAL_ONLY: set[str] = set()
+
 
 async def _exact(container: str) -> dict | None:
     containers = await docker.list_containers(all_containers=True)
