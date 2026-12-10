@@ -26,6 +26,9 @@ max_actions_per_incident = 3
 #
 # Actions: restart_container and stop_container (irreversible); pause_container,
 # unpause_container, set_cpu_limit and start_container (reversible).
+# Network actions, offered only at their access level, always ask a person whatever the
+# rules say: router_block_address and router_unblock_address (target `address:<ip>`),
+# tailnet_deauthorize_device and tailnet_authorize_device (target `tailnet:<device>`).
 
 # Never act on the agent itself (its containers bot, api and web, bare on one node and
 # node/name on a cluster) or on the monitoring it depends on.

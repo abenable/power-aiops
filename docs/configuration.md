@@ -63,9 +63,26 @@ through the environment; see [architecture.md](architecture.md#the-model).
 |---|---|---|
 | `DOCKER_MONITOR` | `false` | Poll containers and alert when one stops. |
 | `DOCKER_NAME_FILTER` | blank | Only track containers whose name contains this. Blank tracks every container. The watch list is added on top either way. |
-| `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. |
+| `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. `llm=https://llm.marconilab.org/health/liveliness` checks the model endpoint without a key. |
 | `MONITOR_INTERVAL_SECONDS` | `60` | Poll interval. Floored at 10s. |
-| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules evaluated each cycle. A rule fires when its query returns any series. Only the first `=` separates the name, so `up == 0` works. |
+| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules evaluated each cycle. A rule fires when its query returns any series. Only the first `=` separates the name, so `up == 0` works. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
+
+## Network tools
+
+The router and tailnet tools are offered only at the access level the agent's credential grants; see [tool-plans/network.md](tool-plans/network.md#5-access-levels-to-the-router-and-the-tailnet) for what each level can do and how to create the credentials. An unknown level counts as `off`. `network_status` and `interface_status` need `PROMETHEUS_URL`; `path_check` needs `NODES`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ROUTER_ACCESS` | `off` | `read` adds `router_view`; `write` also adds `router_block_address` and `router_unblock_address`. Needs the three settings below. |
+| `ROUTER_HOST` | blank | The MikroTik's address (`192.168.88.1`). Also the `router` target of `path_check`. |
+| `ROUTER_USER` | blank | The agent's RouterOS user. |
+| `ROUTER_PASSWORD` | blank | Its password (ASCII only). Never logged or shown to the model. |
+| `PROTECTED_ADDRESSES` | blank | Comma-separated addresses `router_block_address` never blocks, besides the router, every node's cable and wifi address and the agent's own. |
+| `TAILNET_ACCESS` | `off` | `local` adds `tailnet_status` (needs `NODES`); `read` adds `tailnet_devices`; `write` also adds `tailnet_deauthorize_device` and `tailnet_authorize_device`. `read` and `write` need the OAuth client below. |
+| `TAILSCALE_TAILNET` | `-` | The tailnet's ID for the Tailscale API. `-` is the OAuth client's own tailnet. |
+| `TAILSCALE_CLIENT_ID` | blank | Tailscale OAuth client ID. |
+| `TAILSCALE_CLIENT_SECRET` | blank | Its secret. Never logged or shown to the model. |
+| `TAILNET_PROTECTED` | `ctl` | Comma-separated device names the tailnet actions never touch, besides the host the agent runs on. |
 
 Rules for the testbed's node health, one per line here but joined with commas in
 `.env`. A rule must not contain a comma itself, because the setting is split on
