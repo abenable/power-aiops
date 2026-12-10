@@ -133,6 +133,8 @@ def test_policy_shows_the_rules_in_force_and_which_actions_can_be_undone(client)
         "mode": "confirm",
         "max_actions_per_incident": 3,
         "rules": [{"action": "*", "target": "bot", "mode": "observe"}],
+        "ride_through_sec": 30,
+        "fallback": [],
         "actions": policy.ACTIONS,
     }
 

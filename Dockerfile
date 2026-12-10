@@ -13,6 +13,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
 RUN uv sync --frozen --no-dev
+# The power service (`python -m power.service`), run from /app.
+COPY power ./power
 
 ENTRYPOINT ["uv", "run"]
 CMD ["python", "-m", "agent", "bot"]

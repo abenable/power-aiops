@@ -13,16 +13,19 @@ import { awaitingApproval } from '@/lib/audit'
 import { formatDate } from '@/lib/format'
 import { MODE_INFO } from '@/lib/policy'
 import type { ClusterStatus } from '@/server/functions'
-import { getStatus, listAudit, listEvents } from '@/server/functions'
+import { getPower, getStatus, listAudit, listEvents } from '@/server/functions'
 
 export const Route = createFileRoute('/')({
-  // The audit log and events are local reads; /status probes every endpoint and node, so it streams in.
+  // The audit log and events are local reads; /status probes every endpoint and node and
+  // /power asks the power service, so both stream in.
   loader: async () => {
     const [audit, events] = await Promise.all([
       listAudit({ data: { limit: 200 } }).catch(() => null),
       listEvents({ data: { hours: 24 } }).catch(() => null),
     ])
-    return { audit, events, status: getStatus().catch(() => null) }
+    const status = getStatus().catch(() => null)
+    const power = Promise.all([status, getPower().catch(() => null)])
+    return { audit, events, power, status }
   },
   head: () => ({ meta: [{ title: 'Overview · Power-Aware AIOps Agent' }] }),
   component: Overview,
@@ -111,7 +114,7 @@ function HealthCard({ status }: { status: Promise<ClusterStatus | null> }) {
 }
 
 function Overview() {
-  const { audit, events, status } = Route.useLoaderData()
+  const { audit, events, power, status } = Route.useLoaderData()
   const router = useRouter()
   const waiting = audit && awaitingApproval(audit)
   return (
@@ -237,8 +240,8 @@ function Overview() {
               )}
             </CardContent>
           </Card>
-          <Await promise={status} fallback={<Skeleton className="h-48 w-full rounded-xl" />}>
-            {(s) => <PowerCard nodes={s?.nodes ?? []} />}
+          <Await promise={power} fallback={<Skeleton className="h-48 w-full rounded-xl" />}>
+            {([s, p]) => <PowerCard nodes={s?.nodes ?? []} power={p} />}
           </Await>
         </div>
       </div>

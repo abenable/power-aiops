@@ -6,16 +6,19 @@ import { PowerCard } from '@/components/power-card'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
-import { listNodes } from '@/server/functions'
+import { getPower, listNodes } from '@/server/functions'
 
 export const Route = createFileRoute('/nodes')({
-  loader: () => listNodes(),
+  loader: async () => {
+    const [nodes, power] = await Promise.all([listNodes(), getPower().catch(() => null)])
+    return { nodes, power }
+  },
   head: () => ({ meta: [{ title: 'Nodes · Power-Aware AIOps Agent' }] }),
   component: Nodes,
 })
 
 function Nodes() {
-  const nodes = Route.useLoaderData()
+  const { nodes, power } = Route.useLoaderData()
   const router = useRouter()
   const down = nodes.filter((n) => n.down).length
   return (
@@ -55,7 +58,7 @@ function Nodes() {
             </EmptyHeader>
           </Empty>
         )}
-        <PowerCard nodes={nodes} />
+        <PowerCard nodes={nodes} power={power} />
       </div>
     </div>
   )

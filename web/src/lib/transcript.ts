@@ -29,7 +29,7 @@ export type TranscriptMessage = {
 export type AgentTool = {
   name: string
   description: string
-  backend: 'docker' | 'nodes' | 'prometheus' | 'loki' | 'actions'
+  backend: 'docker' | 'nodes' | 'prometheus' | 'loki' | 'actions' | 'power'
   reversible?: boolean
 }
 

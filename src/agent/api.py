@@ -18,12 +18,14 @@ from agent.tools import (
     DOCKER_TOOLS,
     NETWORK_TOOLS,
     NODE_TOOLS,
+    POWER_TOOLS,
     PROMETHEUS_TOOLS,
     configured_tools,
     docker,
     nodes,
 )
 from agent.tools.actions import ACTIONS
+from agent.tools.power import power_json
 from agent.watchlist.repository import (
     add_watched_container,
     events_since,
@@ -164,6 +166,20 @@ async def list_nodes() -> dict:
     return {"count": len(found), "nodes": found}
 
 
+@app.get("/power", dependencies=guarded, tags=["inventory"])
+async def power() -> dict:
+    """The power service's ``/state`` (mains, battery, time left), so the web talks only to this API.
+
+    ``configured`` is false when ``POWER_URL`` is unset; 503 when the service does not answer.
+    """
+    if not settings.power_url:
+        return {"configured": False}
+    try:
+        return {"configured": True, **await power_json("/state")}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"the power service did not answer: {exc}") from exc
+
+
 @app.get("/events", dependencies=guarded, tags=["inventory"])
 async def events(hours: int = 24) -> dict:
     """Recorded up/down transitions within the last `hours`."""
@@ -191,6 +207,8 @@ async def tools() -> dict:
             return "actions"
         if tool in NETWORK_TOOLS:
             return "network"
+        if tool in POWER_TOOLS:
+            return "power"
         return "docker" if tool in DOCKER_TOOLS else "prometheus" if tool in PROMETHEUS_TOOLS else "loki"
 
     return {

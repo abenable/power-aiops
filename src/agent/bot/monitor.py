@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 
 import httpx2 as httpx
 from discord.ext import tasks
@@ -18,6 +19,9 @@ _endpoint_state: dict[str, bool] = {}
 _node_state: dict[str, bool] = {}
 _rule_state: dict[str, bool] = {}
 _log_rule_state: dict[str, bool] = {}
+RULE_INTERVAL_SECONDS = 5  # PromQL rules and the power fallback, apart from the poll above
+INCIDENT_COOLDOWN_SECONDS = 600  # a rule flapping on the 5 s loop opens one investigation, not one per flap
+_incident_at: dict[str, float] = {}
 # ponytail: strong refs so the loop's own tasks are not garbage collected mid-run
 _incident_tasks: set[asyncio.Task] = set()
 
@@ -304,6 +308,11 @@ def _spawn_incident(bot, name: str, promql: str) -> None:
     """
     if not settings.discord_incident_channel_id:
         return
+    now = time.monotonic()
+    if now - _incident_at.get(name, -INCIDENT_COOLDOWN_SECONDS) < INCIDENT_COOLDOWN_SECONDS:
+        logger.info("alert rule %s: investigated less than %d s ago, not again", name, INCIDENT_COOLDOWN_SECONDS)
+        return
+    _incident_at[name] = now
     task = asyncio.create_task(_open_incident(bot, name, promql))
     _incident_tasks.add(task)
     task.add_done_callback(_incident_tasks.discard)
@@ -336,8 +345,7 @@ def start_monitor(bot):
         await _poll_nodes(bot)
         await _poll_containers(bot)
         await _poll_endpoints(bot)
-        await _poll_alert_rules(bot)
-        await _poll_log_rules(bot)
+        await _poll_log_rules(bot)  # LogQL rules count over their own windows: the 60 s poll is enough
         logger.debug(
             "poll done: %d container(s), %d endpoint(s)",
             len(_container_state),
@@ -345,3 +353,20 @@ def start_monitor(bot):
         )
 
     _poll.start()
+
+    # The PromQL rules get their own fast loop: at the 60 s poll, the time to notice an
+    # outage (power plan, task 1) would be mostly polling delay.
+    @tasks.loop(seconds=RULE_INTERVAL_SECONDS)
+    async def _rules():
+        await _poll_alert_rules(bot)
+
+    _rules.start()
+
+    if settings.power_url:
+        from agent.bot import fallback
+
+        @tasks.loop(seconds=RULE_INTERVAL_SECONDS)
+        async def _power():
+            await fallback.tick()
+
+        _power.start()

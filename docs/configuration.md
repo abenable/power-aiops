@@ -42,7 +42,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
 | `RANGE_MAX_HOURS` | `6` | Hard cap on the window of any range query. |
-| `POLICY_FILE` | `policy.toml` | The operating policy: which actions may run, on which containers, in which autonomy mode. Relative paths resolve against the repo root. Missing or invalid means observe, and no action runs. See [architecture.md](architecture.md#actions-and-the-operating-policy). |
+| `POLICY_FILE` | `policy.toml` | The operating policy: which actions may run, on which containers, in which autonomy mode, and the outage fallback (`[power]`). Relative paths resolve against the repo root. Missing or invalid means observe, and no action runs. See [architecture.md](architecture.md#actions-and-the-operating-policy). |
 
 ## Data sources
 
@@ -68,7 +68,21 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `DOCKER_NAME_FILTER` | blank | Only track containers whose name contains this. Blank tracks every container. The watch list is added on top either way. |
 | `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. `llm=https://llm.marconilab.org/health/liveliness` checks the model endpoint without a key. |
 | `MONITOR_INTERVAL_SECONDS` | `60` | Poll interval. Floored at 10s. |
-| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules evaluated each cycle. A rule fires when its query returns any series. Only the first `=` separates the name, so `up == 0` works. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
+| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules, evaluated every 5 s in their own loop, apart from the poll above. A rule fires when its query returns any series. A rule opens at most one investigation every 10 minutes, however often it flaps. Only the first `=` separates the name, so `up == 0` works. A rule can't contain a comma. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
+
+Rules for the testbed's node health, one per line here but joined with commas in
+`.env`. A rule must not contain a comma itself, because the setting is split on
+them, so each uses a single label matcher and no `by (a, b)`:
+
+```
+node_disk_full=100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 90
+node_root_readonly=node_filesystem_readonly{mountpoint="/"} == 1
+node_clock_unsynced=node_timex_sync_status == 0
+node_oom_kill=increase(node_vmstat_oom_kill[1h]) > 0
+```
+
+`node_clock_unsynced` also fires for the minute or so after a Pi boots, before
+chrony has a source.
 
 ## Network tools
 
@@ -87,19 +101,38 @@ The router and tailnet tools are offered only at the access level the agent's cr
 | `TAILSCALE_CLIENT_SECRET` | blank | Its secret. Never logged or shown to the model. |
 | `TAILNET_PROTECTED` | `ctl` | Device names, separated by commas or spaces, that the tailnet actions never touch, besides the host the agent runs on. Compared in lower case on the first label, so an FQDN works too. |
 
-Rules for the testbed's node health, one per line here but joined with commas in
-`.env`. A rule must not contain a comma itself, because the setting is split on
-them, so each uses a single label matcher and no `by (a, b)`:
+## Power
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `POWER_URL` | blank | The power service ([power/README.md](../power/README.md)), e.g. `http://127.0.0.1:9300` on `ctl`. Set, it turns on `get_power_state` and `estimate_runtime`, the web's mains and battery panel, and the outage fallback in `policy.toml`'s `[power]` table. Blank leaves all three off. |
+
+The power service has its own settings (`POWER_HOST`, `POWER_PORT`, `POWER_TOKEN`,
+`POWER_DATA_DIR`, `POWER_CONFIG`), listed in its README. Keep `POWER_TOKEN` in `power.env`,
+not `.env`: `bot` and `api` read `.env`, and the agent must not hold the token that switches
+the supply and relays.
+
+Set `COMPOSE_PROFILES=power` in `ctl`'s `.env` so the auto-deploy's
+`docker compose up -d --build` also builds and restarts the power service.
+
+The power plan's alert rules, for a Prometheus that scrapes the power service (one line in
+`.env`, shown wrapped):
 
 ```
-node_disk_full=100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 90
-node_root_readonly=node_filesystem_readonly{mountpoint="/"} == 1
-node_clock_unsynced=node_timex_sync_status == 0
-node_oom_kill=increase(node_vmstat_oom_kill[1h]) > 0
+PROMETHEUS_ALERT_RULES=mains_off=power_mains_up == 0,
+  mains_off_sustained=max_over_time(power_mains_up[30s]) == 0,
+  brownout=power_supply_volts_min < 11.5 > 0,
+  battery_low=power_battery_soc_ratio < 0.4,
+  cut_soon=(power_shedding_next_start_timestamp_seconds - time()) < 1800 > 0,
+  case_hot=power_node_temp_celsius > 70
 ```
 
-`node_clock_unsynced` also fires for the minute or so after a Pi boots, before
-chrony has a source.
+`case_hot` stays silent until the power board's DS18B20s are wired.
+
+The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while mains is off and the
+model can't be reached. It does only what the policy lets run without a person: listing a step
+doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. Its state is
+kept in `data/fallback.json`, beside the database.
 
 ## Scheduled digests and status
 

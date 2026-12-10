@@ -416,7 +416,7 @@ function ApprovalDialog({ pending, onApprove, kind }: { pending: Array<DynamicTo
   )
 }
 
-const BACKENDS = { docker: 'Docker', nodes: 'Nodes', prometheus: 'Prometheus', loki: 'Loki', actions: 'Actions' } as const
+const BACKENDS = { docker: 'Docker', nodes: 'Nodes', prometheus: 'Prometheus', loki: 'Loki', power: 'Power', actions: 'Actions' } as const
 // The tools turned off, not on: a tool the API offers later, like the actions when the mode is raised, starts on.
 const TOOLS_OFF_KEY = 'power-aiops.tools-off'
 

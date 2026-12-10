@@ -1,21 +1,27 @@
 name: lab
 # The app images build on the daemon's own network: containers nested in dind
 # fall back to public DNS (8.8.8.8), which some networks block, and pip needs it.
+# power-aiops.criticality says what shed_load may pause on battery: sheddable work can
+# stop at any time with nothing lost, deferrable work holds jobs in progress, and critical
+# (or no label) is never shed. cAdvisor stays critical: the planned lab-power sim reads it.
 services:
   api:
     build: {context: ./labapp, network: host}
     container_name: lab-api
+    labels: {power-aiops.criticality: critical}
     environment: {APP_NAME: api, APP_VERSION: "2.4.1", DEPENDS_ON: "cache:6379"}
     depends_on: {cache: {condition: service_healthy}}
     restart: unless-stopped
   worker:
     build: {context: ./labapp, network: host}
     container_name: lab-worker
+    labels: {power-aiops.criticality: deferrable}
     environment: {APP_NAME: worker, APP_VERSION: "1.9.0"}
     restart: unless-stopped
   cache:
     image: redis:7-alpine
     container_name: lab-cache
+    labels: {power-aiops.criticality: critical}
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 1s
@@ -24,6 +30,7 @@ services:
   prometheus:
     build: ./prometheus
     container_name: lab-prometheus
+    labels: {power-aiops.criticality: critical}
     ports: ["9090:9090"]
     restart: unless-stopped
   loki:
@@ -31,16 +38,19 @@ services:
     # which agents scanning the lab for errors report as a Loki fault. Fixed by 3.5.8.
     image: grafana/loki:3.5.8
     container_name: lab-loki
+    labels: {power-aiops.criticality: critical}
     ports: ["3100:3100"]
     restart: unless-stopped
   alloy:
     build: ./alloy
     container_name: lab-alloy
+    labels: {power-aiops.criticality: sheddable}
     volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
     restart: unless-stopped
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:v0.52.1
     container_name: lab-cadvisor
+    labels: {power-aiops.criticality: critical}
     privileged: true
     volumes:
       - /:/rootfs:ro
