@@ -54,7 +54,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `LOKI_TOKEN` | blank | Same, for Loki. |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Set `tcp://host:2375` for a remote daemon. Ignored when `NODES` is set. |
 | `NODES` | blank | One `name=target` pair per machine, space- or comma-separated, in the same form as the testbed's `hosts.env`. A target is a Docker URL (`unix://`, `tcp://`, `ssh://user@host`) or a bare host, reached as `ssh://NODE_SSH_USER@host`. Set, it turns on the node tools and node alerts, and container names become `node/container`. Blank: one Docker host, unqualified names. |
-| `NODE_SSH_USER` | blank | SSH user for bare-host targets in `NODES`. |
+| `NODE_SSH_USER` | blank | SSH user for bare-host targets in `NODES`, and for the host reads (`node_inspect`, `node_journal`, `read_node_file`). Those reach a `unix://` node such as `ctl` at `127.0.0.1`, which works because the agent's containers use host networking. |
 | `NODE_SSH_KEY` | blank | Private key for those SSH connections. `known_hosts` is kept beside it, and new hosts are accepted on first contact. Blank uses ssh's own defaults (`~/.ssh`). |
 
 ## Monitoring
@@ -66,6 +66,20 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. |
 | `MONITOR_INTERVAL_SECONDS` | `60` | Poll interval. Floored at 10s. |
 | `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules evaluated each cycle. A rule fires when its query returns any series. Only the first `=` separates the name, so `up == 0` works. |
+
+Rules for the testbed's node health, one per line here but joined with commas in
+`.env`. A rule must not contain a comma itself, because the setting is split on
+them, so each uses a single label matcher and no `by (a, b)`:
+
+```
+node_disk_full=100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 90
+node_root_readonly=node_filesystem_readonly{mountpoint="/"} == 1
+node_clock_unsynced=node_timex_sync_status == 0
+node_oom_kill=increase(node_vmstat_oom_kill[1h]) > 0
+```
+
+`node_clock_unsynced` also fires for the minute or so after a Pi boots, before
+chrony has a source.
 
 ## Scheduled digests and status
 
