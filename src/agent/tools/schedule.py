@@ -6,7 +6,7 @@ run now. None of these tools is an action, so observe mode keeps them, and none 
 """
 
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 
 from langchain_core.messages import HumanMessage
@@ -32,8 +32,11 @@ def _db():
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schedules (id INTEGER PRIMARY KEY, next_at TEXT NOT NULL, every_minutes INTEGER, "
             "thread_id TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, "
-            "enabled INTEGER NOT NULL DEFAULT 1, actor TEXT NOT NULL DEFAULT '')"
+            "enabled INTEGER NOT NULL DEFAULT 1, actor TEXT NOT NULL DEFAULT '', surface TEXT NOT NULL DEFAULT '')"
         )
+        if "surface" not in {row[1] for row in conn.execute("PRAGMA table_info(schedules)")}:
+            with suppress(sqlite3.OperationalError):  # a table from before schedules kept where they were made
+                conn.execute("ALTER TABLE schedules ADD COLUMN surface TEXT NOT NULL DEFAULT ''")
         with conn:
             yield conn
     finally:
@@ -88,6 +91,7 @@ async def schedule_run(
     Delete: give `schedule_id` and `delete=true`.
     The follow-up's reply is posted where this conversation lives. Nothing runs now; returns the schedule id.
     """
+    # The row keeps who asked and where; the run itself acts as the service (``runtime._fire``).
     configurable = config.get("configurable", {})
     thread = str(configurable.get("thread_id", ""))
     now = datetime.now(UTC)
@@ -100,9 +104,10 @@ async def schedule_run(
             if not (message.strip() and in_minutes):
                 return "A new schedule needs `message` and `in_minutes`."
             cursor = db.execute(
-                "INSERT INTO schedules (next_at, every_minutes, thread_id, message, kind, actor) VALUES (?, ?, ?, ?, 'agent', ?)",
+                "INSERT INTO schedules (next_at, every_minutes, thread_id, message, kind, actor, surface) "
+                "VALUES (?, ?, ?, ?, 'agent', ?, ?)",
                 (_at(now + timedelta(minutes=in_minutes)), every_minutes or None, thread, message.strip(),
-                 str(configurable.get("actor", ""))),
+                 str(configurable.get("actor", "")), str(configurable.get("surface", ""))),
             )
             schedule_id = cursor.lastrowid
         else:
@@ -161,9 +166,11 @@ async def delegate(config: RunnableConfig, task: str) -> str:
                           (len(prefix), prefix)).fetchone()
     child = f"{prefix}{n + 1}"
     message = f"Background task handed over from the conversation `{parent}`:\n\n{task.strip()}\n\nInvestigate it and answer."
+    # As the same person and on the same surface: a run from a shared channel cannot delegate its way to more tools.
+    config = thread_config(child, actor=configurable.get("actor", "local"), surface=configurable.get("surface", "api"))
     try:
-        supervisor.submit({"messages": [HumanMessage(content=message)]}, thread_config(child), priority="background",
-                          actor=str(configurable.get("actor", "")), parent=configurable.get("run_id"))
+        supervisor.submit({"messages": [HumanMessage(content=message)]}, config, priority="background",
+                          parent=configurable.get("run_id"))
     except (Halted, Busy) as exc:
         return f"Nothing was delegated: {exc}"
     return f"Started the background run `{child}`. Its answer will come back here when it finishes; do not wait for it."

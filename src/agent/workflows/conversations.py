@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from agent.agent import get_agent
 from agent.bot.fallback import THREAD as FALLBACK_THREAD
 from agent.memory import checkpointer, thread_config
+from agent.runtime import _db as _runs
 from agent.scrub import scrub
 from agent.workflows.investigate import _awaiting, _text
 
@@ -31,8 +32,20 @@ def _root(item) -> bool:
     return item.config["configurable"].get("checkpoint_ns", "") == ""
 
 
-async def list_threads() -> list[dict]:
-    """Every stored conversation, most recently active first."""
+def admin_only(thread_ids) -> set[str]:
+    """The threads among ``thread_ids`` that only a web admin may read: a Discord DM (any run on it came from
+    one, a delegated run of one included), and a Discord thread no run has recorded as a shared channel, such
+    as one from before runs carried a surface. There is no link from a Discord id to a web user, so it is
+    admins rather than the same person."""
+    with _runs() as db:
+        rows = db.execute("SELECT DISTINCT thread_id, surface FROM runs WHERE surface LIKE 'discord-%'").fetchall()
+    dms = {t for t, surface in rows if surface == "discord-dm"}
+    channels = {t for t, surface in rows if surface == "discord-channel"}
+    return {t for t in thread_ids if t in dms or (t.isdigit() and t not in channels)}
+
+
+async def list_threads(*, include_dm: bool = False) -> list[dict]:
+    """Every stored conversation, most recently active first; Discord DMs only with ``include_dm`` (``admin_only``)."""
     # ponytail: deserializes every checkpoint; move to SQL paging once history is large
     threads: dict[str, dict] = {}
     async for item in (await checkpointer()).alist(None):
@@ -52,7 +65,8 @@ async def list_threads() -> list[dict]:
             "turns": sum(isinstance(m, HumanMessage) and not _is_summary(m) for m in messages),
             "messages": len(messages),
         }
-    return sorted(threads.values(), key=lambda t: t["updated_at"], reverse=True)
+    hidden = set() if include_dm else admin_only(threads)
+    return sorted((t for t in threads.values() if t["thread_id"] not in hidden), key=lambda t: t["updated_at"], reverse=True)
 
 
 def _record(message, at: str | None) -> dict:
@@ -119,5 +133,5 @@ async def corrections(since: datetime, prefixes: tuple[str, ...]) -> list[dict]:
 
 async def awaiting_approval(thread_id: str) -> list[str]:
     """Ids of the tool calls a paused run in this thread is holding for a decision."""
-    agent = await get_agent(approval=True)
+    agent = await get_agent()
     return [c["id"] for c in _awaiting(await agent.aget_state(thread_config(thread_id)))]

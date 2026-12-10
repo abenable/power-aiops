@@ -17,7 +17,7 @@ export const Route = createFileRoute('/c/$threadId')({
     }
   },
   loader: async ({ params }) => {
-    // No tool list means an API too old to ask before running tools; the chat refuses to send (null).
+    // The tool list only labels each call a read or an action; null when the API does not answer.
     const [thread, tools] = await Promise.all([
       getThread({ data: { threadId: params.threadId } }),
       listTools().catch(() => null),

@@ -488,6 +488,7 @@ def test_the_fallback_waits_for_the_ride_through_and_two_failed_model_checks(out
     _check(sim, seconds=5)  # two failures in a row
     assert cluster.calls == ["pause pi1/batch", "pause pi2/render"]  # never ctl/alloy or pi2/prometheus
     assert _events() == [("started", "shed_load", "class:sheddable"), ("done", "shed_load", "class:sheddable")]
+    assert {r["actor"] for r in policy.audit_log("fallback")} == {"service:power-aiops"}  # nobody asked for it
 
 
 def test_a_quiet_check_writes_no_checkpoint(outage):

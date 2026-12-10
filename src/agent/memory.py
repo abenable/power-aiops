@@ -7,7 +7,7 @@ from uuid import uuid4
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from agent.config.settings import MEMORY_DB_PATH
+from agent.config.settings import AGENT_ID, MEMORY_DB_PATH, settings
 
 _CHECKPOINTER: AsyncSqliteSaver | None = None
 _STACK: AsyncExitStack | None = None
@@ -42,7 +42,13 @@ async def close_memory() -> None:
     _CHECKPOINTER = _STACK = _OPENING = None
 
 
-def thread_config(thread_id: str | None = None) -> RunnableConfig:
-    """Config for one conversation thread; omit ``thread_id`` for a one-shot."""
-    return {"configurable": {"thread_id": thread_id or str(uuid4())}}
+def thread_config(thread_id: str | None = None, *, actor: str = "local", surface: str = "api") -> RunnableConfig:
+    """Config for one conversation thread (omit ``thread_id`` for a one-shot), with who a run on it is for.
+
+    ``actor``: ``user:discord:<id>``, ``user:<email>``, ``service:power-aiops`` (the tick's runs) or
+    ``local`` (a call that named no one). ``surface``: ``discord-dm``, ``discord-channel``, ``web``,
+    ``schedule`` or ``api``; a shared Discord channel gets fewer tools (``agent.policy.off_surface``).
+    """
+    return {"configurable": {"thread_id": thread_id or str(uuid4()), "actor": actor, "surface": surface,
+                             "agent_id": AGENT_ID, "agent_env": settings.agent_env}}
 

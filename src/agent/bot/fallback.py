@@ -29,7 +29,7 @@ import httpx2 as httpx
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
-from agent.config.settings import settings
+from agent.config.settings import SERVICE, settings
 from agent.memory import checkpointer, thread_config
 from agent.policy import FallbackStep, Policy, _target, decide, load_policy, record
 from agent.tools.actions import own_host, power_cap, resume, shed
@@ -86,7 +86,7 @@ async def _undo(mode: str, entry: dict) -> bool:
     """Try one undo; True once it is done. A partly failed restore keeps only what is left."""
     action, args = entry["action"], entry["args"]
     call = _call(action, args, entry["id"])  # one id per undo: the audit keeps its first failure and its done
-    record(THREAD, call, "started", mode, "mains is back")
+    record(THREAD, call, "started", mode, "mains is back", actor=SERVICE)
     try:
         if action == "restore_load":
             left = await resume(args["containers"])
@@ -98,10 +98,10 @@ async def _undo(mode: str, entry: dict) -> bool:
             detail = f"{args['node']} set to {args['level']} (was: {await power_cap(args['node'], args['level'])})"
     except Exception as exc:  # noqa: BLE001 - stays queued for the next check
         logger.warning("fallback: undo %s %s failed, will retry: %s", action, args, exc)
-        record(THREAD, call, "failed", mode, str(exc))
+        record(THREAD, call, "failed", mode, str(exc), actor=SERVICE)
         return False
     logger.warning("fallback: undo %s: %s", action, detail)
-    record(THREAD, call, "done", mode, detail)
+    record(THREAD, call, "done", mode, detail, actor=SERVICE)
     return True
 
 
@@ -128,9 +128,10 @@ def _graph(policy_now: Callable[[], Policy]) -> StateGraph:
         call = _call(due.action, args)
         if refusal := _refusal(policy, due, call):
             logger.warning("fallback: skipped %s %s: %s", due.action, args, refusal)
-            record(THREAD, call, "refused", policy.mode, refusal)
+            record(THREAD, call, "refused", policy.mode, refusal, actor=SERVICE)
             return Command(goto="pick", update={"fired": fired, "pending": None})
-        record(THREAD, call, "started", policy.mode, f"charge {soc:.0%} is below {due.below_soc:.0%}, on battery with the model unreachable")
+        record(THREAD, call, "started", policy.mode,
+               f"charge {soc:.0%} is below {due.below_soc:.0%}, on battery with the model unreachable", actor=SERVICE)
         undo = state.get("undo", [])
         if due.action == "set_node_power_cap":
             # Queued before the call: a timed-out SSH may still have capped the node.
@@ -153,10 +154,10 @@ def _graph(policy_now: Callable[[], Policy]) -> StateGraph:
                 detail = f"{args['node']} set to {args['level']} (was: {await power_cap(args['node'], args['level'])})"
         except Exception as exc:  # noqa: BLE001 - logged, and the next step still runs
             logger.warning("fallback: %s %s failed: %s", call["name"], args, exc)
-            record(THREAD, call, "failed", mode, str(exc))
+            record(THREAD, call, "failed", mode, str(exc), actor=SERVICE)
             return Command(goto="pick", update={"pending": None})
         logger.warning("fallback: %s %s: %s", call["name"], args, detail)
-        record(THREAD, call, "done", mode, detail)
+        record(THREAD, call, "done", mode, detail, actor=SERVICE)
         return Command(goto="pick", update={"undo": undo, "pending": None})
 
     async def restore(state: State) -> dict:

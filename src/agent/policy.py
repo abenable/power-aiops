@@ -24,9 +24,10 @@ from langchain.agents.middleware import HumanInTheLoopMiddleware, before_model
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.config import get_config
 
-from agent.config.settings import DB_PATH, POLICY_PATH, settings
+from agent.config.settings import AGENT_ID, DB_PATH, POLICY_PATH, settings
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS, APPROVAL_ONLY
+from agent.tools.network import NETWORK_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -246,10 +247,6 @@ def verdict(call: dict) -> tuple[str, str, str]:
 
 # --- Audit log: every request for approval, decision, refusal and action. ---
 
-# The agent the audit rows are about; one agent writes this database.
-AGENT_ID = "power-aiops"
-
-
 @contextmanager
 def _audit_db():
     """``agent.db`` with the audit log, the halt and the model-call count in it."""
@@ -291,6 +288,21 @@ def _thread() -> str:
     return str(get_config().get("configurable", {}).get("thread_id", ""))
 
 
+def _actor() -> str:
+    """Who the run is for: an action it takes is tagged with that person, or with the service identity."""
+    return str(get_config().get("configurable", {}).get("actor", ""))
+
+
+# A shared Discord channel is not one operator: its runs get no tool that acts and no network tool.
+_SHARED = frozenset(ACTIONS) | {t.name for t in NETWORK_TOOLS}
+
+
+def off_surface(name: str) -> bool:
+    """Whether the run's surface leaves this tool out. The agent's tool filter hides it from the model, and
+    the gate below refuses a call to it anyway, since the graph would otherwise run any tool it holds."""
+    return name in _SHARED and get_config().get("configurable", {}).get("surface") == "discord-channel"
+
+
 # Events whose detail a person wrote (a decision's message, a mode change); kept as written.
 _OPERATOR_EVENTS = {"approved", "rejected", "mode", "halt", "unhalt"}
 
@@ -298,8 +310,8 @@ _OPERATOR_EVENTS = {"approved", "rejected", "mode", "halt", "unhalt"}
 def _insert(
     conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None, actor: str = ""
 ) -> None:
-    """One audit row. ``actor`` is the person who acted, when one did; the agent's own rows leave it empty
-    until runs carry an actor."""
+    """One audit row. ``actor`` is the person who acted (a decision, a change of mode), or on the agent's own
+    rows the run's actor: the person it is for, or ``service:power-aiops``."""
     # OR IGNORE: a resumed run replays the step that asked, which must not log twice.
     conn.execute(
         "INSERT OR IGNORE INTO audit (at, thread_id, call_id, event, action, target, args, mode, detail, agent_id, actor)"
@@ -334,7 +346,7 @@ def _logged(thread: str, call: dict, event: str) -> bool:
     return row is not None
 
 
-def _start(thread: str, call: dict, mode: str, limit: int) -> bool:
+def _start(thread: str, call: dict, mode: str, limit: int, actor: str = "") -> bool:
     """Log the action as started, unless the incident has used its limit. Atomic across processes."""
     with _audit_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -343,7 +355,7 @@ def _start(thread: str, call: dict, mode: str, limit: int) -> bool:
         ).fetchone()
         if taken >= limit:
             return False
-        _insert(conn, thread, call, "started", mode, "")
+        _insert(conn, thread, call, "started", mode, "", actor=actor)
     return True
 
 
@@ -373,18 +385,16 @@ def _refusal(call: dict, reason: str) -> ToolMessage:
 class PolicyMiddleware(HumanInTheLoopMiddleware):
     """Checks every acting tool call against the policy before it runs.
 
-    ``after_model`` (inherited) holds the calls the policy sends for confirmation, with the
-    same approve/reject decisions as approving every call (``approve_all``).
-    ``awrap_tool_call`` is the gate: an action runs only if the policy allows it or the
-    operator approved it, and only while the incident is under its action limit.
+    ``after_model`` (inherited) holds the calls the policy sends for confirmation, with
+    approve/reject decisions. ``awrap_tool_call`` is the gate: an action runs only if the policy
+    allows it or the operator approved it, and only while the incident is under its action limit.
+    The same rule holds on every surface; a shared Discord channel only has fewer tools.
     """
 
-    def __init__(self, tools: list, approve_all: bool = False):
+    def __init__(self, tools: list):
         def when(request) -> bool:
             call = request.tool_call
-            if approve_all:
-                return True
-            if call["name"] not in ACTIONS:
+            if call["name"] not in ACTIONS or off_surface(call["name"]):  # the gate refuses those without asking
                 return False
             # A call once held stays held, so the operator's decision is always taken when the
             # run resumes, even if the policy changed meanwhile; the gate re-checks it anyway.
@@ -398,7 +408,7 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
     def _create_action_and_config(self, tool_call, config, state, runtime):
         if tool_call["name"] in ACTIONS:
             _, mode, reason = verdict(tool_call)
-            record(_thread(), tool_call, "asked", mode, reason)
+            record(_thread(), tool_call, "asked", mode, reason, actor=_actor())
             config = {**config, "description": f"Policy: {reason}. Approve it to run."}
         return super()._create_action_and_config(tool_call, config, state, runtime)
 
@@ -420,30 +430,36 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
 
     async def _gate(self, request, handler):
         call = request.tool_call
+        if off_surface(call["name"]):
+            reason = f"`{call['name']}` is not available in a shared Discord channel; ask in a DM or the web chat"
+            if call["name"] in ACTIONS:
+                record(_thread(), call, "refused", "", reason, actor=_actor())
+            return _refusal(call, reason)
         if call["name"] not in ACTIONS:
             return await handler(request)
-        thread, policy = _thread(), load_policy()
+        thread, actor, policy = _thread(), _actor(), load_policy()
         decision, mode, reason = decide(policy, call["name"], _target(call))
         if decision == "ask" and not _logged(thread, call, "approved"):
             decision, reason = "refuse", reason + ", and the operator has not approved it"
         if decision == "refuse":
-            record(thread, call, "refused", mode, reason)
+            record(thread, call, "refused", mode, reason, actor=actor)
             return _refusal(call, reason)
-        if not _start(thread, call, mode, policy.max_actions_per_incident):
+        if not _start(thread, call, mode, policy.max_actions_per_incident, actor):
             reason = f"this incident has used all {policy.max_actions_per_incident} of its actions"
-            record(thread, call, "refused", mode, reason)
+            record(thread, call, "refused", mode, reason, actor=actor)
             return _refusal(call, reason)
         try:
             result = await handler(request)
         except asyncio.CancelledError:
             # A halt, a shutdown or a client leaving cut the run off mid-action; the call may still have landed.
-            record(thread, call, "failed", mode, "the run was cancelled while this action ran; it may have taken effect")
+            record(thread, call, "failed", mode, "the run was cancelled while this action ran; it may have taken effect",
+                   actor=actor)
             raise
         except Exception as exc:
-            record(thread, call, "failed", mode, str(exc))
+            record(thread, call, "failed", mode, str(exc), actor=actor)
             raise
         failed = getattr(result, "status", "success") == "error"
-        record(thread, call, "failed" if failed else "done", mode, str(getattr(result, "content", result)))
+        record(thread, call, "failed" if failed else "done", mode, str(getattr(result, "content", result)), actor=actor)
         return result
 
 

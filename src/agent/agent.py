@@ -14,7 +14,7 @@ from langgraph.config import get_config
 
 from agent.config.settings import settings
 from agent.memory import checkpointer
-from agent.policy import PolicyMiddleware, brake
+from agent.policy import PolicyMiddleware, brake, off_surface
 from agent.tools import ALL_TOOLS, configured_tools
 from agent.tools.actions import ACTIONS
 from agent.tools.schedule import QUIET_KINDS
@@ -80,23 +80,26 @@ async def _tool_error(exc: Exception, request) -> str:
 
 
 @wrap_model_call
-async def bind_by_kind(request, handler):
-    """Offer ``stay_quiet`` only on heartbeat runs and runs the agent scheduled, from the kind the runtime
-    puts in the run's config. Incident and digest runs, and every run a person started, always answer."""
-    if get_config().get("configurable", {}).get("kind") not in QUIET_KINDS:
-        request = request.override(tools=[t for t in request.tools if getattr(t, "name", "") != "stay_quiet"])
-    return await handler(request)
+async def bind_by_run(request, handler):
+    """The tools this run is offered, from its config. ``stay_quiet`` only on heartbeat runs and runs the agent
+    scheduled: incident and digest runs, and every run a person started, always answer. On a shared Discord
+    channel no tool that acts and no network tool (``off_surface``); every other surface keeps them all."""
+    quiet = get_config().get("configurable", {}).get("kind") in QUIET_KINDS
+
+    def offered(name: str) -> bool:
+        return (quiet or name != "stay_quiet") and not off_surface(name)
+
+    return await handler(request.override(tools=[t for t in request.tools if offered(getattr(t, "name", ""))]))
 
 
-def _build_agent(saver, tools: list, approval: bool = False):
-    # The policy pauses the run before an action it sends for confirmation; ``approval``
-    # pauses it before every tool call. Either way a person approves or rejects each call.
+def _build_agent(saver, tools: list):
+    # The policy pauses the run before an action it sends for confirmation, whoever asked and from where.
     return create_agent(
         model=init_chat_model(settings.model_id, timeout=_LLM_TIMEOUT),
         tools=tools,
         system_prompt=system_prompt(tools),
         middleware=[
-            PolicyMiddleware(tools, approve_all=approval),
+            PolicyMiddleware(tools),
             ModelRetryMiddleware(max_retries=2),
             ToolCallLimitMiddleware(
                 run_limit=settings.max_tool_steps,
@@ -104,7 +107,7 @@ def _build_agent(saver, tools: list, approval: bool = False):
             ),
             # Before every model call: the halt and the hourly cap end the run.
             brake,
-            bind_by_kind,
+            bind_by_run,
             # Reads only: retrying an action could run it twice.
             ToolRetryMiddleware(max_retries=1, tools=[t for t in tools if t.name not in ACTIONS]),
             ToolErrorMiddleware(aon_error=_tool_error),
@@ -118,20 +121,11 @@ def _build_agent(saver, tools: list, approval: bool = False):
     )
 
 
-async def get_agent(tools: list | None = None, approval: bool = False):
-    """The power-aiops agent: real system prompt, middleware, model, and checkpointer.
-
-    ``tools`` narrows it to those tools (names or tool objects); ``approval`` makes every
-    tool call wait for a person's decision, on top of the actions the policy holds. Either builds a fresh agent; the default is cached.
-    """
+async def get_agent():
+    """The power-aiops agent: real system prompt, middleware, model, and checkpointer. One graph, cached;
+    each run's tools are narrowed by its config (``bind_by_run``), not by building another."""
     global _AGENT
     saver = await checkpointer()
-    if tools is not None or approval:
-        resolved = [
-            _TOOLS_BY_NAME.get(t, t) if isinstance(t, str) else _TOOLS_BY_NAME.get(t.name, t)
-            for t in (tools if tools is not None else configured_tools())
-        ]
-        return _build_agent(saver, resolved, approval)
     # Keyed on the tool set too: a change of mode adds or removes the acting tools at the next run.
     tools = [_TOOLS_BY_NAME[t.name] for t in configured_tools()]
     key = (saver, *(t.name for t in tools))

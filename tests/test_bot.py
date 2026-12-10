@@ -1,8 +1,12 @@
 """Smoke tests for Discord command wiring."""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+import httpx2 as httpx
+import yaml
 
 from agent.bot.utils import split_discord_text
 
@@ -150,3 +154,73 @@ def test_pack_joins_lines_and_respects_the_limit():
 
     # a single over-long line is truncated, not dropped
     assert pack(["y" * 500], limit=100) == ["y" * 100]
+
+
+def test_the_bot_container_holds_only_the_discord_token_and_the_api_key():
+    """No .env, no data/, no Docker socket: the node key, the router, Tailscale, Prometheus, Loki and LLM
+    secrets, the memory and the audit log stay with the API."""
+    bot = yaml.safe_load((Path(__file__).parents[1] / "docker-compose.yml").read_text())["services"]["bot"]
+    assert "env_file" not in bot and "volumes" not in bot
+    secrets = {k for k in bot["environment"] if not k.startswith("DISCORD_") or k == "DISCORD_BOT_TOKEN"}
+    assert secrets == {"DISCORD_BOT_TOKEN", "API_KEY", "API_PORT"}
+
+
+def test_the_bot_asks_the_api_for_what_needs_docker_or_the_database(monkeypatch):
+    from agent import api
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.ASGITransport(app=api.app), **kw))
+    for name, value in (("api_key", ""), ("docker_name_filter", ""), ("nodes", "")):
+        monkeypatch.setattr(api.settings, name, value)
+    loki = {"Names": ["/lab-loki"], "State": "exited", "Status": "Exited (1) 5m ago", "Image": "loki"}
+    monkeypatch.setattr(api.docker, "list_containers", AsyncMock(return_value=[loki]))
+    monkeypatch.setattr(api, "get_monitored_endpoints", lambda: {"prom": "http://p/-/healthy"})
+    monkeypatch.setattr(api, "probe", AsyncMock(return_value=False))
+    asked = []
+
+    async def investigate(question, thread_id=None, interrupt=False, **who):
+        asked.append(who)
+        return "loki ran out of disk."
+
+    monkeypatch.setattr(api, "investigate", investigate)
+    sent = AsyncMock()
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=42), guild=object(), channel_id=7,
+        response=SimpleNamespace(defer=AsyncMock(), send_message=sent), followup=SimpleNamespace(send=sent),
+    )
+    commands = _slash_commands()
+
+    def said(name, *args) -> str:
+        asyncio.run(commands[name](interaction, *args))
+        return sent.call_args.args[0]
+
+    assert "`lab-loki` — Exited (1) 5m ago" in said("status") and "(unreachable)" in said("status")
+    assert "`lab-loki`" in said("containers")
+    assert "Now watching `lab-loki`" in said("watch", "loki")  # resolved by the API
+    assert "`lab-loki`" in said("watchlist")
+    assert said("unwatch", "lab_loki") == "Stopped watching `lab-loki`."  # the stored name, not the typed one
+    assert "not on the watch list" in said("unwatch", "lab-loki")
+    assert said("mode").startswith("**Mode:** Observe only")
+    assert "loki ran out of disk." in said("investigate", "why is loki down?")
+    assert asked == [{"actor": "user:discord:42", "surface": "discord-channel"}]
+
+
+def test_an_api_outage_is_logged_once_not_every_outbox_round(monkeypatch, caplog):
+    """The bot's log goes to a Discord channel, so a deploy's restart must not post a traceback every 2 s."""
+    from agent.bot import client
+
+    rounds = iter([httpx.ConnectError("api down")] * 3 + [None, asyncio.CancelledError()])
+
+    async def post_outbox(bot):
+        if exc := next(rounds):
+            raise exc
+
+    monkeypatch.setattr(client, "post_outbox", post_outbox)
+    monkeypatch.setattr(client, "OUTBOX_SECONDS", 0)
+    caplog.set_level("INFO", logger=client.logger.name)
+    try:
+        asyncio.run(client._post_outbox(None))
+    except asyncio.CancelledError:
+        pass
+    assert [r.getMessage() for r in caplog.records] == [
+        "could not post the outbox; retrying every 0 s", "the outbox is reachable again"]

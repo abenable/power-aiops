@@ -28,6 +28,7 @@ class _FakeChannel:
 
 class _FakeUser:
     bot = False
+    id = 42
 
 
 class _FakeMessage:
@@ -55,8 +56,8 @@ class _FakeBot:
 def _submitted(monkeypatch):
     seen = []
 
-    async def fake_submit(question, thread_id):
-        seen.append((question, thread_id))
+    async def fake_submit(question, thread_id, **who):
+        seen.append((question, thread_id, who))
 
     monkeypatch.setattr(nl, "submit", fake_submit)
     return seen
@@ -68,7 +69,7 @@ def test_a_dm_is_queued_through_the_api_and_marked_seen(monkeypatch):
 
     asyncio.run(nl.handle_message(_FakeBot(), message))
 
-    assert seen == [("why is loki down?", "999")]
+    assert seen == [("why is loki down?", "999", {"actor": "user:discord:42", "surface": "discord-dm"})]
     assert message.replies == [] and message.reactions == ["\N{EYES}"]  # the answer comes on the outbox
 
 
@@ -79,7 +80,8 @@ def test_mention_strips_the_mention_text(monkeypatch):
 
     asyncio.run(nl.handle_message(bot, message))
 
-    assert seen == [("check prometheus", "999")]
+    # A shared channel: the run gets no action and no network tool.
+    assert seen == [("check prometheus", "999", {"actor": "user:discord:42", "surface": "discord-channel"})]
 
 
 def test_empty_question_prompts_instead_of_calling_investigate(monkeypatch):
@@ -135,7 +137,8 @@ def test_a_dm_is_answered_by_the_agent_in_the_api_on_the_channels_thread(monkeyp
 
     assert message.replies == []
     assert [(r["channel_id"], r["title"], r["body"]) for r in outbox.pending()] == [(999, "", "`loki` is down.")]
-    assert [t["thread_id"] for t in asyncio.run(conversations.list_threads())] == ["999"]
+    assert [t["thread_id"] for t in asyncio.run(conversations.list_threads(include_dm=True))] == ["999"]
+    assert asyncio.run(conversations.list_threads()) == []  # a DM is for a web admin only
 
 
 def test_a_dm_while_halted_is_told_why(monkeypatch):

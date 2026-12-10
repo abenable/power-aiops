@@ -16,6 +16,7 @@ import logging
 import re
 import sqlite3
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -26,7 +27,7 @@ from agent import outbox
 from agent.agent import get_agent
 from agent.bot import digest, fallback, monitor
 from agent.bot.digest import _downtime
-from agent.config.settings import DB_PATH, settings
+from agent.config.settings import DB_PATH, SERVICE, settings
 from agent.memory import checkpointer, close_memory, thread_config
 from agent.policy import HALTED, audit_log, halted, set_halt
 from agent.scrub import scrub
@@ -53,8 +54,15 @@ def _db() -> sqlite3.Connection:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), "
         "thread_id TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, actor TEXT NOT NULL DEFAULT '', "
-        "kind TEXT, parent TEXT, tools TEXT, approval INTEGER NOT NULL DEFAULT 0, message TEXT)"
+        "surface TEXT NOT NULL DEFAULT '', agent_id TEXT NOT NULL DEFAULT '', agent_env TEXT NOT NULL DEFAULT '', "
+        "kind TEXT, parent TEXT, message TEXT)"
     )
+    # A runs table from before runs carried who and where gains the columns.
+    have = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    for column in ("surface", "agent_id", "agent_env"):
+        if column not in have:
+            with suppress(sqlite3.OperationalError):  # another connection added it first
+                conn.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS run_events (id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), "
         "run_id TEXT NOT NULL, thread_id TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL)"
@@ -63,9 +71,10 @@ def _db() -> sqlite3.Connection:
     return conn
 
 
-def _config(thread_id: str, kind: str | None) -> dict:
-    """A thread's config, with the kind of run (``heartbeat``, ``digest``, ``agent``, ``incident``, ``chat``)."""
-    config = thread_config(thread_id)
+def _config(thread_id: str, kind: str | None, actor: str = SERVICE, surface: str = "schedule") -> dict:
+    """A thread's config, with the kind of run (``heartbeat``, ``digest``, ``agent``, ``incident``, ``chat``),
+    and by default the service identity the tick's runs carry."""
+    config = thread_config(thread_id, actor=actor, surface=surface)
     if kind:
         config["configurable"]["kind"] = kind
     return config
@@ -83,8 +92,6 @@ class Busy(Exception):
 class Run:
     payload: object
     config: dict
-    tools: list | None
-    approval: bool
     priority: str
     done: asyncio.Future
     task: asyncio.Task | None = None
@@ -162,14 +169,14 @@ class Supervisor:
         self.stopping = False
         self.ticker: asyncio.Task | None = None
 
-    def submit(self, payload, config, *, tools=None, approval=False, priority="interactive", actor="",
-               interrupt=False, parent=None) -> asyncio.Future:
+    def submit(self, payload, config, *, priority="interactive", interrupt=False, parent=None) -> asyncio.Future:
         """Queue one run of the agent on ``config``'s thread and return a future that settles when it ends.
 
         ``payload`` is a new message, a ``Command(resume=...)`` for a paused run, or ``None`` to
         continue from the last checkpoint. The run starts once its thread is free and a slot is,
         ``interactive`` before ``background``. With ``interrupt`` the thread's run in flight is
-        cancelled and this one goes next. Cancelling the future cancels the run.
+        cancelled and this one goes next. Cancelling the future cancels the run. Who and where the run
+        is for (actor, surface, agent id and environment) come from ``config`` and go on its row.
         Raises ``Halted`` while the agent is halted and ``Busy`` when ``MAX_QUEUED`` runs already wait on the thread.
         """
         if halted():
@@ -180,14 +187,14 @@ class Supervisor:
         config["configurable"]["run_id"] = str(uuid4())
         if parent:
             config["configurable"]["parent"] = parent
-        run = Run(payload, config, tools, approval, priority, asyncio.get_running_loop().create_future())
-        names = None if tools is None else [getattr(t, "name", t) for t in tools]
+        run = Run(payload, config, priority, asyncio.get_running_loop().create_future())
+        c = config["configurable"]
         with _db() as db:
             db.execute(
-                "INSERT INTO runs (id, thread_id, priority, status, actor, kind, parent, tools, approval, message) "
-                "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
-                (run.id, thread, priority, actor, config["configurable"].get("kind"), parent, json.dumps(names),
-                 int(approval), _message(payload)),
+                "INSERT INTO runs (id, thread_id, priority, status, actor, surface, agent_id, agent_env, kind, parent, message) "
+                "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                (run.id, thread, priority, c.get("actor", ""), c.get("surface", ""), c.get("agent_id", ""),
+                 c.get("agent_env", ""), c.get("kind"), parent, _message(payload)),
             )
         run.done.add_done_callback(lambda f: self._settled(run, f))
         if interrupt:
@@ -279,7 +286,7 @@ class Supervisor:
     async def _run(self, run: Run):
         from agent.workflows.investigate import Relay  # here: investigate imports this module
 
-        agent = await get_agent(run.tools, approval=run.approval)
+        agent = await get_agent()
         state = await agent.aget_state(run.config)
         before = state.config["configurable"].get("checkpoint_id")
         payload = _answer_cut_off(state, run.payload)
@@ -318,22 +325,22 @@ class Supervisor:
         from agent.workflows.investigate import reply  # here: investigate imports this module
 
         with _db() as db:
-            row = db.execute("SELECT thread_id, kind, actor, tools, approval FROM runs WHERE id = ?", (parent,)).fetchone()
+            row = db.execute("SELECT thread_id, kind, actor, surface FROM runs WHERE id = ?", (parent,)).fetchone()
         if row is None:
             return
-        thread_id, kind, actor, tools, approval = row
+        thread_id, kind, actor, surface = row
         answer = f"(it failed: {error})" if error else reply(await agent.aget_state(run.config), run.thread_id)
         message = (f"The background run `{run.thread_id}` that you delegated has finished. Its answer:\n\n{answer}\n\n"
                    "Carry on from it, and tell the person what it found.")
         try:
-            # With the parent's kind, tools and approval: the answer lands where that conversation lives, under its rules.
-            self.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind), tools=json.loads(tools),
-                        approval=bool(approval), priority="background", actor=actor)
+            # With the parent's kind, actor and surface: the answer lands where that conversation lives, under its rules.
+            self.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind, actor, surface),
+                        priority="background")
         except (Halted, Busy) as exc:
             logger.info("the answer of %s did not go back to %s: %s", run.thread_id, thread_id, exc)
 
     async def resume(self) -> list[str]:
-        """Continue every run a crash or a restart cut off, with the tools and approval it had, and requeue the
+        """Continue every run a crash or a restart cut off, as the actor and on the surface it had, and requeue the
         questions that were still waiting. Returns their threads.
 
         A thread paused for a person's approval stays parked until the web sends the decision.
@@ -341,14 +348,14 @@ class Supervisor:
         """
         with _db() as db:
             rows = db.execute(
-                "SELECT id, thread_id, tools, approval, kind, priority, actor, parent, message, status FROM runs "
+                "SELECT id, thread_id, kind, priority, actor, surface, parent, message, status FROM runs "
                 "WHERE status IN ('queued', 'running') ORDER BY status DESC, at, rowid"
             ).fetchall()
         agent = await get_agent()
         resumed, restarted = [], set()
         # A halt cancelled them (the process went down before their rows changed): they stay cancelled.
-        for run_id, thread_id, tools, approval, kind, priority, actor, parent, message, status in [] if halted() else rows:
-            config = _config(thread_id, kind)  # with its kind, so its reply is still delivered
+        for run_id, thread_id, kind, priority, actor, surface, parent, message, status in [] if halted() else rows:
+            config = _config(thread_id, kind, actor, surface)  # with its kind, so its reply is still delivered
             if status == "queued" and message:
                 payload = {"messages": [HumanMessage(content=message)]}
             else:  # in flight, or a queued resume of one; a queued approval decision is sent again by the web
@@ -359,8 +366,7 @@ class Supervisor:
                     continue
                 payload = None
             logger.info("%s the run cut off on thread %s", "requeuing" if status == "queued" else "resuming", thread_id)
-            self.submit(payload, config, tools=json.loads(tools), approval=bool(approval), priority=priority,
-                        actor=actor, parent=parent)
+            self.submit(payload, config, priority=priority, parent=parent)
             restarted.add(run_id)
             if thread_id not in resumed:
                 resumed.append(thread_id)
@@ -639,7 +645,10 @@ async def _fire(row: dict, now: datetime) -> None:
     else:
         message = (f"Scheduled run #{row['id']}, which you set up on this conversation: {row['message']}\n"
                    "If it turns out nothing needs a person, call stay_quiet.")
-    supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind), priority="background")
+    # As the service, not the person who asked for it; one set up in a shared channel keeps that channel's tools.
+    surface = "discord-channel" if row.get("surface") == "discord-channel" else "schedule"
+    supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind, surface=surface),
+                      priority="background")
 
 
 async def fire_due(now: datetime | None = None) -> None:

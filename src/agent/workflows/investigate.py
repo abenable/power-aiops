@@ -46,15 +46,18 @@ def _key(message) -> tuple | None:
     return None
 
 
-async def investigate(question: str, thread_id: str | None = None, *, interrupt: bool = False) -> str:
+async def investigate(
+    question: str, thread_id: str | None = None, *, interrupt: bool = False, actor: str = "local", surface: str = "api"
+) -> str:
     """Answer a free-form ops question: one run through the supervisor, waited for.
 
     No wall-clock cap: each model call has its own timeout and the tool cap ends the run.
     It waits its turn behind a run already on the thread, unless ``interrupt`` stops that one.
+    ``actor`` and ``surface`` say who asked and from where (``thread_config``).
     """
     started = time.monotonic()
     logger.info("investigating [thread=%s]: %s", thread_id or "-", question[:200])
-    config = thread_config(thread_id)
+    config = thread_config(thread_id, actor=actor, surface=surface)
     try:
         await supervisor.submit({"messages": [HumanMessage(content=question)]}, config, interrupt=interrupt)
         state = await (await get_agent()).aget_state(config)
@@ -79,10 +82,10 @@ async def investigate(question: str, thread_id: str | None = None, *, interrupt:
     return answer
 
 
-def start(question: str, thread_id: str, *, interrupt: bool = False) -> dict:
+def start(question: str, thread_id: str, *, interrupt: bool = False, actor: str = "local", surface: str = "api") -> dict:
     """Submit a question and return at once; the run's reply goes on the outbox, to the Discord channel
     the thread belongs to. Raises ``Halted`` or ``Busy`` as ``submit`` does."""
-    config = thread_config(thread_id)
+    config = thread_config(thread_id, actor=actor, surface=surface)
     config["configurable"]["kind"] = "chat"
     supervisor.submit({"messages": [HumanMessage(content=question)]}, config, interrupt=interrupt)
     return {"thread_id": thread_id, "run_id": config["configurable"]["run_id"]}
@@ -186,11 +189,11 @@ async def stream_investigation(
     question: str | None,
     thread_id: str | None = None,
     *,
-    tools: list[str] | None = None,
-    approval: bool = False,
     decisions: dict[str, bool] | None = None,
     by: str | None = None,
     interrupt: bool = False,
+    actor: str = "local",
+    surface: str = "api",
 ):
     """Answer like ``investigate``, yielding ``(event, data)`` pairs as the agent works.
 
@@ -198,15 +201,15 @@ async def stream_investigation(
     ``approval_required`` (the run paused before these tool calls ran), ``error`` (the same
     messages ``investigate`` returns on failure), then ``done``.
 
-    ``tools`` narrows the agent to those tool names; ``approval`` pauses before every tool call.
-    To resume a paused run, pass ``decisions`` (tool call id -> approved) instead of a question;
-    a call left out is rejected. ``by`` names who decided, for the audit log.
+    The run pauses where the policy holds an action for a person's approval. To resume it, pass
+    ``decisions`` (tool call id -> approved) instead of a question; a call left out is rejected.
+    ``by`` names who decided, for the audit log; ``actor`` and ``surface`` who the run is for and where.
 
     The run belongs to the thread, not to this stream: a client that leaves ends the stream and
     the run goes on (``GET /threads/{id}/stream`` follows it again). On a Discord channel's thread
     the reply also goes to that channel.
     """
-    config = thread_config(thread_id)
+    config = thread_config(thread_id, actor=actor, surface=surface)
     thread = config["configurable"]["thread_id"]
     if thread.isdigit():
         config["configurable"]["kind"] = "chat"
@@ -227,7 +230,7 @@ async def stream_investigation(
             if decisions is not None
             else {"messages": [HumanMessage(content=question)]}
         )
-        supervisor.submit(payload, config, tools=tools, approval=approval, actor=by or "", interrupt=interrupt)
+        supervisor.submit(payload, config, interrupt=interrupt)
         async for _, event, data in supervisor.tail(thread, run_id=config["configurable"]["run_id"]):
             yield event, data
         return

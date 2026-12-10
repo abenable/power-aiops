@@ -17,7 +17,7 @@ from agent.memory import thread_config
 from agent.runtime import supervisor, ticker
 from agent.tools import schedule
 from agent.workflows import conversations, investigate
-from tests.conftest import FlatLLM, QueueLLM, RecordingLLM, SlowLLM, use_fake_llm
+from tests.conftest import FlatLLM, QueueLLM, RecordingLLM, SlowLLM, ToolsSeenLLM, use_fake_llm
 
 CALL = {"name": "docker_status", "args": {"container": "api"}, "id": "call-1", "type": "tool_call"}
 
@@ -43,42 +43,40 @@ def _posted():
     return [(r["channel_id"], r["title"], r["body"]) for r in outbox.pending()]
 
 
-class ToolsSeenLLM(FlatLLM):
-    """Answers at once, and records the tool names it was offered on each call."""
-
-    def __init__(self, seen, reply="ok"):
-        super().__init__(reply)
-        self._seen = seen
-
-    def bind_tools(self, tools, **kw):
-        self._seen.append({getattr(t, "name", None) or t["name"] for t in tools})
-        return self
+RESTART = {"name": "restart_container", "args": {"container": "api"}, "id": "call-1", "type": "tool_call"}
+ABLE = {"actor": "user:able@example.com", "surface": "web"}
 
 
-def test_startup_resumes_a_cut_off_run_with_its_approval_and_leaves_the_rest(monkeypatch):
+def test_startup_resumes_a_cut_off_run_as_who_asked_and_leaves_the_rest(monkeypatch):
+    policy.POLICY_PATH.write_text('mode = "recommend"\n')  # every action waits for a person
+
     async def scenario():
-        _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL])]))
-        await supervisor.submit(_ask("is the api up?"), thread_config("parked"), approval=True)
+        _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[RESTART])]))
+        await supervisor.submit(_ask("restart the api"), thread_config("parked"))
         _model(monkeypatch, FlatLLM("all fine"))
         await supervisor.submit(_ask("all good?"), thread_config("done"))
         _model(monkeypatch, SlowLLM())
         stopped = supervisor.submit(_ask("restart loki"), thread_config("stopped"))
-        supervisor.submit(_ask("why is loki down?"), thread_config("cut"), approval=True)
+        supervisor.submit(_ask("why is loki down?"), thread_config("cut", **ABLE))
         await asyncio.sleep(0.2)
         task = supervisor.active["stopped"].task
         stopped.cancel()  # the person stopped it
         await asyncio.wait({task})
         await _cut_off(monkeypatch, "cut")
 
-        _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[{**CALL, "id": "call-2"}])]))
+        _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[{**RESTART, "id": "call-2"}])]))
         assert await supervisor.resume() == ["cut"]
         await asyncio.gather(*list(supervisor.runs))
-        # The web's approval came back with it: the next tool call waits for a person.
         assert await conversations.awaiting_approval("cut") == ["call-2"]
         assert await conversations.awaiting_approval("parked") == ["call-1"]
         assert await supervisor.resume() == []  # each cut-off run is resumed once
 
     asyncio.run(scenario())
+    # Resumed as the person who asked, from where they asked; the action it holds is tagged with them.
+    with runtime._db() as db:
+        rows = db.execute("SELECT actor, surface, agent_id, status FROM runs WHERE thread_id = 'cut' ORDER BY at, rowid")
+        assert rows.fetchall() == [(*ABLE.values(), "power-aiops", "restarted"), (*ABLE.values(), "power-aiops", "done")]
+    assert [(r["event"], r["actor"]) for r in policy.audit_log("cut")] == [("asked", ABLE["actor"])]
 
 
 async def _cut_off(monkeypatch, thread_id):
@@ -293,9 +291,11 @@ def test_schedule_run_queues_a_follow_up_on_its_own_conversation(monkeypatch, ch
     """A Discord thread's follow-up fires later, on that thread, and its reply goes back to that channel."""
     asked = {"name": "schedule_run", "args": {"message": "Is loki back?", "in_minutes": 10}, "id": "s-1", "type": "tool_call"}
     _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[asked]), AIMessage(content="I will look again.")]))
-    assert asyncio.run(investigate.investigate("watch loki for me", "4242")) == "I will look again."
+    channel = {"actor": "user:discord:42", "surface": "discord-channel"}
+    assert asyncio.run(investigate.investigate("watch loki for me", "4242", **channel)) == "I will look again."
     (row,) = schedule.due(datetime.now(UTC) + timedelta(minutes=11))
     assert (row["thread_id"], row["kind"], row["every_minutes"]) == ("4242", "agent", None)
+    assert (row["actor"], row["surface"]) == tuple(channel.values())
 
     seen: list[str] = []
     _model(monkeypatch, RecordingLLM(seen, reply="Loki is back.", flat=True))
@@ -307,6 +307,10 @@ def test_schedule_run_queues_a_follow_up_on_its_own_conversation(monkeypatch, ch
     asyncio.run(fire())
     assert any(s.startswith(f"Scheduled run #{row['id']}, which you set up on this conversation: Is loki back?") for s in seen)
     assert _posted() == [(4242, "Scheduled follow-up", "Loki is back.")]
+    # It runs as the service, not the person who asked; set up in a shared channel, it keeps that channel's tools.
+    with runtime._db() as db:
+        last = db.execute("SELECT actor, surface FROM runs WHERE thread_id = '4242' ORDER BY at DESC, rowid DESC").fetchone()
+    assert last == ("service:power-aiops", "discord-channel")
     assert schedule.due(datetime.now(UTC) + timedelta(days=60)) == []  # a one-shot goes once fired
 
 
@@ -376,6 +380,8 @@ def test_a_due_schedule_waits_behind_the_run_on_its_thread(monkeypatch, channels
         await asyncio.gather(*supervisor.runs, return_exceptions=True)
 
     asyncio.run(scenario())
+    with runtime._db() as db:  # nobody sent them: the service identity, on the schedule surface
+        assert db.execute("SELECT DISTINCT actor, surface FROM runs").fetchall() == [("service:power-aiops", "schedule")]
 
 
 def test_a_cut_off_heartbeat_is_resumed_with_its_kind_and_still_posts(monkeypatch, channels):
@@ -427,7 +433,8 @@ def test_the_api_process_does_not_import_discord():
 
 def test_the_bot_builds_no_agent():
     """Discord is a client of the API: nothing the bot imports builds the agent or opens its memory."""
-    code = "import sys, agent.bot.client, agent.workflows.nl; sys.exit('agent.agent' in sys.modules)"
+    # Nor the tools: the bot holds no cluster credential, so nothing it runs could reach the cluster.
+    code = "import sys, agent.bot.client, agent.workflows.nl; sys.exit('agent.agent' in sys.modules or 'agent.tools' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
 
 
@@ -637,12 +644,8 @@ class _DelegatingLLM(FlatLLM):
 def test_delegate_starts_a_background_run_and_its_answer_comes_back_to_the_conversation(monkeypatch):
     _model(monkeypatch, _DelegatingLLM())
 
-    async def ask(question, **kw):
-        return [e async for e in investigate.stream_investigation(question, "web-d", approval=True, **kw)]
-
     async def scenario():
-        assert [name for name, _ in await ask("look into loki")] == ["tool_call", "approval_required", "done"]
-        answered = dict(await ask(None, decisions={"d-1": True}))  # the web asks before every call, delegate too
+        answered = dict([e async for e in investigate.stream_investigation("look into loki", "web-d", **ABLE)])
         await _settle()
         return answered
 
@@ -652,9 +655,10 @@ def test_delegate_starts_a_background_run_and_its_answer_comes_back_to_the_conve
     assert _transcript("bg:web-d:1")[-1] == ("ai", "loki ran out of disk.")
     assert _transcript("web-d")[-1] == ("ai", "The background run says: loki ran out of disk.")
     with runtime._db() as db:
-        rows = db.execute("SELECT thread_id, priority, approval FROM runs ORDER BY at, rowid").fetchall()
-    # The child runs on the policy alone; the answer runs as its conversation does (here, asking first, like the web).
-    assert rows == [("web-d", "interactive", 1)] * 2 + [("bg:web-d:1", "background", 0), ("web-d", "background", 1)]
+        rows = db.execute("SELECT thread_id, priority, actor, surface FROM runs ORDER BY at, rowid").fetchall()
+    # The child and the answer run as the person who asked and on their surface, so a shared channel's limits hold.
+    assert rows == [("web-d", "interactive", *ABLE.values()), ("bg:web-d:1", "background", *ABLE.values()),
+                    ("web-d", "background", *ABLE.values())]
 
 
 def test_delegate_refuses_while_halted_and_from_a_delegated_run():
@@ -691,7 +695,7 @@ def test_the_api_follows_a_thread_and_stops_its_run(monkeypatch):
 
 def test_stored_stream_events_are_scrubbed():
     """The thread stream replays them for a day, so they are scrubbed like the audit and the transcripts."""
-    run = runtime.Run(None, {"configurable": {"thread_id": "t", "run_id": "r"}}, None, False, "interactive", None)
+    run = runtime.Run(None, {"configurable": {"thread_id": "t", "run_id": "r"}}, "interactive", None)
     key = "sk-" + "x" * 20  # built here: push protection rejects key-shaped literals
     runtime._append(run, "tool_call", {"id": "c", "name": "run_command", "args": {"text": f"use {key}"}})
     with runtime._db() as db:

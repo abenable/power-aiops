@@ -19,6 +19,12 @@ Blank is treated as unset for string settings, so a placeholder like
 | `DISCORD_INCIDENT_CHANNEL_ID` | unset | Where the agent's run on an incident is posted when a container, node or endpoint goes down or a rule starts firing. Unset skips the run entirely; the alert still goes out. |
 | `DISCORD_LOG_CHANNEL_ID` | unset | Mirror INFO+ logs into Discord, batched into one message per second. |
 
+Under Compose the bot reads no `.env`. It gets `DISCORD_BOT_TOKEN`,
+`DISCORD_GUILD_ID`, `DISCORD_LOG_CHANNEL_ID`, `DISCORD_REPORTS_CHANNEL_ID`,
+`API_KEY` and `API_PORT` from `docker-compose.yml`, which takes them from
+`.env`. The alert, status and incident channels are used by `api`, which puts
+each post on the outbox for the bot.
+
 ## LLM
 
 | Variable | Default | Purpose |
@@ -42,6 +48,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `MAX_CONCURRENT_RUNS` | `2` | Runs of the agent in flight at once, across conversations. Further runs queue; when a slot frees, a person's question starts before scheduled, incident and delegated work. Each conversation has one run at a time whatever this says. Raise it if the model server can take more parallel requests. |
 | `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour. A hook checks the count before each call and ends the run with an explanation once it is reached. `0` allows none. Calls by the summarizer are not counted. |
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
+| `AGENT_ENV` | `production` | Stored on every run as `agent_env`, so runs from a lab or a test database can be told apart from the real ones. Any string. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
 | `RANGE_MAX_HOURS` | `6` | Hard cap on the window of any range query. |
 | `POLICY_FILE` | `policy.toml` | The operating policy: which actions may run, on which containers, in which autonomy mode, and the outage fallback (`[power]`). Relative paths resolve against the repo root. Missing or invalid means observe, and no action runs. See [architecture.md](architecture.md#actions-and-the-operating-policy). |
@@ -111,7 +118,7 @@ The router and tailnet tools are offered only at the access level the agent's cr
 
 The power service has its own settings (`POWER_HOST`, `POWER_PORT`, `POWER_TOKEN`,
 `POWER_DATA_DIR`, `POWER_CONFIG`), listed in its README. Keep `POWER_TOKEN` in `power.env`,
-not `.env`: `bot` and `api` read `.env`, and the agent must not hold the token that switches
+not `.env`: `api` reads `.env`, and the agent must not hold the token that switches
 the supply and relays.
 
 Set `COMPOSE_PROFILES=power` in `ctl`'s `.env` so the auto-deploy's
@@ -161,8 +168,8 @@ daily one, both at the same hour.
 | Variable | Default | Purpose |
 |---|---|---|
 | `API_HOST` | `127.0.0.1` | Interface `power-aiops api` binds. Without `API_KEY` it refuses to start on anything but loopback. |
-| `API_PORT` | `8000` | Port `power-aiops api` binds, and the port the bot calls on `127.0.0.1`. |
-| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. The bot sends it on every call. |
+| `API_PORT` | `8000` | Port `power-aiops api` binds, and the port the bot calls on `127.0.0.1`. Compose passes it to the bot. |
+| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. Compose passes it to the bot, which sends it on every call. |
 
 ## The web app
 

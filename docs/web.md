@@ -16,23 +16,25 @@ database holds the people who can sign in.
 | Users | `/users` | Admins only: add people, change their role, set a new password, remove them. |
 | Sign in | `/login` | Email and password. The only page open to someone who is not signed in. |
 
-Every tool call the agent makes from the web asks first. The run pauses, a
-pop-up lists the calls with their arguments, and nothing runs until you approve
-or deny each one (or all at once). You can also answer from the card in the
-chat. A denied call does not run; the agent is told so and answers from what it
-has. A reload keeps the pending calls, and a new question is refused until they
-are decided. The **Tools** menu in the message box chooses which tools the agent
-may use at all; the choice is remembered in this browser. Discord and the plain
-`/investigate` API are unchanged and do not ask.
+The operating policy decides what waits for a person, the same rule as on
+Discord. Reads run straight away. When the agent wants to take an action that
+the policy holds for confirmation, the run pauses, a pop-up lists the held calls
+with the policy's reason, and nothing runs until you approve or deny each one
+(or all at once). You can also answer from the card in the chat. A denied call
+does not run; the agent is told so and answers from what it has. A reload keeps
+the pending calls, and a new question is refused until they are decided.
 
-Approval fails closed. If the API is too old to support it, the chat says so
-and sends nothing; and if a tool result ever arrives for a call nobody
-approved, the web server stops the answer there.
+The web server picks neither the tools nor the approvals. A web run gets every
+tool the agent has in the current mode, and the API records it as the signed-in
+user (`user:<email>`) on the `web` surface; see
+[architecture.md](architecture.md#who-a-run-is-for). An API older than this web
+app refuses the request, so the chat shows the error and nothing runs.
 
 The chat also takes the Discord bot's commands: `/status`, `/containers`,
-`/watchlist`, `/report <service>` (run by the agent, so its tool calls ask too), `/digest [daily|weekly]`, `/help`, and
-`/watch` / `/unwatch <container>`. `/status`, `/containers`, `/watch` and `/unwatch`
-ask for approval the same way.
+`/watchlist`, `/report <service>` (run by the agent, so a held action asks as
+above), `/digest [daily|weekly]`, `/help`, and `/watch` / `/unwatch <container>`.
+`/status`, `/containers`, `/watch` and `/unwatch` are run by the web server, and
+it asks before each one.
 
 Web conversations use thread ids starting `web-`, so they never share memory
 with a Discord channel. Discord and API threads open read-only as transcripts;
@@ -40,8 +42,16 @@ continuing them from the web would write into that channel's history. Command
 results are not stored in agent memory, so a reloaded chat shows the
 investigations but not the command output.
 
-History includes Discord DMs. Anyone signed in to the web app, or able to reach
-the API's `/threads` routes, can read them.
+Discord DMs are for admins only. History lists them, and their transcripts
+open, only for an admin; for an operator the API leaves them out and answers
+`404`. There is no link from a Discord account to a web user, so "only the
+person who wrote it" cannot be checked, and the rule is admins instead. A thread
+counts as a DM when any run on it came from one, a delegated run of a DM
+included. A Discord thread that no run has recorded as a shared channel, such as
+one from before runs carried a surface, counts as a DM too. Shared-channel,
+web, API and runtime threads stay open to every signed-in user. The web server
+sets the API's `include_dm` for an admin; anyone holding the API key can set it
+too.
 
 ## Signing in and roles
 

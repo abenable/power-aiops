@@ -19,7 +19,7 @@ todos:
     status: completed
   - id: identity
     content: Put actor, surface, and agent id on every run. Bind tools to the overlap of that actor and the agent. Omit acting and network tools in a shared Discord channel. Schedules use the service identity. Hide Discord DM transcripts from non-admin web users. Stop the web from forcing approval on every tool and from choosing the tool list.
-    status: pending
+    status: completed
   - id: traces
     content: Record model and tool calls on run rows with actor, surface, and agent id. When a watched target recovers, or a fallback step is undone, write that outcome onto the incident run. Export failed runs into the existing Harbor grader, and score finished runs with that grader's deterministic checks.
     status: pending

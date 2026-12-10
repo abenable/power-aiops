@@ -19,15 +19,24 @@ An empty mention gets a prompt rather than an investigation. If the question
 cannot be queued (the agent is halted, the API is down, or five questions are
 already waiting in that channel), the bot replies with the reason.
 
+A shared channel is not one person, so there the agent only looks: it has no
+tool that acts on a container and no network tool, whatever the mode. A
+schedule set from that channel and a run it delegates get no action either. In
+a DM it has every tool, and the operating policy decides, as on the web, which
+actions run, which wait for approval in the web chat and which are refused.
+Each question runs as you (`user:discord:<your id>`), and the audit log tags
+any action the run takes with that name. Your DMs with the bot show in the web
+app's History for admins only.
+
 ## Slash commands
 
 | Command | What it does |
 |---|---|
 | `/investigate <question>` | Free-form investigation, same as mentioning it. Keyed to the channel, so it joins the conversation. |
-| `/status` | Current container state and the configured endpoints, as a list. No model call. Endpoints are listed, not probed; `GET /status` on the API probes them. |
+| `/status` | The in-scope containers and the monitored endpoints, from the API's `GET /status`, with unreachable endpoints marked. No model call. |
 | `/report <service>` | Structured incident report for one service: summary, what happened, evidence, likely cause, next steps. It runs on the service's own thread (`report:<service>`), so it does not join the channel conversation, and the next report on that service sees this one. |
 | `/digest [daily\|weekly] [post_to_reports]` | Render the scheduled report's lists now, with no model call. Previews in place by default; `post_to_reports:true` sends the lists to the reports channel. The scheduled report adds the agent's summary, and for the weekly, why anything flapped. |
-| `/containers` | Docker containers grouped by status. |
+| `/containers` | In-scope containers grouped by status, from `GET /containers`. |
 | `/watching` | HTTP endpoints the monitor polls. |
 | `/watch <container>` | Add a container to the watch list. |
 | `/unwatch <container>` | Remove one. |

@@ -2,17 +2,20 @@ import type { UIMessage, UIMessageStreamWriter } from 'ai'
 import { createUIMessageStream, createUIMessageStreamResponse } from 'ai'
 import { z } from 'zod'
 import { COMMANDS, parseCommand } from '@/lib/commands'
-import { AGENT_API_URL, AgentApiError, agentFetch, agentJson } from './agent-api.server'
+import { agentFetch, agentJson } from './agent-api.server'
 
 type Writer = UIMessageStreamWriter<UIMessage>
 
+// The tool list is not the browser's to choose (an older tab may still send one; it is dropped here).
 export const ChatRequest = z.object({
   id: z.string().regex(/^web-[\w-]{1,64}$/),
   messages: z.array(z.custom<UIMessage>((m) => typeof m === 'object' && m !== null)).min(1).max(500),
-  tools: z.array(z.string().max(100)).max(50).optional(),
 })
 
 type Chat = z.infer<typeof ChatRequest>
+
+// Who the run is for (`user:<email>`), and who decided, for the audit log (`email (role)`). Both from the session.
+export type Who = { actor: string; operator: string }
 
 const Decided = z.object({
   type: z.literal('dynamic-tool'),
@@ -44,22 +47,6 @@ function askFirst(writer: Writer, name: string, input: Record<string, unknown>) 
   writer.write({ type: 'tool-approval-request', approvalId: toolCallId, toolCallId })
 }
 
-const OUTDATED = `The agent API at ${AGENT_API_URL} is older than this web app and cannot ask before running tools, so nothing was sent. Restart it: uv run python -m agent api --host 127.0.0.1`
-const UNAPPROVED =
-  'The agent ran a tool that was not approved, so the answer was stopped. The agent API is probably out of date: restart it.'
-
-// Approval must fail closed. `/tools` arrived with approval support, so an API without it would ignore the flag.
-let approvalSupported = false
-async function requireApprovalSupport() {
-  if (approvalSupported) return
-  try {
-    await agentJson('/tools')
-  } catch (error) {
-    throw error instanceof AgentApiError && error.status === 404 ? new Error(OUTDATED) : error
-  }
-  approvalSupported = true
-}
-
 async function* serverSentEvents(body: ReadableStream<Uint8Array>) {
   const decoder = new TextDecoder()
   let buffer = ''
@@ -76,34 +63,27 @@ async function* serverSentEvents(body: ReadableStream<Uint8Array>) {
   }
 }
 
-// Web chats always run with approval: the agent pauses before each tool call until the person decides.
+// The policy decides what waits for a person, as it does for Discord: the run pauses at an action it holds,
+// and the person approves or rejects it here. The run is the signed-in user's, on the `web` surface.
 async function runAgent(
   writer: Writer,
-  body: { thread_id: string; tools?: Array<string>; question?: string; report?: string; decisions?: Record<string, boolean> },
+  body: { thread_id: string; question?: string; report?: string; decisions?: Record<string, boolean> },
   signal: AbortSignal,
-  operator?: string,
+  who: Who,
 ) {
-  await requireApprovalSupport()
-  // A tab opened before the mode was lowered still asks for the acting tools; drop what the API no longer offers.
-  if (body.tools) {
-    const offered = new Set((await agentJson<{ tools: Array<{ name: string }> }>('/tools')).tools.map((t) => t.name))
-    body = { ...body, tools: body.tools.filter((t) => offered.has(t)) }
-  }
   // The signal ends this response only: the run belongs to the thread and goes on (the Stop button stops it).
   const response = await agentFetch('/investigate/stream', {
     method: 'POST',
-    body: JSON.stringify({ ...body, approval: true }),
+    body: JSON.stringify({ ...body, actor: who.actor, surface: 'web' }),
     signal,
     // Who decided, for the audit log; set only when resuming with decisions.
-    headers: operator ? { 'X-Operator': operator } : undefined,
+    headers: body.decisions ? { 'X-Operator': who.operator } : undefined,
   })
-  await relay(writer, response.body!, body.decisions ?? {})
+  await relay(writer, response.body!, body.decisions)
 }
 
-// The agent's events as chat parts. With `decisions`, only calls decided in this request may produce a result:
-// anything else ran without asking. A rejoined run (no decisions) was checked by the request that started it.
+// The agent's events as chat parts; a call rejected in this request shows as denied.
 async function relay(writer: Writer, body: ReadableStream<Uint8Array>, decisions?: Record<string, boolean>) {
-  const decided = new Set(Object.keys(decisions ?? {}))
   const denied = new Set(Object.entries(decisions ?? {}).flatMap(([id, ok]) => (ok ? [] : [id])))
   let open: string | null = null
   const close = () => {
@@ -123,10 +103,6 @@ async function relay(writer: Writer, body: ReadableStream<Uint8Array>, decisions
       close()
       writer.write({ type: 'tool-input-available', toolCallId: data.id, toolName: data.name, input: data.args, dynamic: true })
     } else if (event === 'tool_result') {
-      if (decisions && !decided.has(data.id)) {
-        close()
-        throw new Error(UNAPPROVED)
-      }
       writer.write(
         denied.has(data.id)
           ? { type: 'tool-output-denied', toolCallId: data.id }
@@ -172,7 +148,7 @@ type Status = {
   endpoints_down: Array<string>
 }
 
-async function runCommand(writer: Writer, name: string, arg: string, chat: Chat, signal: AbortSignal) {
+async function runCommand(writer: Writer, name: string, arg: string, chat: Chat, signal: AbortSignal, who: Who) {
   const code = (items: Array<string>) => items.map((i) => `\`${i}\``).join(', ')
   switch (name) {
     case 'status':
@@ -187,8 +163,8 @@ async function runCommand(writer: Writer, name: string, arg: string, chat: Chat,
     }
     case 'report': {
       if (!arg) return say(writer, 'Which service? Try `/report <service>`.')
-      // Through the agent with approval, like any question, so the report's tool calls ask first.
-      await runAgent(writer, { thread_id: chat.id, tools: chat.tools, report: arg }, signal)
+      // Through the agent, like any question: an action it wants to take waits as the policy says.
+      await runAgent(writer, { thread_id: chat.id, report: arg }, signal, who)
       return
     }
     case 'digest': {
@@ -230,7 +206,7 @@ function statusLine(status: Status) {
     : `All ${nodes}${status.containers.length} containers and ${status.endpoints.length} endpoints are up.`
 }
 
-async function resolveApprovals(writer: Writer, message: UIMessage, chat: Chat, signal: AbortSignal, operator: string) {
+async function resolveApprovals(writer: Writer, message: UIMessage, chat: Chat, signal: AbortSignal, who: Who) {
   const decisions: Record<string, boolean> = {}
   for (const part of message.parts) {
     const parsed = Approved.safeParse(part)
@@ -253,12 +229,12 @@ async function resolveApprovals(writer: Writer, message: UIMessage, chat: Chat, 
     }
   }
   if (Object.keys(decisions).length) {
-    await runAgent(writer, { thread_id: chat.id, tools: chat.tools, decisions }, signal, operator)
+    await runAgent(writer, { thread_id: chat.id, decisions }, signal, who)
   }
 }
 
-export function chatResponse(chat: Chat, signal: AbortSignal, operator: string): Response {
-  const { id, messages, tools } = chat
+export function chatResponse(chat: Chat, signal: AbortSignal, who: Who): Response {
+  const { id, messages } = chat
   const last = messages[messages.length - 1]
   const stream = createUIMessageStream({
     // Lets an approval's follow-up continue the assistant message that asked, instead of starting a new one.
@@ -266,12 +242,12 @@ export function chatResponse(chat: Chat, signal: AbortSignal, operator: string):
     execute: async ({ writer }) => {
       writer.write({ type: 'start' })
       if (last.role === 'assistant') {
-        await resolveApprovals(writer, last, chat, signal, operator)
+        await resolveApprovals(writer, last, chat, signal, who)
       } else {
         const text = last.parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('\n').trim()
         const command = parseCommand(text)
-        if (command) await runCommand(writer, command.name, command.arg, chat, signal)
-        else if (text) await runAgent(writer, { thread_id: id, tools, question: text }, signal)
+        if (command) await runCommand(writer, command.name, command.arg, chat, signal, who)
+        else if (text) await runAgent(writer, { thread_id: id, question: text }, signal, who)
       }
       writer.write({ type: 'finish' })
     },

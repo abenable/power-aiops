@@ -42,6 +42,18 @@ class FlatLLM(FakeLLM):
         return AIMessage(content=self._reply)
 
 
+class ToolsSeenLLM(FlatLLM):
+    """Answers at once, and records the tool names it was offered on each call."""
+
+    def __init__(self, seen, reply="ok"):
+        super().__init__(reply)
+        self._seen = seen
+
+    def bind_tools(self, tools, **kw):
+        self._seen.append({getattr(t, "name", None) or t["name"] for t in tools})
+        return self
+
+
 class RecordingLLM(FakeLLM):
     """Answers ``reply`` and records what the model was handed."""
 

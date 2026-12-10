@@ -36,7 +36,7 @@ uv run power-aiops bot     # in a second shell; it sends every question to the A
 
 Compose builds one image and runs two services from it: the bot, and the HTTP
 API bound to loopback (see [docs/api.md](docs/api.md)). The agent runs only in
-the API; the bot is its client. Point `PROMETHEUS_URL` and `LOKI_URL` at
+the API; the bot is its client, with only the Discord settings and the API key. Point `PROMETHEUS_URL` and `LOKI_URL` at
 your existing metrics and log servers; with either unset, those tools are simply
 unavailable.
 
@@ -76,7 +76,10 @@ cap its CPU, cap a node's power, and shed or restore a class of workloads on bat
 waits for an operator's approval in the web chat, or is refused, and
 `agent/policy.py` enforces that in code before any action runs. The shipped
 policy is `observe`, so out of the box every tool is a read and the agent only
-recommends. Every request, decision and action is written to an audit log. See
+recommends. In a shared Discord channel the agent has no action at all, since
+nobody there is one operator; a DM, the web chat and its own schedules follow the
+policy. Every request, decision and action is written to an audit log, tagged
+with the person the run was for. See
 [docs/architecture.md](docs/architecture.md#actions-and-the-operating-policy).
 
 ## Documentation

@@ -3,7 +3,19 @@
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx2 as httpx
+import pytest
+
+from agent import api
 from agent.alerting.discord import post_report, send_alert
+
+
+@pytest.fixture(autouse=True)
+def _bot_calls_the_api(monkeypatch):
+    """The bot reads and marks the outbox through the API, as it has no database of its own."""
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.ASGITransport(app=api.app), **kw))
+    monkeypatch.setattr(api.settings, "api_key", "")
 
 
 def test_send_alert_uses_embed():

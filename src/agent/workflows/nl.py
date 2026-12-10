@@ -10,7 +10,7 @@ from contextlib import suppress
 
 import discord
 
-from agent.bot.utils import refusal, submit
+from agent.bot.utils import refusal, submit, who
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,7 @@ async def handle_message(bot: discord.Client, message: discord.Message) -> None:
         question[:200],
     )
     try:
-        await submit(question, thread_id=str(message.channel.id))
+        await submit(question, thread_id=str(message.channel.id), **who(message.author, message.guild))
     except Exception as exc:
         logger.exception("natural-language handling failed")
         await message.reply(f"Something went wrong answering that: {refusal(exc)}")
