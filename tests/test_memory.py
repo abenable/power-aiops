@@ -1,10 +1,18 @@
 """Tests for the shared agent memory module."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
-from agent import memory
+from langchain_core.messages import AIMessage, HumanMessage
+
+import agent.watchlist.repository as repo
+from agent import agent as agent_mod
+from agent import memory, outbox, policy, runtime
+from agent.runtime import supervisor
+from agent.tools import memory as memory_files
+from agent.tools import schedule
 from agent.workflows import investigate
-from tests.conftest import FlatLLM, RecordingLLM, use_fake_llm
+from tests.conftest import FlatLLM, QueueLLM, RecordingLLM, use_fake_llm
 
 
 def test_thread_config_defaults_to_a_fresh_thread():
@@ -48,5 +56,144 @@ def test_concurrent_first_use_opens_one_connection(monkeypatch, tmp_path):
             assert [item async for item in a.alist(None)] == []
         finally:
             await memory.close_memory()
+
+    asyncio.run(scenario())
+
+
+# --- The memory files: read_memory and write_memory, and the weekly dream. ---
+
+
+def _model(monkeypatch, llm):
+    monkeypatch.setattr(agent_mod, "_AGENT", None)  # the cached graph holds the previous model
+    use_fake_llm(monkeypatch, llm)
+
+
+def _tool(name, config=None, call_id="m-1", **args):
+    """One call of a memory tool, as the agent makes it; returns the tool's text."""
+    tool = {"read_memory": memory_files.read_memory, "write_memory": memory_files.write_memory}[name]
+    call = {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+    return asyncio.run(tool.ainvoke(call, config=config or {"configurable": {"thread_id": "t-1"}})).content
+
+
+def test_agent_notes_outlast_the_thread_and_every_write_is_audited():
+    agent_md = memory_files.MEMORY_DIR / "agent.md"
+    assert _tool("read_memory") == "The agent memory is empty." and agent_md.read_text() == ""  # created on first use
+    _tool("write_memory", key="loki disk", text="Loki fills /var on pi1 weekly.")
+    agent_md.write_text(agent_md.read_text() + "\n## by hand\nA person's correction.\n")  # a person edits the file
+    _tool("write_memory", call_id="m-2", key="loki disk", text="Loki's retention is 7 days now.")
+    other = {"configurable": {"thread_id": "incident:loki"}}
+    assert _tool("read_memory", other, key="loki disk") == "Loki's retention is 7 days now."
+    assert "## by hand\nA person's correction." in _tool("read_memory", other)
+    assert _tool("write_memory", call_id="m-3", key="loki disk") == "Removed `loki disk` from agent memory."
+    assert agent_md.read_text() == "## by hand\nA person's correction.\n"
+    assert _tool("write_memory", key="never written") == "There is no note `never written` to remove."
+    assert _tool("write_memory", key="a", text="x\n## b\ny").startswith("`text` must not have a `## ` heading")
+
+    rows = [(r["thread_id"], r["event"], r["action"], r["target"], r["detail"]) for r in policy.audit_log()]
+    assert rows == [
+        ("t-1", "memory", "write_memory", "memory/agent.md", "loki disk: Loki fills /var on pi1 weekly."),
+        ("t-1", "memory", "write_memory", "memory/agent.md",
+         "loki disk: Loki's retention is 7 days now.\nwas: Loki fills /var on pi1 weekly."),
+        ("t-1", "memory", "write_memory", "memory/agent.md", "removed loki disk\nwas: Loki's retention is 7 days now."),
+    ]
+    # The longest note and the one it replaces both fit in the audit row, so an admin can put the old one back.
+    long = memory_files.MAX_NOTE * "o"
+    _tool("write_memory", call_id="m-4", key="k" * 80, text=long)
+    _tool("write_memory", call_id="m-5", key="k" * 80, text=long.upper())
+    assert policy.audit_log()[-1]["detail"].endswith(f"was: {long}")
+
+
+def test_org_memory_is_read_only_and_user_memory_is_the_run_actors_own():
+    org = memory_files.MEMORY_DIR / "org.md"
+    org.parent.mkdir(parents=True)
+    org.write_text("## change window\nNo restarts during exams.\n")
+    assert _tool("write_memory", scope="org", key="change window", text="Any time.").startswith("Refused: the org memory")
+    assert org.read_text() == "## change window\nNo restarts during exams.\n" and policy.audit_log() == []
+    assert _tool("read_memory", scope="org", key="change window") == "No restarts during exams."
+
+    assert _tool("read_memory", scope="team").startswith("`scope` must be one of")
+    nobody = "This run has no person on it, so there is no user memory to use."
+    assert _tool("write_memory", scope="user", key="k", text="x") == nobody
+    service = {"configurable": {"thread_id": "goal:lab", "actor": "service:power-aiops"}}
+    assert _tool("read_memory", service, scope="user") == nobody
+
+    alice = {"configurable": {"thread_id": "web-1", "actor": "user:alice@lab"}}
+    bob = {"configurable": {"thread_id": "web-1", "actor": "user:bob/../agent"}}
+    _tool("write_memory", alice, scope="user", key="style", text="Wants short answers.")
+    assert _tool("read_memory", alice, scope="user", key="style") == "Wants short answers."
+    assert _tool("read_memory", bob, scope="user") == "The user memory is empty."
+    assert sorted(p.name for p in (memory_files.MEMORY_DIR / "users").iterdir()) == ["user:alice@lab.md", "user:bob_.._agent.md"]
+    (row,) = policy.audit_log()
+    assert (row["actor"], row["target"]) == ("user:alice@lab", "memory/users/user:alice@lab.md")
+
+
+def test_a_note_is_read_by_a_later_run_through_the_tool_not_the_prompt(monkeypatch):
+    """Nothing from memory is put in the system prompt: a later run on another thread reads it only by calling read_memory."""
+    write = {"name": "write_memory", "args": {"scope": "agent", "key": "pi2", "text": "pi2 reboots after a power cut."},
+             "id": "w-1", "type": "tool_call"}
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[write]), AIMessage(content="Noted.")]))
+    assert asyncio.run(investigate.investigate("remember that pi2 reboots after a cut", "4242")) == "Noted."
+    (row,) = policy.audit_log()
+    assert (row["thread_id"], row["call_id"]) == ("4242", "w-1")
+
+    seen: list[str] = []
+    read = {"name": "read_memory", "args": {"key": "pi2"}, "id": "r-1", "type": "tool_call"}
+
+    class Reader(QueueLLM):
+        async def ainvoke(self, messages, **kw):
+            seen.append("\n".join(str(m.content) for m in messages))
+            return await super().ainvoke(messages, **kw)
+
+    _model(monkeypatch, Reader([AIMessage(content="", tool_calls=[read]), AIMessage(content="It reboots.")]))
+    asyncio.run(investigate.investigate("why did pi2 go down?", "web-7"))
+    assert "pi2 reboots after a power cut." not in seen[0]
+    assert "pi2 reboots after a power cut." in seen[1]
+
+
+def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(monkeypatch):
+    for name, value in (("discord_reports_channel_id", 10), ("discord_incident_channel_id", 20),
+                        ("discord_status_channel_id", None)):
+        monkeypatch.setattr(runtime.settings, name, value)
+    now = datetime.now(UTC)
+    runtime.seed(now)
+    (row,) = [r for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"]
+    assert row["thread_id"] == "dream" and row["next_at"] == schedule._at(now + timedelta(days=7))
+    schedule.set_next(row["id"], now)  # a week on
+
+    async def scenario():
+        _model(monkeypatch, FlatLLM("Loki ran out of disk."))
+        await supervisor.submit({"messages": [HumanMessage(content="This alert was just posted: loki down")]},
+                                runtime._config("incident:loki", "incident"))
+        await investigate.investigate("No: someone stopped loki by hand.", "incident:loki")  # a person's correction
+        await investigate.investigate("Unrelated chat in a channel.", "4242")
+        repo.record_event("loki", "container", "down")
+        policy.record("incident:loki", {"id": "c-1", "name": "restart_container", "args": {"container": "loki"}},
+                      "refused", "observe", "observe mode")
+        outbox_before = outbox.pending()
+
+        seen: list[str] = []
+
+        class Dreamer(RecordingLLM):  # a transition lands while the dream runs, which takes over a second
+            async def ainvoke(self, messages, **kw):
+                repo.record_event("grafana", "container", "down")
+                await asyncio.sleep(1.1)
+                return await super().ainvoke(messages, **kw)
+
+        _model(monkeypatch, Dreamer(seen, reply="Added `loki stops`.", flat=True))
+        await runtime.fire_due(now + timedelta(minutes=1))
+        await asyncio.gather(*supervisor.runs)
+        message = next(s for s in seen if s.startswith("Dream:"))
+        assert "refused `restart_container` loki on incident:loki: observe mode" in message
+        assert "`loki` (container) down" in message and "grafana" not in message
+        assert "on incident:loki: No: someone stopped loki by hand." in message
+        assert "This alert was just posted" not in message and "Unrelated chat" not in message
+        assert outbox.pending() == outbox_before  # the dream posts nothing
+        assert [r["next_at"] for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"] == [
+            schedule._at(now + timedelta(days=7, minutes=1))]
+
+        # The next dream starts where this one started, so it has what was written while this one ran.
+        again = await runtime.dream_question(now + timedelta(days=7))
+        assert "on incident:loki: No: someone stopped loki by hand." not in again
+        assert "`grafana` (container) down" in again
 
     asyncio.run(scenario())

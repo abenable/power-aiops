@@ -13,7 +13,7 @@ todos:
     status: completed
   - id: memory
     content: Add markdown memory files for the agent, for each user, and a read-only org file, with read_memory and write_memory on the same agent. Seed a weekly dream run that compacts the event log, the audit, and thread corrections into the agent file. Every memory file is read through read_memory; none is prepended to the system prompt. Pass a stable thread id from incident, report, and weekly runs.
-    status: pending
+    status: completed
   - id: steering
     content: Queue one run per thread, with interactive runs ahead of background runs. A second message waits; an interrupt cancels at the last checkpoint and the new message is the next run. Add a delegate tool that starts a child run and returns. Store stream events so a client can disconnect and another client can rejoin.
     status: completed

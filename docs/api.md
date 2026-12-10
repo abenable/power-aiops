@@ -31,7 +31,7 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `GET` | `/halt` | `{"halted": false}`, or `{"halted": true, "at": ..., "by": ...}` while the agent is halted. |
 | `POST` | `/halt` | Halts the agent. The supervisor cancels every run in flight and refuses new ones, and a run that gets past it ends before its next model call with a fixed sentence. The halt is stored in `agent.db`, so a restart stays halted. Alerts still post and the mode does not change. Halting twice changes nothing. Logged to the audit log as event `halt`. Returns what `GET /halt` returns. The web app lets only an admin call it. |
 | `DELETE` | `/halt` | Lifts the halt, logged as event `unhalt`. A run the halt cancelled is not resumed; the next message on its thread continues it. |
-| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, and each change of mode or halt. Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, empty on the agent's own. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
+| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, each change of mode or halt, and each change the agent made to a memory file (event `memory`, action `write_memory`, target `memory/<file>`, the new note and the old one in `detail`). Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, empty on the agent's own. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
 | `POST` | `/report` | `{"service": "..."}` → a structured incident report, on the thread `report:<service>`. |
 | `GET` | `/digest/{daily\|weekly}` | Render a digest's lists without waiting for its scheduled hour, with no model call. The scheduled digest is a run of the agent that adds a summary. |
 | `GET` | `/watchlist` | Containers pinned into monitoring scope. |
@@ -101,7 +101,7 @@ acting tools, and only as the operating policy allows; at `observe` it has none.
 
 Only the API opens `memory.db`. Conversations are keyed by `thread_id`. The bot
 uses Discord channel ids and `report:<service>`, and the runtime uses
-`incident:<name>`, `digest:daily`, `digest:weekly`, `goal:lab`, `bg:<thread>:<n>` (delegated runs) and `fallback`,
+`incident:<name>`, `digest:daily`, `digest:weekly`, `goal:lab`, `dream`, `bg:<thread>:<n>` (delegated runs) and `fallback`,
 so pass API thread ids that cannot collide with those if you do not want to
 share their history. `GET /threads` leaves out `fallback`, which holds the
 outage fallback's state, not a conversation.

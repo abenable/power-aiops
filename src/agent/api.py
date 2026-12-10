@@ -18,6 +18,7 @@ from agent.runtime import Busy, Halted, supervisor
 from agent.tools import (
     ACTION_TOOLS,
     DOCKER_TOOLS,
+    MEMORY_TOOLS,
     NETWORK_TOOLS,
     NODE_TOOLS,
     POWER_TOOLS,
@@ -250,7 +251,7 @@ async def tools() -> dict:
             return "network"
         if tool in POWER_TOOLS:
             return "power"
-        if tool in SCHEDULE_TOOLS:
+        if tool in SCHEDULE_TOOLS or tool in MEMORY_TOOLS:
             return "agent"
         return "docker" if tool in DOCKER_TOOLS else "prometheus" if tool in PROMETHEUS_TOOLS else "loki"
 

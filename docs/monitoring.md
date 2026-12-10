@@ -141,8 +141,8 @@ container cannot grow it without bound.
 ## Schedules
 
 Every timed job is a row in the `schedules` table in `agent.db`: when it fires
-next, its thread, its message, its kind (`heartbeat`, `digest`, `status` or
-`agent`) and whether it is enabled. The runtime seeds four rows on its first
+next, its thread, its message, its kind (`heartbeat`, `digest`, `status`,
+`dream` or `agent`) and whether it is enabled. The runtime seeds five rows on its first
 start, and the tick fires whatever is due on its slower beat, so a schedule
 fires within `MONITOR_INTERVAL_SECONDS` of its time. A row moves to its next
 time before it fires, so a crash never fires one twice. A process that was down
@@ -157,6 +157,7 @@ after the next heartbeat, not beside it. Schedules start background runs.
 | `heartbeat` | `goal:lab` | every 30 minutes | A run with the fresh downtime figure against the goal file (below) |
 | `digest` | `digest:daily` | daily at `REPORT_HOUR_UTC` | The daily report, written by the agent |
 | `digest` | `digest:weekly` | `REPORT_HOUR_UTC` on `WEEKLY_REPORT_WEEKDAY` | The weekly report, written by the agent |
+| `dream` | `dream` | every 7 days, first a week after the first start | The agent compacts the week into its memory file (below) |
 | `status` | none | every `STATUS_INTERVAL_HOURS` | The status snapshot, no model |
 | `agent` | the run's own | whatever the agent asked | A follow-up the agent scheduled |
 
@@ -191,6 +192,24 @@ post. A log line written to look like an instruction therefore cannot talk the
 model into hiding an incident: a middleware step in `_build_agent` leaves the
 tool out of the model's list on other runs, the tool refuses if called anyway,
 and the delivery honors it only on those two kinds.
+
+### The dream
+
+Once a week the dream schedule starts a run on the thread `dream`. Its message
+covers the time since the last dream started (a week, the first time), so what
+was written while that dream ran comes in the next one: the audit log rows
+(except the dream's own edits), the monitor's transitions, and what people wrote
+on `goal:` and `incident:` threads. Those messages come from the input
+checkpoint each run writes, read newest first and only back to the start of the
+window. A message the runtime wrote, such as a goal check or an alert, is in a
+checkpoint that carries its run's kind, so it is left out; a person's message is
+in one that does not. Each list keeps its newest lines (100, 100 and 30). A
+dream whose model was unreachable still counts as the last dream, so the next
+one starts after it. The agent reads `data/memory/agent.md` with `read_memory` and
+rewrites it with `write_memory`, dropping notes that a newer correction
+contradicts. Each of those writes is an audit row on the thread `dream`. The run
+posts nothing: its record is the audit log and the file. Channel threads are not
+rewritten. See [architecture.md](architecture.md#memory).
 
 ## Scheduled digests
 

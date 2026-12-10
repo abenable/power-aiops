@@ -183,7 +183,7 @@ into the container as `/app/data`).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. The checkpoints (`memory.db`) and the goal file (`goals/lab.md`) sit in the same folder. |
+| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. The checkpoints (`memory.db`), the goal file (`goals/lab.md`) and the memory files (`memory/`) sit in the same folder. |
 
 Conversation checkpoints live in `memory.db` beside it, derived rather than
 configured separately, and opened only by `agent/memory.py`.

@@ -1,6 +1,6 @@
 """Schedules: the runs the runtime starts on a timer (``agent/runtime.py``), and the agent's tools for its own runs.
 
-One row per schedule in ``agent.db``. The runtime seeds the heartbeat, the two digests and the
+One row per schedule in ``agent.db``. The runtime seeds the heartbeat, the two digests, the dream and the
 status clock; ``schedule_run`` adds rows of kind ``agent``. ``delegate`` hands work to a background
 run now. None of these tools is an action, so observe mode keeps them, and none runs the graph itself.
 """
@@ -15,7 +15,7 @@ from langchain_core.tools import tool
 
 from agent.config.settings import DB_PATH
 
-KINDS = ("heartbeat", "digest", "status", "agent")
+KINDS = ("heartbeat", "digest", "status", "agent", "dream")
 # The runs that may stay quiet. Incident and digest runs always post, so a log line written to
 # look like an instruction cannot talk the model into hiding one.
 QUIET_KINDS = ("heartbeat", "agent")

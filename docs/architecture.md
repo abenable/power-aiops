@@ -171,17 +171,17 @@ sends the decision. A run a person stopped is not resumed.
 ### Delivery
 
 A run the tick started carries its kind in the config (`incident`, `digest`,
-`heartbeat` or `agent`), and its row keeps it, so a resumed run keeps it too.
-A Discord message runs as kind `chat`, and so does a web stream on a Discord
-channel's thread. When such a run ends, the supervisor puts its reply on the
-outbox for the channel its thread belongs to: `incident:` threads to the
+`heartbeat`, `dream` or `agent`), and its row keeps it, so a resumed run keeps
+it too. A Discord message runs as kind `chat`, and so does a web stream on a
+Discord channel's thread. When such a run ends, the supervisor puts its reply
+on the outbox for the channel its thread belongs to: `incident:` threads to the
 incident channel, the digests and `goal:lab` to the reports channel, a Discord
 channel's own thread back to that channel (a `chat` reply as plain text, the
-rest as embeds). A heartbeat or follow-up run that called `stay_quiet` posts
-nothing. A run that raised posts the error instead. A run that pauses for
-approval posts where to approve it; the web's later decision answers in the web
-only. Any other run answers whoever waits on it, or the clients following its
-thread.
+rest as embeds). The dream posts nothing. A heartbeat or follow-up run that
+called `stay_quiet` posts nothing. A run that raised posts the error instead. A
+run that pauses for approval posts where to approve it; the web's later
+decision answers in the web only. Any other run answers whoever waits on it,
+or the clients following its thread.
 
 ### Delegated runs
 
@@ -252,7 +252,8 @@ hold a lock the agent is waiting on.
 
 There is one thread per Discord channel or DM, keyed by `thread_id`. Ask a
 follow-up in the same channel and the earlier turn is there; ask in another
-channel and it is not. Nothing recalls across threads.
+channel and it is not. The checkpoints are conversation state. What the agent
+learned and wants on another thread goes in the memory files below.
 
 Threads survive a restart. The saver is opened inside an `AsyncExitStack`
 held for the life of the API process, and `close_memory()` has to run before the
@@ -263,6 +264,36 @@ supervisor's `stop()` runs it. Long threads stay bounded because
 `thread_config(thread_id)` returns `{"configurable": {"thread_id": ...}}`, which
 is the only handle on a conversation. There is deliberately no external API to
 read or delete a stored thread.
+
+### Memory files
+
+Notes that outlast a thread are markdown files under `data/memory/`, one
+`## key` section per note, so a person can open and correct them:
+
+| File | Whose | Written by |
+|---|---|---|
+| `agent.md` | the agent's notes on the lab | `write_memory` (scope `agent`), on any run and in the weekly dream |
+| `users/{actor}.md` | the person on the run | `write_memory` (scope `user`) |
+| `org.md` | the operator's | a person only; `write_memory` refuses it |
+
+A missing file is created empty on first use. `read_memory` reads a scope's
+whole file or one key; `write_memory` replaces one key's note, or removes it
+when the text is empty, and leaves the rest of the file as it is, hand edits
+included. A note is at most 900 characters, so the new note and the old one both
+fit in its audit row, and it may not hold a `## ` line, which would start another
+note. The key and the note go through `scrub()` first.
+User memory needs the run's `actor` in its config, which the identity stage of
+`docs/plans/persistent-agent-runtime.md` adds; until then, and on a service run,
+the tool says there is no person on the run. Each write is an audit row (event
+`memory`) with the new note and the old one, written in the same transaction as
+the file, so an admin can see what changed.
+
+No memory file is put in the system prompt. The model reads a note only by
+calling `read_memory`, so a line copied from a log into a note is one tool
+result it weighs, not an instruction to every run. The system prompt and
+`policy.toml` stay the seed. The weekly dream compacts the week into `agent.md`
+(see [monitoring.md](monitoring.md#the-dream)). Neither tool is an action, so
+observe mode keeps them.
 
 ## Tools
 
@@ -275,12 +306,15 @@ the model when to reach for it and which discovery call to make first.
 | Prometheus | `list_metric_names`, `get_label_values`, `query_prometheus`, `query_prometheus_range` |
 | Loki | `get_loki_label_values`, `query_loki`, `query_loki_range`, `ssh_logins`, `privilege_events` |
 | Nodes (only with `NODES` set) | `list_nodes`, `node_status`, `node_inspect`, `node_journal`, `read_node_file` |
-| Agent (always) | `schedule_run`, `stay_quiet` |
+| Agent (always) | `schedule_run`, `stay_quiet`, `read_memory`, `write_memory` |
 
 **Schedule tools** (`agent/tools/schedule.py`). `schedule_run` adds, moves or
 deletes a later run of the agent on the calling run's own thread, and
 `stay_quiet` keeps a heartbeat or follow-up run from posting. Neither is an
 action, so observe mode keeps them. See [monitoring.md](monitoring.md#schedules).
+
+**Memory tools** (`agent/tools/memory.py`). `read_memory` and `write_memory`
+take a scope (`agent`, `user` or `org`) and a key. See [Memory files](#memory-files).
 
 **Security tools** (`agent/tools/security.py`). `ssh_logins` and
 `privilege_events` read sshd, sudo and the user and group tools from the nodes'
@@ -401,7 +435,8 @@ Thin wrappers that give the shared agent a question and a thread.
 | `workflows/nl.py` | `handle_message(bot, message)` | DMs and `@mentions`, queued with `POST /investigate` (`wait: false`) on the channel id as the thread. The bot marks the message seen and returns; the answer comes on the outbox. A refused submit gets a reply saying why. |
 
 The monitor's incident investigation runs on `incident:{rule}` and the weekly
-digest's **Why** on `digest:weekly`, so each continues its own thread.
+digest's **Why** on `digest:weekly`, so each continues its own thread. The
+weekly dream reads what people wrote on the incident threads and on `goal:lab`.
 
 ## Storage
 
@@ -412,7 +447,8 @@ Two SQLite files under `data/`:
 | `agent.db` | `watched_containers`, `events`; `audit`, `halt`, `model_calls`; `runs`, `run_events` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/runtime.py` (sync) |
 | `memory.db` | conversation checkpoints | `agent/memory.py` (async, sole connection) |
 
-`DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it.
+`DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it,
+and so are the goal file `goals/lab.md` and the memory files in `memory/`.
 
 ## Configuration
 
