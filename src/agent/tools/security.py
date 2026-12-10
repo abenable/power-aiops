@@ -646,8 +646,9 @@ async def unblock_address(node: str, address: str) -> str:
 
 
 def _comment(text: str) -> str:
-    """A key's comment, shown only when it is a plain name: anyone who can add a key writes it."""
-    return text if re.fullmatch(r"[\w.@+-]{1,40}", text) else ("(comment hidden)" if text else "")
+    """A key's comment, shown only when it is a plain name of one or two words: anyone who can add a key writes it."""
+    plain = len(text) <= 40 and re.fullmatch(r"[\w.@+-]+( [\w.@+-]+)?", text)
+    return text if plain else ("(comment hidden)" if text else "")
 
 
 @tool

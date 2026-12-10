@@ -170,6 +170,15 @@ def _sessions():
     return out
 
 
+def _sshd():
+    out = {}
+    for line in run(["sshd", "-T"]).splitlines():
+        key, _, value = line.partition(" ")
+        if key.lower() in SSHD_KEYS:  # OpenSSH 10 (Ubuntu 26.10) prints them in camel case
+            out[key.lower()] = value
+    return out
+
+
 def _listening():
     out = []
     for row in run(["ss", "-Htlnup"]).splitlines():
@@ -180,7 +189,9 @@ def _listening():
         if local.startswith(("127.", "[::1]", "[::ffff:127.")) or "%lo:" in local:
             continue
         names = sorted(set(re.findall(r'\("([^"]+)"', row)))
-        out.append({"proto": f[0], "local": local, "process": ",".join(names)})
+        entry = {"proto": f[0], "local": local, "process": ",".join(names)}
+        if entry not in out:  # tailscaled opens one socket per CPU on the same port
+            out.append(entry)
     return out
 
 
@@ -212,17 +223,12 @@ def inventory():
         for name in sorted(os.listdir(QUARANTINE)):
             if name.endswith(".jsonl") and USER.match(name[:-6]):
                 quarantined += [{"user": name[:-6], "fp": e["fp"], "file": e["file"]} for e in _quarantined(name[:-6])]
-    sshd = {}
-    for line in run(["sshd", "-T"]).splitlines():
-        key, _, value = line.partition(" ")
-        if key in SSHD_KEYS:
-            sshd[key] = value
     return {
         "users": users,
         "groups": groups,
         "keys": keys,
         "quarantined": quarantined,
-        "sshd": sshd,
+        "sshd": _sshd(),
         "listening": _listening(),
         "sessions": _sessions(),
     }

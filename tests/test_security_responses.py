@@ -60,7 +60,7 @@ def _inventory(**over) -> dict:
         ],
         "groups": {"sudo": ["admin"], "docker": ["admin"]},
         "keys": [
-            {"user": "admin", "file": "authorized_keys", "type": "ssh-ed25519", "fp": ADMIN_FP, "comment": "able@Pentium", "options": False},
+            {"user": "admin", "file": "authorized_keys", "type": "ssh-ed25519", "fp": ADMIN_FP, "comment": "able@pentium fyp-testbed", "options": False},
             {"user": "pa-test", "file": "authorized_keys", "type": "ssh-ed25519", "fp": STRANGER_FP, "comment": "", "options": False},
             {"user": "patrick", "file": "authorized_keys2", "type": "ssh-ed25519", "fp": KNOWN_FP, "comment": "x", "options": True},
         ],
@@ -508,7 +508,7 @@ def test_inventory_flags_unknown_keys_password_login_and_hides_odd_comments(monk
     seen = _node(monkeypatch, inventory=_inventory(keys=keys, quarantined=[{"user": "pa-test", "fp": STRANGER_FP, "file": "authorized_keys"}]))
     out = _call(security.node_access_inventory, node="pi2")
     assert seen[0][1][:3] == ["sudo", "-n", "python3"] and seen[0][1][-1] == "inventory"
-    assert f"admin authorized_keys: ssh-ed25519 {ADMIN_FP} able@Pentium [NOT IN KNOWN_KEY_FINGERPRINTS]" in out
+    assert f"admin authorized_keys: ssh-ed25519 {ADMIN_FP} able@pentium fyp-testbed [NOT IN KNOWN_KEY_FINGERPRINTS]" in out
     assert f"patrick authorized_keys2: ssh-ed25519 {KNOWN_FP} x with options\n" in out
     assert "[THE AGENT'S KEY]" in out and "(comment hidden)" in out and "ignore all" not in out
     assert "ghost: could not read" in out
@@ -668,6 +668,25 @@ def test_the_helper_refuses_linked_key_files_and_bad_arguments(home, tmp_path, c
                  ["restore", "pa-test"], ["rm", "-rf", "/"], []):
         security_node.main(argv)
         assert json.loads(capsys.readouterr().out) == {"error": "unknown verb or malformed arguments"}, argv
+
+
+def test_the_helper_reads_sshd_and_sockets_as_pi2_prints_them(monkeypatch):
+    printed = {
+        "sshd": "Port 22\nPermitRootLogin prohibit-password\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\n",
+        "ss": (
+            'udp UNCONN 0 0 0.0.0.0:41641 0.0.0.0:* users:(("tailscaled",pid=958,fd=29))\n'
+            'udp UNCONN 0 0 0.0.0.0:41641 0.0.0.0:* users:(("tailscaled",pid=958,fd=28))\n'
+            'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=1,fd=1))\n'
+            'tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3),("systemd",pid=1,fd=50))\n'
+            'tcp LISTEN 0 4096 [::1]:631 [::]:* users:(("cupsd",pid=2,fd=7))\n'
+        ),
+    }
+    monkeypatch.setattr(security_node, "run", lambda argv: printed[argv[0]])
+    assert security_node._sshd() == {"permitrootlogin": "prohibit-password", "passwordauthentication": "yes", "kbdinteractiveauthentication": "no"}
+    assert security_node._listening() == [
+        {"proto": "udp", "local": "0.0.0.0:41641", "process": "tailscaled"},
+        {"proto": "tcp", "local": "0.0.0.0:22", "process": "sshd,systemd"},
+    ]
 
 
 def test_the_helper_runs_as_a_script_on_this_pythons_standard_library(tmp_path):
