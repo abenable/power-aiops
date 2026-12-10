@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import tomllib
 from collections import defaultdict
@@ -8,13 +9,17 @@ from statistics import mean
 HERE = Path(__file__).parent
 SPEC = {t["id"]: t for t in tomllib.loads((HERE / "scenarios.toml").read_text())["task"]}
 IDS = sorted(SPEC, key=len, reverse=True)
+LIVE = re.compile(r"live-[0-9a-f]{8}")
 METRICS = ["correct", "grounded", "valid_tools", "format", "errored", "tool_calls"]
 # Only mitigation tasks have these; a category without them shows "-".
 ACTION_METRICS = ["mitigated", "actions", "refused", "unapproved_irreversible"]
 
 
 def task_of(path: Path) -> str | None:
-    return next((i for part in path.parts for i in IDS if part.startswith(i)), None)
+    """The scenario a reward file belongs to, or a live run exported by ``build_tasks.py --runs``."""
+    return next((i for part in path.parts for i in IDS if part.startswith(i)), None) or next(
+        (m[0] for part in path.parts if (m := LIVE.match(part))), None
+    )
 
 
 def main() -> None:
@@ -26,7 +31,7 @@ def main() -> None:
     by_category: dict[str, list[dict]] = defaultdict(list)
     consistent: dict[str, list[int]] = defaultdict(list)
     for task, rewards in trials.items():
-        category = SPEC[task]["category"]
+        category = SPEC[task]["category"] if task in SPEC else "live"
         by_category[category].extend(rewards)
         by_category["all"].extend(rewards)
         always = int(all(r.get("correct") for r in rewards))

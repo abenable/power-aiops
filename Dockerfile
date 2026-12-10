@@ -13,6 +13,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
 RUN uv sync --frozen --no-dev
+# The eval's grader: the runtime scores each run that ends with its checks that need no lab.
+COPY eval/grade.py ./eval/grade.py
 # The power service (`python -m power.service`), run from /app.
 COPY power ./power
 

@@ -30,11 +30,13 @@ Or without Docker:
 
 ```bash
 uv sync
-uv run power-aiops bot
+uv run power-aiops api     # the agent runs here
+uv run power-aiops bot     # in a second shell; it sends every question to the API
 ```
 
 Compose builds one image and runs two services from it: the bot, and the HTTP
-API bound to loopback (see [docs/api.md](docs/api.md)). Point `PROMETHEUS_URL` and `LOKI_URL` at
+API bound to loopback (see [docs/api.md](docs/api.md)). The agent runs only in
+the API; the bot is its client, with only the Discord settings and the API key. Point `PROMETHEUS_URL` and `LOKI_URL` at
 your existing metrics and log servers; with either unset, those tools are simply
 unavailable.
 
@@ -57,13 +59,14 @@ The same thing is available as slash commands:
 | `/stop` | Kill switch: stop every agent action (sets observe mode) |
 | `/help` | The above, in Discord |
 
-It also runs unprompted: a background monitor alerts when a watched container
-stops, an endpoint stops answering, or a configured PromQL rule starts firing; a
-status snapshot posts every two hours; and a scheduled digest posts daily and
-weekly summaries.
+It also runs unprompted: a monitor alerts when a watched container stops, an
+endpoint stops answering, or a configured PromQL rule starts firing, and the
+agent looks into each one; a status snapshot posts every two hours; the agent
+writes daily and weekly reports; and every 30 minutes it checks watched-service
+downtime against the lab's goal.
 
 `power-aiops api` serves the same workflows over HTTP for anything that is not Discord
-— see [docs/api.md](docs/api.md).
+(see [docs/api.md](docs/api.md)).
 
 ## Read-only unless the policy says otherwise
 
@@ -73,7 +76,10 @@ cap its CPU, cap a node's power, and shed or restore a class of workloads on bat
 waits for an operator's approval in the web chat, or is refused, and
 `agent/policy.py` enforces that in code before any action runs. The shipped
 policy is `observe`, so out of the box every tool is a read and the agent only
-recommends. Every request, decision and action is written to an audit log. See
+recommends. In a shared Discord channel the agent has no action at all, since
+nobody there is one operator; a DM, the web chat and its own schedules follow the
+policy. Every request, decision and action is written to an audit log, tagged
+with the person the run was for. See
 [docs/architecture.md](docs/architecture.md#actions-and-the-operating-policy).
 
 ## Documentation

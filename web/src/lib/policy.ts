@@ -27,8 +27,12 @@ export type Policy = {
   actions: Record<string, boolean>
 }
 
-// `mode` is the operator changing the mode from the web (action set_mode, target policy), not an agent action.
-export type AuditEvent = 'asked' | 'approved' | 'rejected' | 'refused' | 'started' | 'done' | 'failed' | 'mode'
+// `mode` is the operator changing the mode (action set_mode, target policy), and `halt` and `unhalt` an admin
+// halting the agent or lifting the halt (target agent): operator controls, not agent actions. `memory` is the
+// agent changing one of its memory files (action write_memory, target memory/<file>). `ended` is a run the halt
+// or the hourly model-call cap ended before its next model call (action halt or spend).
+export type AuditEvent = 'asked' | 'approved' | 'rejected' | 'refused' | 'started' | 'done' | 'failed' | 'mode' | 'halt' | 'unhalt' | 'memory' | 'ended'
+export const CONTROL_EVENTS = new Set<AuditEvent>(['mode', 'halt', 'unhalt'])
 
 export type AuditEntry = {
   at: string
@@ -41,6 +45,9 @@ export type AuditEntry = {
   mode: Mode | ''
   detail: string
 }
+
+// GET /halt: whether every run is stopped, since when and by whom.
+export type Halt = { halted: boolean; at?: string; by?: string }
 
 // One recorded up/down transition (GET /events).
 export type AgentEvent = { target: string; kind: string; state: string; at: string }

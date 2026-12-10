@@ -1,12 +1,16 @@
-"""Natural-language questions: DMs and @mentions, routed through the same investigation loop as ``/investigate``."""
+"""Natural-language questions: DMs and @mentions, queued on the agent through the API.
+
+The bot does not wait for the run: the reply arrives on the outbox, in the same channel, so the
+gateway is never held for the length of an investigation.
+"""
 
 import logging
 import re
+from contextlib import suppress
 
 import discord
 
-from agent.bot.utils import split_discord_text
-from agent.workflows import investigate as investigator
+from agent.bot.utils import refusal, submit, who
 
 logger = logging.getLogger(__name__)
 
@@ -14,7 +18,7 @@ _MENTION_RE = re.compile(r"<@!?\d+>")
 
 
 async def handle_message(bot: discord.Client, message: discord.Message) -> None:
-    """Answer a DM or @mention; no-op for anything else."""
+    """Queue a DM or @mention for the agent and mark it seen; no-op for anything else."""
     if message.author == bot.user or message.author.bot:
         return
 
@@ -34,14 +38,10 @@ async def handle_message(bot: discord.Client, message: discord.Message) -> None:
         question[:200],
     )
     try:
-        async with message.channel.typing():
-            answer = await investigator.investigate(question, thread_id=str(message.channel.id))
+        await submit(question, thread_id=str(message.channel.id), **who(message.author, message.guild))
     except Exception as exc:
         logger.exception("natural-language handling failed")
-        await message.reply(f"Something went wrong answering that: {exc}")
+        await message.reply(f"Something went wrong answering that: {refusal(exc)}")
         return
-
-    chunks = split_discord_text(answer) or ["(empty answer)"]
-    await message.reply(chunks[0])
-    for chunk in chunks[1:]:
-        await message.channel.send(chunk)
+    with suppress(discord.DiscordException):  # seen; the answer follows in this channel
+        await message.add_reaction("\N{EYES}")

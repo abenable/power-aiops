@@ -15,9 +15,15 @@ Blank is treated as unset for string settings, so a placeholder like
 | `DISCORD_GUILD_ID` | unset | Sync slash commands to one guild (instant) instead of globally (up to an hour). |
 | `DISCORD_ALERT_CHANNEL_ID` | unset | Where down-alerts go. Unset disables them. |
 | `DISCORD_STATUS_CHANNEL_ID` | unset | Where recovery notices and the periodic status snapshot go. Unset disables the snapshot. |
-| `DISCORD_REPORTS_CHANNEL_ID` | unset | Where scheduled digests go. Unset disables them. A forum channel works, and each digest opens its own thread. |
-| `DISCORD_INCIDENT_CHANNEL_ID` | unset | Where an agent investigation is posted when a PromQL rule starts firing. Unset skips the investigation entirely. |
+| `DISCORD_REPORTS_CHANNEL_ID` | unset | Where scheduled digests go, and the replies of the heartbeat and of the agent's own schedules on threads that are not a Discord channel. Unset disables the digests. A forum channel works, and each digest opens its own thread. |
+| `DISCORD_INCIDENT_CHANNEL_ID` | unset | Where the agent's run on an incident is posted when a container, node or endpoint goes down or a rule starts firing. Unset skips the run entirely; the alert still goes out. |
 | `DISCORD_LOG_CHANNEL_ID` | unset | Mirror INFO+ logs into Discord, batched into one message per second. |
+
+Under Compose the bot reads no `.env`. It gets `DISCORD_BOT_TOKEN`,
+`DISCORD_GUILD_ID`, `DISCORD_LOG_CHANNEL_ID`, `DISCORD_REPORTS_CHANNEL_ID`,
+`API_KEY` and `API_PORT` from `docker-compose.yml`, which takes them from
+`.env`. The alert, status and incident channels are used by `api`, which puts
+each post on the outbox for the bot.
 
 ## LLM
 
@@ -39,7 +45,12 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | Variable | Default | Purpose |
 |---|---|---|
 | `MAX_TOOL_STEPS` | `20` | Tool calls allowed per run. The call that would exceed it is not executed and the run ends. Counts **tool calls**, not model turns. |
+| `MAX_CONCURRENT_RUNS` | `2` | Runs of the agent in flight at once, across conversations. Further runs queue; when a slot frees, a person's question starts before scheduled, incident and delegated work. Each conversation has one run at a time whatever this says. Raise it if the model server can take more parallel requests. |
+| `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached, logged in the audit as event `ended`, action `spend`. `0` allows none. Calls by the summarizer are not counted; a retry counts once it has happened. |
+| `MAX_RUNS_PER_THREAD_PER_HOUR` | `20` | Runs started with a new message on one conversation (a Discord channel or DM, a web chat, an incident thread) in the last hour, counted from the `runs` table. Past it the supervisor refuses the next one with `Busy`, so one busy channel cannot use up `MAX_MODEL_CALLS_PER_HOUR`, which the heartbeat, incidents and digests share. People's messages, scheduled follow-ups and a delegated run's answer all count, and a refused follow-up or answer is dropped (logged). An approval decision does not, and neither does a run resumed at startup. Read at every submit. `0` refuses every new message. |
+| `MAX_FOLLOW_UPS_PER_THREAD` | `5` | Follow-ups one conversation may have waiting at once: the rows `schedule_run` made on its thread, repeating ones included. Past it, `schedule_run` refuses a new one and lists the thread's rows to move or delete. `0` allows none. |
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
+| `AGENT_ENV` | `production` | Stored on every run as `agent_env`, so runs from a lab or a test database can be told apart from the real ones. Any string. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
 | `RANGE_MAX_HOURS` | `6` | Hard cap on the window of any range query. |
 | `POLICY_FILE` | `policy.toml` | The operating policy: which actions may run, on which containers, in which autonomy mode, and the outage fallback (`[power]`). Relative paths resolve against the repo root. Missing or invalid means observe, and no action runs. See [architecture.md](architecture.md#actions-and-the-operating-policy). |
@@ -67,7 +78,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `DOCKER_MONITOR` | `false` | Poll containers and alert when one stops. |
 | `DOCKER_NAME_FILTER` | blank | Only track containers whose name contains this. Blank tracks every container. The watch list is added on top either way. |
 | `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. `llm=https://llm.marconilab.org/health/liveliness` checks the model endpoint without a key. |
-| `MONITOR_INTERVAL_SECONDS` | `60` | Poll interval. Floored at 10s. |
+| `MONITOR_INTERVAL_SECONDS` | `60` | Interval of the node, container, endpoint and log-rule polls and of the schedule check. Floored at 10s. The PromQL rules and the outage fallback run every 5s regardless. |
 | `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules, evaluated every 5 s in their own loop, apart from the poll above. A rule fires when its query returns any series. A rule opens at most one investigation every 10 minutes, however often it flaps. Only the first `=` separates the name, so `up == 0` works. A rule can't contain a comma. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
 
 Rules for the testbed's node health, one per line here but joined with commas in
@@ -109,7 +120,7 @@ The router and tailnet tools are offered only at the access level the agent's cr
 
 The power service has its own settings (`POWER_HOST`, `POWER_PORT`, `POWER_TOKEN`,
 `POWER_DATA_DIR`, `POWER_CONFIG`), listed in its README. Keep `POWER_TOKEN` in `power.env`,
-not `.env`: `bot` and `api` read `.env`, and the agent must not hold the token that switches
+not `.env`: `api` reads `.env`, and the agent must not hold the token that switches
 the supply and relays.
 
 Set `COMPOSE_PROFILES=power` in `ctl`'s `.env` so the auto-deploy's
@@ -131,8 +142,13 @@ PROMETHEUS_ALERT_RULES=mains_off=power_mains_up == 0,
 
 The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while mains is off and the
 model can't be reached. It does only what the policy lets run without a person: listing a step
-doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. Its state is
-kept in `data/fallback.json`, beside the database.
+doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. It runs in
+the API process. Its state (the steps fired and the undos owed) is a checkpoint on the thread
+`fallback` in `data/memory.db`. A check that has nothing to do (mains up with nothing owed, or an
+outage still inside `ride_through_sec`, or observe mode) runs no graph and writes no checkpoint.
+An undo that works is added to the outcome of the recent incident run on each container or node
+it put back, if that target is still down and the run started after it went down. A paused container
+counts as down; a capped node does not, so a cap's undo is noted on no run.
 
 ## Scheduled digests and status
 
@@ -140,8 +156,13 @@ kept in `data/fallback.json`, beside the database.
 |---|---|---|
 | `REPORT_HOUR_UTC` | `5` | Hour (UTC) the daily digest posts. `5` is 08:00 in EAT (UTC+3). |
 | `WEEKLY_REPORT_WEEKDAY` | `0` (Monday) | Weekday the weekly digest also posts. |
-| `DIGEST_LOOKBACK_DAYS` | `7` | Window the weekly digest summarizes. |
+| `DIGEST_LOOKBACK_DAYS` | `7` | Window the weekly digest covers, and the window of the downtime figure on the goal thread. |
 | `STATUS_INTERVAL_HOURS` | `2` | How often the status snapshot posts. Floored at 1h. |
+
+These are rows in the `schedules` table, with the heartbeat (every 30 minutes);
+see [monitoring.md](monitoring.md#schedules). Each row's next time is worked
+out from these settings when it fires, so a change applies from the fire after
+the next one.
 
 The digest hour is expressed in UTC, not local time, so a deployment in another
 zone has to convert. The weekly digest posts on its weekday in addition to the
@@ -152,8 +173,8 @@ daily one, both at the same hour.
 | Variable | Default | Purpose |
 |---|---|---|
 | `API_HOST` | `127.0.0.1` | Interface `power-aiops api` binds. Without `API_KEY` it refuses to start on anything but loopback. |
-| `API_PORT` | `8000` | Port `power-aiops api` binds. |
-| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. |
+| `API_PORT` | `8000` | Port `power-aiops api` binds, and the port the bot calls on `127.0.0.1`. Compose passes it to the bot. |
+| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. Compose passes it to the bot, which sends it on every call. |
 
 ## The web app
 
@@ -174,7 +195,7 @@ into the container as `/app/data`).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. |
+| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. The checkpoints (`memory.db`), the goal file (`goals/lab.md`) and the memory files (`memory/`) sit in the same folder. |
 
 Conversation checkpoints live in `memory.db` beside it, derived rather than
 configured separately, and opened only by `agent/memory.py`.
@@ -183,7 +204,8 @@ configured separately, and opened only by `agent/memory.py`.
 
 `LANGSMITH_TRACING=false` by default. Enabling it adds an upload and retry stall
 to every LLM call, so only turn it on if you are actively reading the LangSmith
-dashboard.
+dashboard. The agent keeps its own record of runs, model calls and tool calls
+in `agent.db` either way ([architecture.md](architecture.md#traces)).
 
 ## A gotcha
 

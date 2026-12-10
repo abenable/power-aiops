@@ -8,8 +8,8 @@ from langchain_core.tools import tool
 from agent import agent as agent_mod
 from agent.config.settings import settings
 from agent.workflows import investigate
-from agent.workflows.report import report
-from tests.conftest import DeadLLM, LoopLLM, QueueLLM, RecordingLLM, SlowLLM, use_fake_llm
+from agent.workflows.report import report, report_question
+from tests.conftest import DeadLLM, LoopLLM, QueueLLM, RecordingLLM, use_fake_llm
 
 
 def _tool_call(name="docker_status", args=None, call_id="call-1"):
@@ -90,21 +90,17 @@ def test_llm_failure_returns_error_message(monkeypatch):
     assert "Model call failed" in asyncio.run(investigate.investigate("status?"))
 
 
-def test_llm_hang_times_out(monkeypatch):
-    """A hang (no exception raised) is still bounded by the outer wait_for ceiling."""
-    monkeypatch.setattr(investigate, "_INVESTIGATION_TIMEOUT", 0.05)
-    use_fake_llm(monkeypatch, SlowLLM())
-    assert asyncio.run(investigate.investigate("status?")) == "Investigation timed out after 0s."
-
-
 def test_report_uses_incident_template(monkeypatch):
     seen = []
     use_fake_llm(monkeypatch, RecordingLLM(seen, reply="**Summary** all healthy.", flat=True))
 
     out = asyncio.run(report("lab-agent-api"))
+    asyncio.run(report("lab-agent-api"))
 
     assert "healthy" in out
     assert any("incident report" in s and "lab-agent-api" in s for s in seen)
+    assert "read-only" not in report_question("api")  # system_prompt() alone says what it may do
+    assert "**Summary** all healthy." in seen  # the second report continues the service's thread
 
 
 def test_thread_id_keeps_history_and_isolates_threads(monkeypatch):

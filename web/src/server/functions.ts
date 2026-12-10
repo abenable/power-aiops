@@ -3,15 +3,16 @@ import { getCookie, getRequest, setResponseStatus } from '@tanstack/react-start/
 import { APIError } from 'better-auth/api'
 import { z } from 'zod'
 import type { AgentTool, Thread, TranscriptMessage } from '@/lib/transcript'
-import { sourceOf } from '@/lib/transcript'
+import { WEB_THREAD, sourceOf } from '@/lib/transcript'
 import type { AgentNode } from '@/components/node-table'
 import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
-import type { AgentEvent, AuditEntry, Policy } from '@/lib/policy'
+import type { AgentEvent, AuditEntry, Halt, Policy } from '@/lib/policy'
 import { ROLES, can, modePermission } from '@/lib/roles'
 import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
 import { auth, operator, signedInUser } from './auth.server'
+import { decide } from './chat.server'
 
 // The signed-in user if their role allows `permissions`; otherwise a 401 or 403 and the reason.
 async function allowed(permissions: Parameters<typeof can>[1]) {
@@ -19,6 +20,16 @@ async function allowed(permissions: Parameters<typeof can>[1]) {
   if (user && can(user.role, permissions)) return user
   setResponseStatus(user ? 403 : 401)
   throw new Error(user ? 'Only an admin can do that.' : 'Sign in first.')
+}
+
+// Discord DM transcripts, and the audit rows of DM runs, are for admins only: there is no link from a
+// Discord id to a web user. The API omits them unless asked, and is asked only for an admin.
+async function seesDMs() {
+  return (await signedInUser(getRequest().headers))?.role === 'admin'
+}
+
+async function dmQuery() {
+  return (await seesDMs()) ? '?include_dm=true' : ''
 }
 
 // null on the sign-in page; the request middleware keeps everyone else out of the rest.
@@ -37,7 +48,7 @@ export const listThreads = createServerFn()
     }),
   )
   .handler(async ({ data }) => {
-    const { threads } = await agentJson<{ threads: Array<Thread> }>('/threads')
+    const { threads } = await agentJson<{ threads: Array<Thread> }>(`/threads${await dmQuery()}`)
     const q = data.q?.toLowerCase()
     const matching = threads.filter(
       (t) =>
@@ -56,13 +67,39 @@ export const getThread = createServerFn()
   .validator(z.object({ threadId: z.string().min(1).max(100) }))
   .handler(async ({ data }) => {
     try {
-      return await agentJson<{ messages: Array<TranscriptMessage>; awaiting_approval: Array<string> }>(
-        `/threads/${encodeURIComponent(data.threadId)}`,
+      return await agentJson<{ messages: Array<TranscriptMessage>; awaiting_approval: Array<string>; running: boolean }>(
+        `/threads/${encodeURIComponent(data.threadId)}${await dmQuery()}`,
       )
     } catch (error) {
       if (error instanceof AgentApiError && error.status === 404) return null
       throw error
     }
+  })
+
+// The chat's Stop: closing the response leaves the run going, so this stops it (and anything queued behind it).
+export const stopRun = createServerFn({ method: 'POST' })
+  .validator(z.object({ threadId: z.string().regex(WEB_THREAD) }))
+  .handler(async ({ data }) => {
+    // Any role may chat, so any role may stop its own chat's run.
+    if (!(await signedInUser(getRequest().headers))) {
+      setResponseStatus(401)
+      throw new Error('Sign in first.')
+    }
+    return agentJson<{ stopped: number }>(`/threads/${encodeURIComponent(data.threadId)}/run`, { method: 'DELETE' })
+  })
+
+// Approve or reject what a run holds on a thread the web shows read-only, from its transcript. Any role may decide,
+// as in the chat; a Discord DM's, like its transcript, only an admin. The run goes on as the run it paused.
+export const decideHeld = createServerFn({ method: 'POST' })
+  .validator(z.object({ threadId: z.string().min(1).max(100), decisions: z.record(z.string().min(1).max(200), z.boolean()) }))
+  .handler(async ({ data }) => {
+    const user = await signedInUser(getRequest().headers)
+    if (!user) {
+      setResponseStatus(401)
+      throw new Error('Sign in first.')
+    }
+    const who = { actor: `user:${user.email}`, operator: operator(user) }
+    return { error: await decide(data.threadId, data.decisions, who, user.role === 'admin') }
   })
 
 export const listTools = createServerFn().handler(
@@ -116,12 +153,23 @@ export const setPolicyMode = createServerFn({ method: 'POST' })
     })
   })
 
+export const getHalt = createServerFn().handler(async () => agentJson<Halt>('/halt'))
+
+// Halts every run of the agent, or lifts the halt. Admins only.
+export const setHalt = createServerFn({ method: 'POST' })
+  .validator(z.object({ halted: z.boolean() }))
+  .handler(async ({ data }) => {
+    const user = await allowed({ policy: ['halt'] })
+    return agentJson<Halt>('/halt', { method: data.halted ? 'POST' : 'DELETE', headers: { 'X-Operator': operator(user) } })
+  })
+
 // Newest first; one thread's entries when threadId is given.
 export const listAudit = createServerFn()
   .validator(z.object({ threadId: z.string().min(1).max(100).optional(), limit: z.number().int().min(1).max(1000).default(500) }))
   .handler(async ({ data }) => {
     const query = new URLSearchParams({ limit: String(data.limit) })
     if (data.threadId) query.set('thread_id', data.threadId)
+    if (await seesDMs()) query.set('include_dm', 'true')
     return (await agentJson<{ entries: Array<AuditEntry> }>(`/audit?${query}`)).entries
   })
 

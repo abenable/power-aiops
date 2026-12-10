@@ -9,7 +9,6 @@ import re
 import shutil
 import subprocess
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import httpx2 as httpx
 import pytest
@@ -393,10 +392,18 @@ def test_the_rules_leave_out_known_keys(monkeypatch):
     assert rules["ssh_failed_logins_burst"].startswith("count by (node, addr) (") and rules["ssh_failed_logins_burst"].endswith("> 20")
 
 
+def _posted():
+    from agent import outbox
+
+    return [(r["title"], r["body"]) for r in outbox.pending()]
+
+
 def test_a_log_rule_alerts_and_opens_an_incident_when_it_starts_firing(monkeypatch):
     monkeypatch.setattr(monitor.settings, "discord_alert_channel_id", 1)
     monkeypatch.setattr(monitor.settings, "discord_status_channel_id", 2)
-    monkeypatch.setattr(monitor, "_log_rule_state", {})
+    # What the process before a restart stored: not firing. An event already in the window still alerts.
+    for name in security.log_rules():
+        monitor._changed("log_rule", name, "up")
     firing = {"ssh_failed_logins_burst"}
 
     async def query_range(logql, minutes, limit=100, timeout=10.0):
@@ -404,37 +411,31 @@ def test_a_log_rule_alerts_and_opens_an_incident_when_it_starts_firing(monkeypat
         hit = any(logql == security.log_rules()[name] for name in firing)
         return {"data": {"result": [{"metric": {"node": "pi1", "addr": "203.0.113.9"}, "values": [[0, "34"]]}] if hit else []}}
 
-    send, spawn = AsyncMock(), []
     monkeypatch.setattr(monitor.loki, "query_range", query_range)
-    monkeypatch.setattr(monitor.discord_alert, "send_alert", send)
-    monkeypatch.setattr(monitor, "_spawn_incident", lambda bot, name, query: spawn.append(name))
 
-    # The first poll after a restart: an event already in the window still alerts.
-    asyncio.run(monitor._poll_log_rules(None))
-    assert spawn == ["ssh_failed_logins_burst"]
-    assert send.await_args.kwargs["title"] == "Security rule firing"
-    assert "firing on pi1 from 203.0.113.9:" in send.await_args.args[1]
-    asyncio.run(monitor._poll_log_rules(None))  # still firing: no second alert
-    assert send.await_count == 1
+    downs = asyncio.run(monitor._poll_log_rules())
+    assert [name for name, _ in downs] == ["ssh_failed_logins_burst"]  # the tick opens its incident
+    ((title, body),) = _posted()
+    assert title == "Security rule firing" and "firing on pi1 from 203.0.113.9:" in body
+    assert asyncio.run(monitor._poll_log_rules()) == []  # still firing: no second alert
+    assert len(_posted()) == 1
     firing.clear()
-    asyncio.run(monitor._poll_log_rules(None))
-    assert send.await_args.kwargs["title"] == "Security rule resolved" and spawn == ["ssh_failed_logins_burst"]
+    assert asyncio.run(monitor._poll_log_rules()) == []
+    assert _posted()[-1][0] == "Security rule resolved"
 
 
 def test_an_unreachable_loki_stops_the_rules_at_the_first_and_resolves_nothing(monkeypatch):
-    monkeypatch.setattr(monitor, "_log_rule_state", {"ssh_login_unknown_key": True})
+    monitor._changed("log_rule", "ssh_login_unknown_key", "down")
     calls = []
 
     async def query_range(logql, minutes, limit=100, timeout=10.0):
         calls.append(logql)
         raise httpx.ConnectError("connection refused")
 
-    send = AsyncMock()
     monkeypatch.setattr(monitor.loki, "query_range", query_range)
-    monkeypatch.setattr(monitor.discord_alert, "send_alert", send)
-    asyncio.run(monitor._poll_log_rules(None))
-    assert len(calls) == 1 and send.await_count == 0
-    assert monitor._log_rule_state == {"ssh_login_unknown_key": True}
+    asyncio.run(monitor._poll_log_rules())
+    assert len(calls) == 1 and _posted() == []
+    assert monitor._changed("log_rule", "ssh_login_unknown_key", "down") is None  # still stored as firing
 
 
 def test_rule_sources_name_nodes_and_addresses_from_labels_only():

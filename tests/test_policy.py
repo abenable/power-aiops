@@ -2,8 +2,12 @@
 and the agent runs, holds or refuses each action accordingly, logging every step."""
 
 import asyncio
+import json
+import sqlite3
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -11,7 +15,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 
 from agent import agent as agent_mod
-from agent import policy
+from agent import policy, traces
 from agent.policy import (
     MODES,
     OBSERVE,
@@ -30,8 +34,9 @@ from agent.tools.actions import (
     start_container,
     stop_container,
 )
+from agent.runtime import supervisor
 from agent.workflows import investigate
-from tests.conftest import QueueLLM, use_fake_llm
+from tests.conftest import QueueLLM, RecordingLLM, ToolsSeenLLM, use_fake_llm
 
 # (mode, reversible, a rule names the action) -> verdict
 EXPECTED = {
@@ -260,12 +265,57 @@ def test_observe_gives_the_agent_no_actions_and_keeps_the_read_only_prompt():
 def test_self_heal_runs_a_named_action_and_logs_it(monkeypatch):
     _set_policy(SELF_HEAL)
     ran = _agent_asks_for(monkeypatch, _call())
-    events = _events("lab-api is down", "heal")
+    events = _events("lab-api is down", "heal", actor="user:discord:42", surface="discord-dm")
     assert [name for name, _ in events] == ["tool_call", "tool_result", "token", "done"]
     assert ran == ["pi1/lab-api"]
     assert _audit("heal") == ["started", "done"]
     entry = policy.audit_log("heal")[-1]
     assert (entry["action"], entry["target"], entry["mode"]) == ("restart_container", "pi1/lab-api", "self-heal")
+    # The agent's key did it, tagged with the person the run was for.
+    assert {r["actor"] for r in policy.audit_log("heal")} == {"user:discord:42"}
+
+
+SHARED = set(ACTIONS) | {t.name for t in network.NETWORK_TOOLS}
+
+
+def test_a_shared_discord_channel_is_offered_no_action_and_no_network_tool(monkeypatch):
+    _set_policy('mode = "recommend"')
+    monkeypatch.setattr(network.settings, "prometheus_url", "http://prom")  # network_status is bound
+    seen: list[set] = []
+    use_fake_llm(monkeypatch, ToolsSeenLLM(seen))
+    for surface in ("discord-channel", "discord-dm", "web", "schedule", "api"):
+        asyncio.run(investigate.investigate("status?", f"t-{surface}", surface=surface))
+    channel, dm, *others = seen
+    assert {"restart_container", "network_status", "docker_status"} <= dm
+    assert channel == dm - SHARED and "docker_status" in channel
+    assert all(o == dm for o in others)  # the same tools as configured_tools() binds, and the policy decides
+
+
+def test_a_shared_discord_channel_gets_the_read_only_prompt(monkeypatch):
+    """The prompt follows the tools the run is offered, so a channel run is not told it can act."""
+    _set_policy('mode = "recommend"')
+    seen: list[str] = []
+    use_fake_llm(monkeypatch, RecordingLLM(seen, flat=True))
+    asyncio.run(investigate.investigate("status?", "t-chan", surface="discord-channel"))
+    channel = seen[0]
+    seen.clear()
+    asyncio.run(investigate.investigate("status?", "t-web", surface="web"))
+    assert "read-only infrastructure-operations" in channel
+    assert "read-only infrastructure-operations" not in seen[0]
+
+
+def test_a_tool_a_shared_channel_lacks_is_refused_if_the_model_calls_it_anyway(monkeypatch):
+    """The graph would run any tool it holds, offered or not, so the gate refuses it, and never asks first."""
+    _set_policy('mode = "recommend"')  # anywhere else it would wait for a person's approval
+    probe = {"name": "network_status", "args": {}, "id": "n-1", "type": "tool_call"}
+    ran = _agent_asks_for(monkeypatch, _call(), probe)
+    events = _events("restart it", "chan", actor="user:discord:42", surface="discord-channel")
+    assert "approval_required" not in [name for name, _ in events]
+    results = [d for name, d in events if name == "tool_result"]
+    assert [r["status"] for r in results] == ["error", "error"] and ran == []
+    assert all("not available in a shared Discord channel" in r["content"] for r in results)
+    (row,) = policy.audit_log("chan")  # the action is logged; the network read just does not run
+    assert (row["event"], row["action"], row["actor"]) == ("refused", "restart_container", "user:discord:42")
 
 
 def test_recommend_holds_the_action_until_the_operator_approves(monkeypatch):
@@ -317,6 +367,26 @@ def test_the_audit_log_names_who_approved_rejected_or_changed_the_mode(monkeypat
     decided = {r["call_id"]: r["detail"] for r in policy.audit_log("who") if r["event"] in ("approved", "rejected")}
     assert decided["c1"] == "by able@example.com (admin)"
     assert decided["c2"].startswith("by op@example.com (operator): The person reviewing")
+    # The detail keeps what the web wrote; the actor is the person, as their own runs name them.
+    actors = {r["call_id"]: r["actor"] for r in policy.audit_log("who") if r["event"] in ("approved", "rejected")}
+    assert actors == {"c1": "user:able@example.com", "c2": "user:op@example.com"}
+    assert policy.audit_log("web")[-1]["actor"] == "user:able@example.com"
+    with sqlite3.connect(policy.DB_PATH) as conn:  # stored that way, so a query on the column finds one person
+        assert {a for (a,) in conn.execute("SELECT actor FROM audit WHERE event IN ('mode', 'approved')")} == {
+            "user:able@example.com"}
+
+
+def test_an_actor_written_as_email_and_role_reads_as_the_same_person():
+    """Rows from before runs carried `user:<email>` named the web's person as `email (role)`."""
+    policy.record("t", _call(call_id="c1"), "done", actor="user:able@example.com")
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        conn.execute("UPDATE audit SET actor = 'able@example.com (admin)'")
+    policy.record("t", _call(call_id="c2"), "done", actor="able@example.com (operator)")
+    policy.record("t", _call(call_id="c3"), "done", actor="user:discord:42")
+    policy.record("t", _call(call_id="c4"), "done", actor="service:power-aiops")
+    policy.record("t", _call(call_id="c5"), "mode", actor="discord:able (42)")  # the bot's /stop
+    assert [r["actor"] for r in policy.audit_log("t")] == [
+        "user:able@example.com", "user:able@example.com", "user:discord:42", "service:power-aiops", "user:discord:42"]
 
 
 def test_lowering_the_mode_stops_an_action_already_approved(monkeypatch):
@@ -374,6 +444,163 @@ def test_a_change_of_mode_reaches_the_cached_agent_without_a_restart(monkeypatch
     set_mode("observe")
     assert asyncio.run(agent_mod.get_agent()) is not observing
     assert not set(agent_mod._AGENT[0]) & set(ACTIONS)  # rebuilt without the acting tools
+
+
+def test_an_audit_log_from_before_agent_id_and_actor_gains_both():
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        conn.execute(
+            "CREATE TABLE audit (at TEXT NOT NULL, thread_id TEXT NOT NULL, call_id TEXT NOT NULL, event TEXT NOT NULL, "
+            "action TEXT NOT NULL, target TEXT NOT NULL, args TEXT NOT NULL, mode TEXT NOT NULL, detail TEXT NOT NULL, "
+            "UNIQUE (thread_id, call_id, event))"
+        )
+        conn.execute("INSERT INTO audit VALUES ('2026-12-01T00:00:00+00:00', 't', 'c1', 'done', 'x', 'y', '{}', 'confirm', '')")
+    policy.record("t", _call(call_id="c2"), "approved", actor="able@example.com (admin)")
+    assert [(r["agent_id"], r["actor"]) for r in policy.audit_log("t")] == [
+        ("power-aiops", ""),
+        ("power-aiops", "user:able@example.com"),
+    ]
+
+
+# --- The brakes on the model: the halt and the hourly cap ---
+
+CHECK = {"name": "docker_status", "args": {"container": "api"}, "id": "call-s", "type": "tool_call"}
+
+
+def _agent_checks(monkeypatch, during=lambda: None) -> QueueLLM:
+    """A model that calls docker_status once and then answers; ``during`` runs inside the tool."""
+
+    @tool
+    async def docker_status(container: str) -> str:
+        """Return the state of a Docker container (read-only)."""
+        during()
+        return "running"
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", docker_status)
+    return use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CHECK]), AIMessage(content="Up.")]))
+
+
+def _model_calls() -> list[tuple]:
+    with policy._audit_db() as conn:
+        return conn.execute("SELECT thread_id, status, rule FROM run_steps WHERE kind = 'model' ORDER BY id").fetchall()
+
+
+def test_a_halt_ends_the_run_before_its_next_model_call(monkeypatch):
+    # Set inside the run, the way a halt that lands between two model calls would be.
+    llm = _agent_checks(monkeypatch, during=lambda: policy.set_halt(True, by="able@example.com (admin)"))
+    assert asyncio.run(investigate.investigate("is the api up?", thread_id="halt")) == policy.HALTED
+    # The call the halt stopped is logged with its rule, and the audit says the halt ended the run.
+    assert len(llm._responses) == 1 and _model_calls() == [("halt", "done", ""), ("halt", "refused", "halt")]
+    assert [(r["event"], r["action"], r["detail"]) for r in policy.audit_log("halt")] == [("ended", "halt", policy.HALTED)]
+
+
+def test_the_hourly_cap_counts_model_calls_from_the_last_hour_only(monkeypatch):
+    monkeypatch.setattr(policy.settings, "max_model_calls_per_hour", 2)
+    now = datetime.now(UTC)
+    with policy._audit_db() as conn:
+        conn.executemany(
+            "INSERT INTO run_steps (at, run_id, thread_id, kind, name, status) VALUES (?, '', ?, 'model', 'm', 'done')",
+            [((now - timedelta(hours=2)).isoformat(timespec="seconds"), "old"),
+             ((now - timedelta(minutes=10)).isoformat(timespec="seconds"), "recent"),
+             ((now + timedelta(days=3)).isoformat(timespec="seconds"), "clock-stepped-back")],
+        )
+    llm = _agent_checks(monkeypatch)
+    answer = asyncio.run(investigate.investigate("is the api up?", thread_id="cap"))
+    # Only "recent" and the run's first call count: the old one and the one dated in the future do not.
+    assert "(MAX_MODEL_CALLS_PER_HOUR = 2)" in answer and len(llm._responses) == 1
+    assert _model_calls()[3:] == [("cap", "done", ""), ("cap", "refused", "spend")]
+    ([event, action, actor, detail],) = [(r["event"], r["action"], r["actor"], r["detail"]) for r in policy.audit_log("cap")]
+    assert (event, action, actor, detail) == ("ended", "spend", "local", answer)
+    # A refused call is not counted: the next run is refused at the same count, not a higher one.
+    assert "made 2 model calls" in asyncio.run(investigate.investigate("and now?", thread_id="cap"))
+
+
+def test_the_model_calls_table_run_steps_replaced_is_dropped():
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        conn.execute("CREATE TABLE model_calls (at TEXT NOT NULL, thread_id TEXT NOT NULL)")  # as the cap kept it
+    policy.halted()  # any connection to agent.db brings it up to date
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'model_calls'").fetchall() == []
+
+
+# --- Traces: every model and tool call is a row in run_steps ---
+
+
+def _steps(thread_id: str) -> list[tuple]:
+    with policy._audit_db() as conn:
+        return conn.execute(
+            "SELECT kind, name, args, rule, status, detail, tokens_in, tokens_out FROM run_steps "
+            "WHERE thread_id = ? ORDER BY kind, name, id", (thread_id,)
+        ).fetchall()
+
+
+def test_every_model_and_tool_call_is_a_step_with_scrubbed_args_and_the_rule_that_decided_it(monkeypatch):
+    @tool
+    async def docker_status(container: str) -> str:
+        """Return the state of a Docker container (read-only)."""
+        return "running, LOKI_TOKEN=abcdef123456"
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", docker_status)
+    read = {**CHECK, "args": {"container": "api password=hunter2hunter2"}}
+    used = {"input_tokens": 50, "output_tokens": 7, "total_tokens": 57}
+    use_fake_llm(monkeypatch, QueueLLM([
+        AIMessage(content="", tool_calls=[read, _call("api")], usage_metadata=used), AIMessage(content="Up."),
+    ]))
+    asyncio.run(investigate.investigate("is the api up?", thread_id="steps"))
+    first, second, (_, _, args, rule, status, detail, _, _), refused = _steps("steps")
+    # Each model call: what it was offered (observe mode: no action), its tokens, how it went.
+    assert first[1] == policy.settings.model_id and first[3:] == ("", "done", "", 50, 7)
+    assert "docker_status" in json.loads(first[2]) and not set(json.loads(first[2])) & set(ACTIONS)
+    assert second[4] == "done" and second[6] is None  # this answer said nothing about its tokens
+    # A read: scrubbed arguments and result, no rule.
+    assert json.loads(args) == {"container": "api password=[redacted]"}
+    assert (rule, status, detail) == ("", "done", "running, LOKI_TOKEN=[redacted]")
+    # An action the model called anyway: refused, with the rule from decide().
+    assert refused[:2] == ("tool", "restart_container") and refused[4] == "refused"
+    assert refused[3] == "`restart_container` on `api` is in observe mode"
+
+
+def test_a_model_call_that_raises_is_a_step_with_its_error_even_with_no_row_from_the_brake():
+    """A retry inside ModelRetryMiddleware has no row of its own from the brake."""
+
+    async def down(_request):
+        raise ConnectionError("endpoint down")
+
+    request = SimpleNamespace(tools=[SimpleNamespace(name="docker_status")])
+    with pytest.raises(ConnectionError):
+        asyncio.run(traces.trace.awrap_model_call(request, down))
+    [(kind, _, args, _, status, detail, _, _)] = _steps("")
+    assert (kind, json.loads(args), status, detail) == ("model", ["docker_status"], "error", "endpoint down")
+
+
+def test_a_trace_that_cannot_be_written_fails_no_call(monkeypatch, tmp_path):
+    """A retry after a failed trace would run the calls of that step again, actions included."""
+    monkeypatch.setattr(traces, "DB_PATH", tmp_path)  # a directory: every trace write fails
+    _agent_checks(monkeypatch)
+    assert asyncio.run(investigate.investigate("is the api up?", thread_id="no-trace")) == "Up."
+    traces.incident_outcome("api", "recovered")  # nor does an outcome the monitor or the fallback adds raise
+
+
+def test_an_action_cut_off_by_a_halt_is_logged(monkeypatch):
+    _set_policy(SELF_HEAL)
+
+    @tool
+    async def restart_container(container: str) -> str:
+        """Restart a container."""
+        await asyncio.sleep(5)
+        return "Restarted."
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "restart_container", restart_container)
+    use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[_call()]), AIMessage(content="Done.")]))
+
+    async def scenario():
+        asked = asyncio.create_task(investigate.investigate("lab-api is down", "heal"))
+        await asyncio.sleep(0.3)
+        await supervisor.halt(by="able@example.com (admin)")
+        return await asked
+
+    assert asyncio.run(scenario()) == policy.HALTED
+    (started, failed) = policy.audit_log("heal")
+    assert (started["event"], failed["event"]) == ("started", "failed") and "may have taken effect" in failed["detail"]
 
 
 # --- The acting tools themselves ---

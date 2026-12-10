@@ -6,26 +6,30 @@ operator's approval, or refuses it, whatever the model asked for, and writes eac
 step to the audit log. A missing or invalid policy file means observe-only.
 """
 
+import asyncio
 import fnmatch
 import functools
 import json
 import logging
 import re
 import sqlite3
+import time
 import tomllib
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from langchain.agents.middleware import HumanInTheLoopMiddleware
-from langchain_core.messages import ToolMessage
+from langchain.agents.middleware import HumanInTheLoopMiddleware, before_model
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.config import get_config
 
-from agent.config.settings import DB_PATH, POLICY_PATH
+from agent import traces
+from agent.config.settings import AGENT_ID, DB_PATH, POLICY_PATH, settings
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS, APPROVAL_ONLY
+from agent.tools.network import NETWORK_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +182,8 @@ def set_mode(new: str, path: Path | None = None, by: str | None = None) -> Polic
         raise ValueError("could not change the mode line alone, so the file was left as it was")
     with _audit_db() as conn:
         call = {"id": uuid.uuid4().hex, "name": "set_mode", "args": {"mode": new}}
-        _insert(conn, "web", call, "mode", new, f"{old.mode} → {new}" + (f" by {by}" if by else ""), target="policy")
+        detail = f"{old.mode} → {new}" + (f" by {by}" if by else "")
+        _insert(conn, "web", call, "mode", new, detail, target="policy", actor=by or "")
         path.write_text(text)  # inside the transaction: if the write fails, the log row is rolled back
     return policy
 
@@ -244,13 +249,13 @@ def verdict(call: dict) -> tuple[str, str, str]:
 
 # --- Audit log: every request for approval, decision, refusal and action. ---
 
-
 @contextmanager
 def _audit_db():
+    """``agent.db`` with the audit log, the halt, and the runs and their steps (where the brake counts model calls)."""
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     try:
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS audit (
                 at TEXT NOT NULL,
                 thread_id TEXT NOT NULL,
@@ -261,10 +266,20 @@ def _audit_db():
                 args TEXT NOT NULL,
                 mode TEXT NOT NULL,
                 detail TEXT NOT NULL,
+                agent_id TEXT NOT NULL DEFAULT '{AGENT_ID}',
+                actor TEXT NOT NULL DEFAULT '',
                 UNIQUE (thread_id, call_id, event)
             )
             """
         )
+        # A log written before these columns existed gets them; all its rows are this agent's.
+        have = {row[1] for row in conn.execute("PRAGMA table_info(audit)")}
+        for column, default in (("agent_id", AGENT_ID), ("actor", "")):
+            if column not in have:
+                with suppress(sqlite3.OperationalError):  # the bot's process added it first
+                    conn.execute(f"ALTER TABLE audit ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+        conn.execute("CREATE TABLE IF NOT EXISTS halt (at TEXT NOT NULL, by TEXT NOT NULL)")
+        traces.schema(conn)
         with conn:
             yield conn
     finally:
@@ -275,14 +290,49 @@ def _thread() -> str:
     return str(get_config().get("configurable", {}).get("thread_id", ""))
 
 
+def _actor() -> str:
+    """Who the run is for: an action it takes is tagged with that person, or with the service identity."""
+    return str(get_config().get("configurable", {}).get("actor", ""))
+
+
+# A shared Discord channel is not one operator: its runs get no tool that acts and no network tool.
+_SHARED = frozenset(ACTIONS) | {t.name for t in NETWORK_TOOLS}
+
+
+def off_surface(name: str) -> bool:
+    """Whether the run's surface leaves this tool out. The agent's tool filter hides it from the model, and
+    the gate below refuses a call to it anyway, since the graph would otherwise run any tool it holds."""
+    return name in _SHARED and get_config().get("configurable", {}).get("surface") == "discord-channel"
+
+
 # Events whose detail a person wrote (a decision's message, a mode change); kept as written.
-_OPERATOR_EVENTS = {"approved", "rejected", "mode"}
+_OPERATOR_EVENTS = {"approved", "rejected", "mode", "halt", "unhalt"}
+
+# The web's X-Operator, `email (role)`, which the audit's actor column held before runs carried `user:<email>`,
+# and the bot's `/stop`, `discord:<name> (<id>)`, whose runs carry `user:discord:<id>`.
+_WEB_OPERATOR = re.compile(r"^(\S+@\S+) \([^()]*\)$")
+_DISCORD_OPERATOR = re.compile(r"^discord:.+ \((\d+)\)$")
 
 
-def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None) -> None:
+def person(actor: str) -> str:
+    """One name for one person: the web's `email (role)` is `user:<email>` and the bot's `discord:<name> (<id>)` is
+    `user:discord:<id>`, the actors that person's runs carry."""
+    if m := _WEB_OPERATOR.match(actor):
+        return f"user:{m[1]}"
+    if m := _DISCORD_OPERATOR.match(actor):
+        return f"user:discord:{m[1]}"
+    return actor
+
+
+def _insert(
+    conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None, actor: str = ""
+) -> None:
+    """One audit row. ``actor`` is the person who acted (a decision, a change of mode), or on the agent's own
+    rows the run's actor: the person it is for, or ``service:power-aiops``."""
     # OR IGNORE: a resumed run replays the step that asked, which must not log twice.
     conn.execute(
-        "INSERT OR IGNORE INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO audit (at, thread_id, call_id, event, action, target, args, mode, detail, agent_id, actor)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             datetime.now(UTC).isoformat(timespec="seconds"),
             thread,
@@ -293,13 +343,15 @@ def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, t
             json.dumps(scrub(call["args"]), sort_keys=True),
             mode,
             (detail if event in _OPERATOR_EVENTS else scrub(detail))[:2000],
+            AGENT_ID,
+            person(actor),
         ),
     )
 
 
-def record(thread: str, call: dict, event: str, mode: str = "", detail: str = "") -> None:
+def record(thread: str, call: dict, event: str, mode: str = "", detail: str = "", actor: str = "") -> None:
     with _audit_db() as conn:
-        _insert(conn, thread, call, event, mode, detail)
+        _insert(conn, thread, call, event, mode, detail, actor=actor)
 
 
 def _logged(thread: str, call: dict, event: str) -> bool:
@@ -311,7 +363,7 @@ def _logged(thread: str, call: dict, event: str) -> bool:
     return row is not None
 
 
-def _start(thread: str, call: dict, mode: str, limit: int) -> bool:
+def _start(thread: str, call: dict, mode: str, limit: int, actor: str = "") -> bool:
     """Log the action as started, unless the incident has used its limit. Atomic across processes."""
     with _audit_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -320,19 +372,28 @@ def _start(thread: str, call: dict, mode: str, limit: int) -> bool:
         ).fetchone()
         if taken >= limit:
             return False
-        _insert(conn, thread, call, "started", mode, "")
+        _insert(conn, thread, call, "started", mode, "", actor=actor)
     return True
 
 
 def audit_log(thread_id: str | None = None) -> list[dict]:
-    """The audit log, oldest first; one thread's when ``thread_id`` is given."""
+    """The audit log, oldest first; one thread's when ``thread_id`` is given. A row written before the actor was
+    ``user:<email>`` reads as one now (``person``)."""
     with _audit_db() as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT * FROM audit WHERE ? IS NULL OR thread_id = ? ORDER BY rowid",
             (thread_id, thread_id),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [{**dict(r), "actor": person(r["actor"])} for r in rows]
+
+
+# What a resumed or retried run is told instead of running an action a second time.
+RAN_BEFORE = (
+    "Not run again: an earlier attempt at this same call started, but the run stopped before its result was "
+    "saved, so it may or may not have taken effect. Check the current state with the read tools, and call it "
+    "again only if that shows it is still needed."
+)
 
 
 def _refusal(call: dict, reason: str) -> ToolMessage:
@@ -350,18 +411,16 @@ def _refusal(call: dict, reason: str) -> ToolMessage:
 class PolicyMiddleware(HumanInTheLoopMiddleware):
     """Checks every acting tool call against the policy before it runs.
 
-    ``after_model`` (inherited) holds the calls the policy sends for confirmation, with the
-    same approve/reject decisions as approving every call (``approve_all``).
-    ``awrap_tool_call`` is the gate: an action runs only if the policy allows it or the
-    operator approved it, and only while the incident is under its action limit.
+    ``after_model`` (inherited) holds the calls the policy sends for confirmation, with
+    approve/reject decisions. ``awrap_tool_call`` is the gate: an action runs only if the policy
+    allows it or the operator approved it, and only while the incident is under its action limit.
+    The same rule holds on every surface; a shared Discord channel only has fewer tools.
     """
 
-    def __init__(self, tools: list, approve_all: bool = False):
+    def __init__(self, tools: list):
         def when(request) -> bool:
             call = request.tool_call
-            if approve_all:
-                return True
-            if call["name"] not in ACTIONS:
+            if call["name"] not in ACTIONS or off_surface(call["name"]):  # the gate refuses those without asking
                 return False
             # A call once held stays held, so the operator's decision is always taken when the
             # run resumes, even if the policy changed meanwhile; the gate re-checks it anyway.
@@ -375,7 +434,7 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
     def _create_action_and_config(self, tool_call, config, state, runtime):
         if tool_call["name"] in ACTIONS:
             _, mode, reason = verdict(tool_call)
-            record(_thread(), tool_call, "asked", mode, reason)
+            record(_thread(), tool_call, "asked", mode, reason, actor=_actor())
             config = {**config, "description": f"Policy: {reason}. Approve it to run."}
         return super()._create_action_and_config(tool_call, config, state, runtime)
 
@@ -384,36 +443,152 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
             event = "approved" if decision["type"] == "approve" else "rejected"
             # `by` names the person, when the client said who decided.
             by = decision.get("by") and f"by {decision['by']}"
-            record(_thread(), tool_call, event, detail=": ".join(filter(None, [by, decision.get("message")])))
+            detail = ": ".join(filter(None, [by, decision.get("message")]))
+            record(_thread(), tool_call, event, detail=detail, actor=decision.get("by") or "")
         return HumanInTheLoopMiddleware._process_decision(decision, tool_call, config)
 
     async def awrap_tool_call(self, request, handler):
-        """The gate below, then every tool's result, read or action, scrubbed before the model reads it."""
-        result = await self._gate(request, handler)
+        """The gate below, then every tool's result, read or action, scrubbed before the model reads it, and
+        one ``run_steps`` row for the call: its scrubbed arguments, the rule that decided an action, its status."""
+        call, step, started = request.tool_call, {"rule": "", "status": "done"}, time.monotonic()
+        try:
+            result = await self._gate(request, handler, step)
+        except BaseException as exc:
+            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
+            traces.step("tool", call["name"], status, args=call["args"], rule=step["rule"], detail=str(exc), started=started)
+            raise
         if isinstance(getattr(result, "content", None), str):
             result.content = scrub(result.content)
+        if step["status"] == "done" and getattr(result, "status", "success") == "error":
+            step["status"] = "error"
+        traces.step("tool", call["name"], step["status"], args=call["args"], rule=step["rule"],
+                    detail=getattr(result, "content", ""), started=started)
         return result
 
-    async def _gate(self, request, handler):
+    async def _gate(self, request, handler, step: dict):
+        """Run, or refuse, one tool call. Puts the rule that decided it and a refusal in ``step``."""
         call = request.tool_call
+        if off_surface(call["name"]):
+            reason = f"`{call['name']}` is not available in a shared Discord channel; ask in a DM or the web chat"
+            if call["name"] in ACTIONS:
+                record(_thread(), call, "refused", "", reason, actor=_actor())
+            step.update(rule=reason, status="refused")
+            return _refusal(call, reason)
         if call["name"] not in ACTIONS:
             return await handler(request)
-        thread, policy = _thread(), load_policy()
+        thread, actor, policy = _thread(), _actor(), load_policy()
+        # The audit's `started` row is written before the action runs. A resume or a retry from a checkpoint
+        # that reaches the call again never saw its result, so it may have landed: never run it twice.
+        if _logged(thread, call, "started"):
+            step.update(rule="started before; its result was never saved", status="skipped")
+            if not _logged(thread, call, "done"):  # a hard stop (power cut, SIGKILL) wrote no result; a cancel did
+                record(thread, call, "failed", "", "the run stopped while this action ran, so it may have taken "
+                       "effect; a resumed run did not run it again", actor=actor)
+            return ToolMessage(content=RAN_BEFORE, name=call["name"], tool_call_id=call["id"], status="error")
         decision, mode, reason = decide(policy, call["name"], _target(call))
         if decision == "ask" and not _logged(thread, call, "approved"):
             decision, reason = "refuse", reason + ", and the operator has not approved it"
+        step["rule"] = reason
         if decision == "refuse":
-            record(thread, call, "refused", mode, reason)
+            record(thread, call, "refused", mode, reason, actor=actor)
+            step["status"] = "refused"
             return _refusal(call, reason)
-        if not _start(thread, call, mode, policy.max_actions_per_incident):
+        if not _start(thread, call, mode, policy.max_actions_per_incident, actor):
             reason = f"this incident has used all {policy.max_actions_per_incident} of its actions"
-            record(thread, call, "refused", mode, reason)
+            record(thread, call, "refused", mode, reason, actor=actor)
+            step.update(rule=reason, status="refused")
             return _refusal(call, reason)
         try:
             result = await handler(request)
+        except asyncio.CancelledError:
+            # A halt, a shutdown or a client leaving cut the run off mid-action; the call may still have landed.
+            record(thread, call, "failed", mode, "the run was cancelled while this action ran; it may have taken effect",
+                   actor=actor)
+            raise
         except Exception as exc:
-            record(thread, call, "failed", mode, str(exc))
+            record(thread, call, "failed", mode, str(exc), actor=actor)
             raise
         failed = getattr(result, "status", "success") == "error"
-        record(thread, call, "failed" if failed else "done", mode, str(getattr(result, "content", result)))
+        record(thread, call, "failed" if failed else "done", mode, str(getattr(result, "content", result)), actor=actor)
         return result
+
+
+# --- The halt and the hourly cap: brakes on the model itself, checked before every model call. ---
+
+HALTED = (
+    "The agent is halted, so it did not answer. An admin stopped all its runs, and it starts none and "
+    "makes no model call until an admin lifts the halt on the web app's Settings page."
+)
+
+
+def halted() -> dict | None:
+    """The halt in force, ``{"at": ..., "by": ...}``, or None. It is in ``agent.db``, so a restart stays halted.
+
+    Everything that starts agent work checks it: the supervisor's submit, the model-call hook below, and
+    (when they land) the schedule tick and ``delegate``.
+    """
+    with _audit_db() as conn:
+        row = conn.execute("SELECT at, by FROM halt").fetchone()
+    return {"at": row[0], "by": row[1]} if row else None
+
+
+def set_halt(on: bool, by: str | None = None) -> dict | None:
+    """Halt the agent, or lift the halt, and log it (and ``by`` whom). Doing it twice changes nothing.
+
+    This only sets the flag; ``Supervisor.halt`` also cancels the runs in flight.
+    """
+    with _audit_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if (conn.execute("SELECT 1 FROM halt").fetchone() is not None) != on:
+            if on:
+                conn.execute("INSERT INTO halt VALUES (?, ?)", (datetime.now(UTC).isoformat(timespec="seconds"), by or ""))
+            else:
+                conn.execute("DELETE FROM halt")
+            event = "halt" if on else "unhalt"
+            call = {"id": uuid.uuid4().hex, "name": event, "args": {}}
+            _insert(conn, "web", call, event, "", f"by {by}" if by else "", target="agent", actor=by or "")
+    return halted()
+
+
+def _ended(conn, rule: str, reason: str) -> str:
+    """The brake ends the run: the call it stopped goes in ``run_steps`` with the rule, not counted, and the audit
+    gets an ``ended`` row (action ``halt`` or ``spend``) for the run, with the run's actor. Returns ``reason``."""
+    traces.step("model", settings.model_id, "refused", rule=rule, conn=conn)
+    c = get_config().get("configurable", {})
+    call = {"id": str(c.get("run_id") or uuid.uuid4().hex), "name": rule, "args": {}}
+    _insert(conn, str(c.get("thread_id", "")), call, "ended", "", reason, target="", actor=str(c.get("actor", "")))
+    return reason
+
+
+def _brake() -> str | None:
+    """Why the next model call may not happen, or None once it is logged in ``run_steps``, where the cap counts it.
+    A refused call is logged too, with the rule (``halt`` or ``spend``), and is not counted."""
+    limit = settings.max_model_calls_per_hour  # read at every call, so a new value needs no rebuild
+    now = datetime.now(UTC)
+    with _audit_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM halt").fetchone():
+            return _ended(conn, "halt", HALTED)
+        # A row dated after now is from before the clock stepped back (no RTC on the Pis); it would block the cap.
+        (count,) = conn.execute(
+            "SELECT COUNT(*) FROM run_steps WHERE kind = 'model' AND status != 'refused' AND at > ? AND at <= ?",
+            ((now - timedelta(hours=1)).isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
+        ).fetchone()
+        if count >= limit:
+            return _ended(conn, "spend", (
+                f"Stopped: the agent has made {count} model calls in the last hour, its limit "
+                f"(MAX_MODEL_CALLS_PER_HOUR = {limit}), so this run ended before its next one. "
+                "It can answer again once the oldest of those calls is an hour old."
+            ))
+        traces.step("model", settings.model_id, "started", conn=conn)  # ``traces.trace`` fills in how it went
+    return None
+
+
+@before_model(can_jump_to=["end"])
+def brake(state, runtime) -> dict | None:
+    """Before each model call: end the run with a fixed sentence if the agent is halted or out of model calls."""
+    reason = _brake()
+    if reason is None:
+        return None
+    logger.warning("ended the run on thread %s: %s", _thread(), reason)
+    return {"jump_to": "end", "messages": [AIMessage(content=reason)]}

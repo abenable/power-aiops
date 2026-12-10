@@ -14,9 +14,11 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from agent import api, policy
+from agent import api, memory, policy, runtime, traces
+from agent.watchlist import repository as repo
 from agent.bot import fallback
 from agent.config.settings import settings
+from agent.memory import thread_config
 from agent.policy import FallbackStep, Policy, Rule, parse_policy
 from agent.tools import actions, docker, nodes, power
 from agent.workflows import investigate
@@ -463,8 +465,14 @@ def _events():
 
 
 def _restart():
-    """What a bot restart loses: everything in memory."""
+    """What a restart of the API loses: everything in memory. The graph's checkpoints stay."""
     fallback._failures = 0
+
+
+def _owed():
+    """The fallback graph's last checkpoint: what fired this outage and what is left to undo."""
+    state = asyncio.run(fallback.owed())
+    return {"fired": state.get("fired", []), "undo": state.get("undo", [])}
 
 
 def test_the_fallback_waits_for_the_ride_through_and_two_failed_model_checks(outage):
@@ -482,6 +490,21 @@ def test_the_fallback_waits_for_the_ride_through_and_two_failed_model_checks(out
     _check(sim, seconds=5)  # two failures in a row
     assert cluster.calls == ["pause pi1/batch", "pause pi2/render"]  # never ctl/alloy or pi2/prometheus
     assert _events() == [("started", "shed_load", "class:sheddable"), ("done", "shed_load", "class:sheddable")]
+    assert {r["actor"] for r in policy.audit_log("fallback")} == {"service:power-aiops"}  # nobody asked for it
+
+
+def test_a_quiet_check_writes_no_checkpoint(outage):
+    """The check runs every 5 s: mains up with nothing owed, or an outage inside the ride-through, adds nothing to memory.db."""
+    sim, cluster, _ = outage
+    _check(sim, seconds=10)  # on battery, inside the ride-through
+    sim.supply_on = True
+    for _ in range(5):
+        _check(sim, seconds=60)
+
+    async def checkpoints():
+        return [c async for c in (await memory.checkpointer()).alist(thread_config(fallback.THREAD))]
+
+    assert asyncio.run(checkpoints()) == [] and cluster.calls == []
 
 
 def test_a_stop_mid_check_stops_the_steps_left(outage):
@@ -524,13 +547,40 @@ def test_each_step_fires_once_as_the_charge_falls_never_on_ctl_and_is_undone_in_
     assert [e[:2] for e in _events()[-4:]] == [
         ("started", "set_node_power_cap"), ("done", "set_node_power_cap"), ("started", "restore_load"), ("done", "restore_load"),
     ]
-    assert json.loads((policy.DB_PATH.parent / "fallback.json").read_text()) == {"fired": [], "undo": []}
+    assert _owed() == {"fired": [], "undo": []}
     # The next outage starts afresh: the step fires again once the ride-through and two checks pass.
     sim.supply_on = False
     sim.counter.used_wh = 25
     for _ in range(4):
         _check(sim, seconds=20)
     assert cluster.calls[4:] == ["pause pi1/batch", "pause pi2/render"]
+
+
+def test_an_undo_is_the_outcome_of_the_incident_run_on_each_target_it_put_back(outage):
+    sim, cluster, ssh = outage
+    sim.counter.used_wh = 32  # 24%: the shed and the Jetson cap
+    for _ in range(3):
+        _check(sim, seconds=20)
+    for name in ("pi1/batch", "pi2/render"):  # the monitor sees the shed containers paused
+        repo.record_event(name, "container", "down")
+    repo.record_event("jetson", "node", "down")  # an outage of the Jetson's own, over before the undo
+    with traces._db() as db:  # the runs those opened, which failed with the model unreachable
+        db.executemany("INSERT INTO runs (id, thread_id, priority, status) VALUES (?, ?, 'background', 'failed')",
+                       [("batch", "incident:pi1/batch"), ("render", "incident:pi2/render"), ("jetson", "incident:jetson"),
+                        ("other", "incident:pi1/web")])
+    repo.record_event("jetson", "node", "up")
+    sim.supply_on = True
+    cluster.down.add("pi2")  # the first restore resumes pi1/batch only
+    _check(sim, seconds=10)
+    _check(sim, seconds=30)  # back for the ride-through: undone, but for pi2/render
+    cluster.down.clear()
+    _check(sim, seconds=5)  # the retry resumes it
+    with traces._db() as db:
+        outcomes = dict(db.execute("SELECT id, outcome FROM runs"))
+    assert outcomes["batch"] == "undone by the outage fallback: resumed pi1/batch"
+    assert outcomes["render"] == "undone by the outage fallback: resumed pi2/render"
+    # The cap's undo is not that outage's outcome, and a run with no outage gets nothing.
+    assert outcomes["jetson"] is None and outcomes["other"] is None
 
 
 def test_a_restart_mid_outage_neither_runs_a_step_again_nor_loses_its_undo(outage):
@@ -554,6 +604,54 @@ def test_a_restart_mid_outage_neither_runs_a_step_again_nor_loses_its_undo(outag
     assert sorted(cluster.calls[3:]) == ["unpause pi1/batch", "unpause pi1/train", "unpause pi2/render"]
 
 
+def test_a_step_cut_off_mid_run_is_not_run_again_and_the_next_check_goes_on(outage, monkeypatch):
+    """Each step is marked fired at a checkpoint before it runs: a crash mid-step leaves it marked."""
+    sim, cluster, ssh = outage
+
+    class PowerCut(BaseException):
+        pass
+
+    async def cut(*_a, **_kw):
+        raise PowerCut
+
+    sim.counter.used_wh = 25  # 40%: the shed step only
+    shed = fallback.shed
+    monkeypatch.setattr(fallback, "shed", cut)
+    for _ in range(2):
+        _check(sim, seconds=20)
+    with pytest.raises(PowerCut):
+        _check(sim, seconds=20)
+    _restart()
+    monkeypatch.setattr(fallback, "shed", shed)  # the next process sheds normally, but has nothing left to shed
+    for _ in range(3):
+        _check(sim, seconds=20)
+    assert cluster.calls == [] and _owed()["fired"] == [fallback._key(STEPS[0])]
+    sim.counter.used_wh = 32  # 24%: the next step still runs
+    _check(sim, seconds=5)
+    assert ssh.calls == [("jetson", "low")]
+
+
+def test_the_undos_owed_in_an_old_fallback_json_are_carried_over_once_at_startup(outage, monkeypatch, tmp_path):
+    """Before the graph, the fallback kept its state in data/fallback.json: a deploy mid-outage must not lose an undo."""
+    sim, cluster, ssh = outage
+    cluster.state["pi1/batch"] = "paused"
+    old = {"fired": [fallback._key(STEPS[0]), fallback._key(STEPS[1])],
+           "undo": [{"id": "u1", "action": "restore_load", "args": {"criticality": "sheddable", "containers": ["pi1/batch"]}},
+                    {"id": "u2", "action": "set_node_power_cap", "args": {"node": "jetson", "level": "full"}}]}
+    path = tmp_path / "fallback.json"  # beside the test's agent.db
+    path.write_text(json.dumps(old))
+    use_fake_llm(monkeypatch, QueueLLM([]))
+    asyncio.run(runtime.supervisor.start())
+    assert _owed() == old and not path.exists() and (tmp_path / "fallback.json.migrated").exists()
+    asyncio.run(runtime.supervisor.start())  # the next start finds no file and changes nothing
+    assert _owed() == old
+    sim.supply_on = True
+    _check(sim, seconds=5)
+    _check(sim, seconds=30)  # mains back for the ride-through: undone in reverse
+    assert ssh.calls == [("jetson", "full")] and cluster.calls == ["unpause pi1/batch"]
+    assert _owed() == {"fired": [], "undo": []}
+
+
 def test_an_undo_that_fails_stays_queued_and_is_retried_until_it_works(outage):
     sim, cluster, ssh = outage
     sim.counter.used_wh = 32
@@ -567,7 +665,7 @@ def test_an_undo_that_fails_stays_queued_and_is_retried_until_it_works(outage):
     _check(sim, seconds=5)  # and a retry
     assert cluster.calls[2:] == ["unpause pi1/batch"] and ssh.level["jetson"] == "low"
     assert cluster.state["pi2/render"] == "paused"
-    queued = json.loads((policy.DB_PATH.parent / "fallback.json").read_text())["undo"]
+    queued = _owed()["undo"]
     assert [(e["action"], e["args"]) for e in queued] == [
         ("restore_load", {"criticality": "sheddable", "containers": ["pi2/render"]}),
         ("set_node_power_cap", {"node": "jetson", "level": "full"}),
@@ -577,7 +675,7 @@ def test_an_undo_that_fails_stays_queued_and_is_retried_until_it_works(outage):
     _restart()
     _check(sim, seconds=5)
     assert cluster.state["pi2/render"] == "running" and ssh.level["jetson"] == "full"
-    assert json.loads((policy.DB_PATH.parent / "fallback.json").read_text()) == {"fired": [], "undo": []}
+    assert _owed() == {"fired": [], "undo": []}
     # Each undo is one audit entry however often it was tried: started, its first failure, done.
     undo = [e[:2] for e in _events() if e[0] != "refused"][4:]
     assert undo == [

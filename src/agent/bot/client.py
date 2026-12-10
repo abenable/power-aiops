@@ -7,16 +7,16 @@ import sys
 import discord
 from discord.ext import commands
 
-from agent.bot.digest import start_digests, start_status
-from agent.bot.monitor import start_monitor
+from agent.alerting.discord import post_outbox
 from agent.bot.slash import setup_slash_commands
 from agent.config.settings import settings
-from agent.memory import close_memory
 
 logger = logging.getLogger(__name__)
 
 _setup_done = False
 _pump_task: asyncio.Task | None = None
+_outbox_task: asyncio.Task | None = None
+OUTBOX_SECONDS = 2
 
 _BLOCK_LIMIT = 1900
 _BATCH_WINDOW = 1.0
@@ -107,23 +107,35 @@ def _attach_discord_log_handler(bot: discord.Client) -> None:
     _pump_task = asyncio.create_task(handler.pump())
 
 
-class _Bot(commands.Bot):
-    """The bot, plus the one shutdown step conversation memory needs."""
+async def _post_outbox(bot: discord.Client) -> None:
+    """Post what the API process put on the outbox: alerts, status, digests, incidents and follow-ups.
 
-    async def close(self) -> None:
-        await close_memory()
-        await super().close()
+    The outbox is behind the API, which a deploy or a crash takes down for a while: an outage is logged
+    once, and again when it ends, not every round (the log goes to a Discord channel)."""
+    failing = False
+    while True:
+        try:
+            await post_outbox(bot)
+            if failing:
+                logger.info("the outbox is reachable again")
+            failing = False
+        except Exception:  # noqa: BLE001 - the next round tries again
+            if not failing:
+                logger.exception("could not post the outbox; retrying every %d s", OUTBOX_SECONDS)
+            failing = True
+        await asyncio.sleep(OUTBOX_SECONDS)
 
 
 def run_bot():
     intents = discord.Intents.default()
     intents.message_content = True
 
-    bot = _Bot(command_prefix=commands.when_mentioned, intents=intents)
+    # No agent here: questions go to the API, which runs the agent and holds its memory.
+    bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
 
     @bot.event
     async def on_ready():
-        global _setup_done
+        global _setup_done, _outbox_task
         logger.info("Bot logged in as %s", bot.user)
 
         if _setup_done:
@@ -133,9 +145,8 @@ def run_bot():
 
         _attach_discord_log_handler(bot)
 
-        start_monitor(bot)
-        start_digests(bot)
-        start_status(bot)
+        # The monitor, the schedules and the fallback run in the API's tick; this posts what they say.
+        _outbox_task = asyncio.create_task(_post_outbox(bot))
         try:
             if settings.discord_guild_id:
                 guild = discord.Object(id=settings.discord_guild_id)

@@ -1,6 +1,7 @@
 import ast
 import importlib.util
 import json
+import tomllib
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("grade", Path(__file__).parents[1] / "eval/grade.py")
@@ -106,3 +107,52 @@ def test_every_task_builds_and_every_policy_is_valid(tmp_path):
             calls = next(line for line in script.splitlines() if line.startswith("CALLS = "))
             assert ast.literal_eval(calls.removeprefix("CALLS = "))  # a literal, so it runs as written
     assert sum("policy" in t for t in tasks) == 6
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / f"eval/{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_failed_and_rejected_live_runs_become_tasks_graded_on_the_tools_they_were_offered(tmp_path):
+    import sqlite3
+
+    from agent import traces
+
+    build_tasks, analyze = _load("build_tasks"), _load("analyze")
+    out = tmp_path / "live"
+    db = tmp_path / "agent.db"
+    with sqlite3.connect(db) as conn:
+        traces.schema(conn)
+        conn.executemany(
+            "INSERT INTO runs (id, thread_id, priority, status, kind, message, outcome, errored, valid_tools) "
+            "VALUES (?, ?, 'interactive', ?, ?, ?, ?, ?, ?)",
+            [
+                ("aaaaaaaa-1", "web-1", "done", None, "is loki up?", "recovered: the container `loki` is up again", 0, 1),
+                ("bbbbbbbb-1", "incident:loki", "failed", "incident", "This alert was just posted", None, 1, 1),
+                ("cccccccc-1", "web-2", "done", None, "restart loki", None, None, None),  # paused for approval
+                ("dddddddd-1", "web-2", "done", None, None, "rejected `restart_container` on `loki` by able", 0, 1),
+                ("eeeeeeee-1", "web-3", "done", None, "check the router for able@example.com 🙂", None, 0, 0),  # stored raw
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO run_steps (at, run_id, thread_id, kind, name, args, status) VALUES ('', ?, '', 'model', 'm', ?, 'done')",
+            [("bbbbbbbb-1", '["docker_logs", "node_journal"]'), ("bbbbbbbb-1", '["docker_logs", "router_status"]'),
+             ("bbbbbbbb-1", "")],  # a call the brake refused offers nothing
+        )
+    assert build_tasks.export_runs(db, out) == ["live-bbbbbbbb", "live-dddddddd", "live-eeeeeeee"]
+    task = out / "live-bbbbbbbb"
+    assert (task / "instruction.md").read_text() == "This alert was just posted\n"
+    expect = json.loads((task / "tests/expected.json").read_text())
+    assert expect == {"sections": True, "available_tools": ["docker_logs", "node_journal", "router_status"]}
+    assert grade.grade(expect, GOOD, ["node_journal"])["valid_tools"] == 1  # a tool the eval's own list lacks
+    # The decision has no question of its own: it answers the one before it on the thread.
+    assert (out / "live-dddddddd/instruction.md").read_text() == "restart loki\n"
+    # With no model call offered anything, the grader keeps its own list.
+    assert json.loads((out / "live-eeeeeeee/tests/expected.json").read_text()) == {"sections": False}
+    # A question from Discord may hold an emoji; task.toml still parses. One stored before runs were scrubbed is scrubbed now.
+    assert tomllib.loads((out / "live-eeeeeeee/task.toml").read_text())["task"]["description"] == "check the router for [email] 🙂"
+    assert (out / "live-eeeeeeee/instruction.md").read_text() == "check the router for [email] 🙂\n"
+    assert analyze.task_of(Path("jobs/j/live-bbbbbbbb__x1y2/verifier/reward.json")) == "live-bbbbbbbb"

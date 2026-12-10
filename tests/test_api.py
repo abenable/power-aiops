@@ -64,17 +64,44 @@ def test_services_lists_names_and_endpoints(client):
     assert body["endpoints"] == {"prom": "http://p/-/healthy"}
 
 
-def test_investigate_passes_the_question_through(client, monkeypatch):
-    seen = {}
+def test_investigate_passes_the_question_and_who_asked_through(client, monkeypatch):
+    seen = []
 
-    async def _fake(question, thread_id=None):
-        seen["question"], seen["thread_id"] = question, thread_id
+    async def _fake(question, thread_id=None, interrupt=False, **who):
+        seen.append((question, thread_id, who))
         return "loki is down"
 
     monkeypatch.setattr(api, "investigate", _fake)
     body = client.post("/investigate", json={"question": "what is down?", "thread_id": "t1"}).json()
     assert body["answer"] == "loki is down"
-    assert seen == {"question": "what is down?", "thread_id": "t1"}
+    discord = {"actor": "user:discord:42", "surface": "discord-channel"}
+    assert client.post("/investigate", json={"question": "and now?", "thread_id": "t1", **discord}).status_code == 200
+    assert seen == [
+        ("what is down?", "t1", {"actor": "anonymous", "surface": "api"}),  # a caller that named no one
+        ("and now?", "t1", discord),
+    ]
+    # The service identity, `local` and the schedule surface are the server's to give; a client cannot claim them.
+    for claim in ({"actor": "service:power-aiops"}, {"actor": "able"}, {"actor": "local"}, {"surface": "schedule"}):
+        assert client.post("/investigate", json={"question": "q", **claim}).status_code == 422
+
+
+def test_only_a_loopback_call_with_no_api_key_set_is_local(client, monkeypatch):
+    seen = []
+
+    async def _fake(question, thread_id=None, interrupt=False, **who):
+        seen.append(who["actor"])
+        return "ok"
+
+    monkeypatch.setattr(api, "investigate", _fake)
+    monkeypatch.setattr(api, "report", AsyncMock(return_value="ok"))
+    for host in ("127.0.0.1", "::1"):
+        TestClient(api.app, client=(host, 5000)).post("/investigate", json={"question": "q"})
+    TestClient(api.app, client=("192.168.88.10", 5000)).post("/investigate", json={"question": "q"})
+    monkeypatch.setattr(api.settings, "api_key", "k")
+    TestClient(api.app, client=("127.0.0.1", 5000)).post("/investigate", json={"question": "q"}, headers={"X-API-Key": "k"})
+    assert seen == ["local", "local", "anonymous", "anonymous"]
+    TestClient(api.app, client=("127.0.0.1", 5000)).post("/report", json={"service": "loki"}, headers={"X-API-Key": "k"})
+    assert api.report.await_args.kwargs["actor"] == "anonymous"
 
 
 def test_report_passes_the_service_through(client, monkeypatch):
@@ -96,7 +123,10 @@ def test_events_window_is_bounded(client):
 
 
 def test_watchlist_add_then_remove(client):
-    assert client.post("/watchlist", json={"container": "lab-agent-bot"}).status_code == 201
+    # A partial name is resolved against every container, as the bot's /watch did before it lost the socket.
+    added = client.post("/watchlist", json={"container": "agent_bot"})
+    assert added.status_code == 201 and added.json() == {"container": "lab-agent-bot", "added": True}
+    assert client.post("/watchlist", json={"container": "nope"}).status_code == 404
     assert "lab-agent-bot" in client.get("/watchlist").json()["containers"]
     # separator-agnostic, the same rule the slash command uses
     assert client.delete("/watchlist/lab_agent_bot").json()["removed"] is True
@@ -127,6 +157,7 @@ def test_api_key_gates_every_route_except_health(monkeypatch, client):
         ("post", "/watchlist"), ("delete", "/watchlist/loki"),
         ("get", "/threads"), ("get", "/threads/any"), ("get", "/tools"),
         ("get", "/policy"), ("put", "/policy/mode"), ("get", "/audit"),
+        ("get", "/outbox"), ("post", "/outbox"), ("post", "/outbox/1/delivered"),
     ]
     for method, path in guarded:
         kwargs = {"json": {}} if method in ("post", "put") else {}
@@ -202,3 +233,30 @@ def test_a_policy_file_that_does_not_parse_is_left_alone(client):
     refused = client.put("/policy/mode", json={"mode": "recommend"})
     assert refused.status_code == 409 and "not changed" in refused.json()["detail"]
     assert policy.POLICY_PATH.read_text() == 'mode = "self-heal"\nmod = "x"'
+
+
+def test_the_halt_is_persisted_and_logged_with_who_set_it(client):
+    who = {"X-Operator": "able@example.com (admin)"}
+    assert client.get("/halt").json() == {"halted": False}
+    on = client.post("/halt", headers=who).json()
+    assert on["halted"] and on["by"] == "able@example.com (admin)" and on["at"]
+    assert client.post("/halt").json() == on == client.get("/halt").json()  # halting twice changes nothing
+    assert client.delete("/halt", headers=who).json() == {"halted": False}
+    entries = client.get("/audit").json()["entries"][::-1]
+    assert [(e["event"], e["actor"], e["agent_id"], e["target"]) for e in entries] == [
+        ("halt", "user:able@example.com", "power-aiops", "agent"),
+        ("unhalt", "user:able@example.com", "power-aiops", "agent"),
+    ]
+
+
+def test_the_bots_outbox_polls_stay_out_of_the_access_log():
+    """Every 2 s they would bury the API's own lines in `docker logs api`, which the agent reads."""
+    import logging
+
+    def line(path):
+        args = ("127.0.0.1:5", "GET", path, "1.1", 200)
+        return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d', args, None)
+
+    access = logging.getLogger("uvicorn.access")
+    assert not access.filter(line("/outbox")) and not access.filter(line("/outbox/7/delivered"))
+    assert access.filter(line("/status"))

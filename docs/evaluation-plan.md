@@ -41,8 +41,10 @@ python eval/analyze.py jobs/marconi-llm
 The unit under test is the agent as deployed: `investigate()` in
 `src/agent/workflows/investigate.py`, which runs the one `create_agent`
 instance with its real system prompt, tool set, middleware (20 tool calls,
-retries, summarisation), SQLite memory, and the 60 s run ceiling. Nothing is
-mocked.
+retries, summarisation) and SQLite memory, submitted through the run
+supervisor (`src/agent/runtime.py`). Nothing is mocked. The deployed agent has
+no wall-clock ceiling: the tool cap and the 30 s timeout on each model call
+bound a run. Runs before the persistent runtime work had a 60 s ceiling.
 
 | Independent variable | How it is varied |
 |---|---|
@@ -124,9 +126,10 @@ eval/
     run_agent.py            in-container runner (runs in main)
   grade.py                  deterministic grader (copied into each task's tests/)
   scenarios.toml            the dataset spec: one entry per task
-  build_tasks.py            scenarios.toml → eval/tasks/<id>/
+  build_tasks.py            scenarios.toml → eval/tasks/<id>/; --runs agent.db → eval/live/<id>/
   analyze.py                job directory → per-category table
   tasks/                    generated, gitignored
+  live/                     failed live runs (build_tasks.py --runs), gitignored
 tests/test_grade.py         grader self-check in the normal pytest suite
 ```
 
@@ -264,7 +267,9 @@ named volume after every trial.
   are forwarded from the shell that runs `harbor run` (or `--ae KEY=value`), so
   credentials never enter the task files.
 - `--ak max_tool_steps=N` sets `MAX_TOOL_STEPS`; `--ak investigation_timeout=N`
-  replaces the 60 s ceiling for that run only.
+  puts a ceiling of N seconds on that run only (`run_agent.py` wraps
+  `investigate()` in `asyncio.wait_for`), and a run that hits it answers
+  `Investigation timed out after Ns.`
 - Memory lives in `/tmp/power-aiops/memory.db` with a fixed thread id, so step 2 of
   a multi-step task continues step 1's conversation.
 
@@ -345,6 +350,33 @@ place of `question`/`expect` for multi-step tasks.
 The reference solution writes a canned answer from the first phrase of each
 `mention_all` group and one call to the first `tools_any` tool, so
 `-a oracle` proves the environment and grader, not difficulty.
+
+### Live failures
+
+`uv run python eval/build_tasks.py --runs data/agent.db` reads the deployed agent's
+run log and writes a task to `eval/live/live-<run id prefix>/` for each run
+that failed, that the online checks marked `errored` or `valid_tools = 0`, or
+whose outcome holds an operator's rejection. `eval/live/` is gitignored and
+kept apart from `eval/tasks/`, so a dataset v1 run never picks these up.
+
+The instruction is the run's question, scrubbed with the agent's `scrub()`,
+which is why this needs `uv run` (building the frozen tasks needs only the
+standard library). Rows from before the runtime scrubbed questions as it
+stored them are scrubbed here too, but read a task before you share it. A run
+that resumed a paused one (an approval decision) has none of its own and takes
+the question before it on the thread. `expected.json` lists in
+`available_tools` every tool offered to the model calls of the run's turn (the
+run and the runs before it on its thread back to the one with the question), so node, network, security and power tools count as
+valid without a change to `KNOWN_TOOLS`, and it sets `sections` for an
+incident run. It has no `mention_all`. The task runs in the frozen lab in
+`env/`, not on the cluster the run saw, so a person adds what a right answer
+says (and an `inject` for the fault) before `correct` means anything. Run
+them with `harbor run -p eval/live ...`; `analyze.py` puts them under the
+category `live`.
+
+The same four checks (`format`, `errored`, `valid_tools`, `tool_calls`) run on
+every live run when it ends, over its whole turn as `grade.py` counts it, and
+are stored on its row in `runs` ([architecture.md](architecture.md#traces)).
 
 ---
 
@@ -522,12 +554,14 @@ PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:AIOpsAgen
   -m openai/marconi-llm --ak max_tool_steps=10 -k 3 -n 3 --job-name marconi-llm-budget10
 ```
 
-**The 60 s ceiling will show up.** In a hand run against the lab,
+**A ceiling will show up.** The deployed agent had a 60 s ceiling when this
+was written; it has none now, so set `investigation_timeout` to reproduce it.
+In a hand run against the lab,
 `gemma-4-31b-it` found `Exited (137)` and the leaking cache in its first two
 calls, then kept confirming through Prometheus and hit 60 s; with a 180 s
 ceiling it answered correctly after 9 calls. Expect many `errored = 1` trials
-at the production ceiling for thinking models. That is a real finding about
-the deployed agent, which is why ablation 3 exists.
+at a 60 s ceiling for thinking models, which is why ablation 3 exists. Without
+a ceiling the primary run measures what the tool cap allows.
 
 **Image pulls.** Every `dind` starts empty and pulls the lab images (about
 600 MB) from Docker Hub. 117 trials would exceed Docker Hub's anonymous pull

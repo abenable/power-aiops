@@ -3,7 +3,7 @@ import { Link, getRouteApi, rootRouteId, useNavigate, useRouter } from '@tanstac
 import type { DynamicToolUIPart, UIMessage } from 'ai'
 import { DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses } from 'ai'
 import { BotIcon, CheckIcon, FileTextIcon, RotateCwIcon, ShieldXIcon, SparklesIcon, UserIcon, WrenchIcon, XIcon } from 'lucide-react'
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Confirmation,
   ConfirmationAccepted,
@@ -18,7 +18,6 @@ import { Message, MessageContent, MessageResponse } from '@/components/ai-elemen
 import {
   PromptInput,
   PromptInputBody,
-  PromptInputButton,
   PromptInputFooter,
   PromptInputProvider,
   PromptInputSubmit,
@@ -47,16 +46,6 @@ import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Command, CommandGroup, CommandItem, CommandList } from '@/components/ui/command'
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Kbd } from '@/components/ui/kbd'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -64,6 +53,7 @@ import { COMMANDS, parseCommand } from '@/lib/commands'
 import { MODE_INFO } from '@/lib/policy'
 import type { AgentTool } from '@/lib/transcript'
 import { cn } from '@/lib/utils'
+import { stopRun } from '@/server/functions'
 
 const root = getRouteApi('__root__')
 
@@ -416,94 +406,18 @@ function ApprovalDialog({ pending, onApprove, kind }: { pending: Array<DynamicTo
   )
 }
 
-const BACKENDS = { docker: 'Docker', nodes: 'Nodes', prometheus: 'Prometheus', loki: 'Loki', power: 'Power', actions: 'Actions' } as const
-// The tools turned off, not on: a tool the API offers later, like the actions when the mode is raised, starts on.
-const TOOLS_OFF_KEY = 'power-aiops.tools-off'
-
-function savedOff() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(TOOLS_OFF_KEY) ?? '[]')
-    if (Array.isArray(saved)) return new Set<string>(saved)
-  } catch {}
-  return new Set<string>()
-}
-
-function ToolsMenu({ tools, enabled, onChange }: { tools: Array<AgentTool>; enabled: Set<string>; onChange: (next: Set<string>) => void }) {
-  const toggle = (name: string, on: boolean) => {
-    const next = new Set(enabled)
-    if (on) next.add(name)
-    else next.delete(name)
-    onChange(next)
-  }
-  const backends = (Object.keys(BACKENDS) as Array<keyof typeof BACKENDS>).filter((b) => tools.some((t) => t.backend === b))
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <PromptInputButton>
-          <WrenchIcon />
-          <span className="tabular-nums">
-            Tools {enabled.size}/{tools.length}
-          </span>
-        </PromptInputButton>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-80">
-        {backends.map((backend, i) => (
-          <Fragment key={backend}>
-            {i > 0 && <DropdownMenuSeparator />}
-            <DropdownMenuGroup>
-              <DropdownMenuLabel>{BACKENDS[backend]}</DropdownMenuLabel>
-              {tools
-                .filter((t) => t.backend === backend)
-                .map((t) => (
-                  <DropdownMenuCheckboxItem
-                    key={t.name}
-                    checked={enabled.has(t.name)}
-                    onCheckedChange={(on) => toggle(t.name, on === true)}
-                    onSelect={(e) => e.preventDefault()}
-                  >
-                    <span className="flex min-w-0 flex-col">
-                      <span className="font-mono text-xs">{t.name}</span>
-                      <span className="truncate text-xs text-muted-foreground">{t.description}</span>
-                    </span>
-                  </DropdownMenuCheckboxItem>
-                ))}
-            </DropdownMenuGroup>
-          </Fragment>
-        ))}
-        <DropdownMenuSeparator />
-        <DropdownMenuGroup>
-          <DropdownMenuItem
-            onSelect={(e) => {
-              e.preventDefault()
-              onChange(new Set(tools.map((t) => t.name)))
-            }}
-          >
-            Enable all
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            onSelect={(e) => {
-              e.preventDefault()
-              onChange(new Set())
-            }}
-          >
-            Disable all
-          </DropdownMenuItem>
-        </DropdownMenuGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
-}
-
 export function Chat({
   threadId,
   initialMessages,
   tools,
   ask,
+  running = false,
 }: {
   threadId: string
   initialMessages: Array<UIMessage>
   tools: Array<AgentTool> | null
   ask?: string
+  running?: boolean
 }) {
   const router = useRouter()
   const navigate = useNavigate()
@@ -514,30 +428,14 @@ export function Chat({
     if (policy?.actions?.[name] != null || tool?.backend === 'actions' || tool?.reversible != null) return 'action'
     return tool ? 'read' : undefined
   }
-  // Follows the tool list the API offers now, so a change of mode adds or drops the actions.
-  const [off, setOff] = useState(savedOff)
-  const names = (tools ?? []).map((t) => t.name)
-  const enabled = new Set(names.filter((n) => !off.has(n)))
-  const setEnabled = (next: Set<string>) => {
-    const nextOff = new Set([...off, ...names].filter((n) => !next.has(n)))
-    setOff(nextOff)
-    try {
-      localStorage.setItem(TOOLS_OFF_KEY, JSON.stringify([...nextOff]))
-    } catch {}
-  }
-  const enabledRef = useRef(enabled)
-  enabledRef.current = enabled
-  const [transport] = useState(
-    () =>
-      new DefaultChatTransport({
-        api: '/api/chat',
-        body: () => ({ tools: [...enabledRef.current] }),
-      }),
-  )
+  // The server picks the tools, by where the run comes from; the policy decides which actions wait for approval.
+  const [transport] = useState(() => new DefaultChatTransport({ api: '/api/chat' }))
   const { messages, sendMessage, status, stop, error, regenerate, addToolApprovalResponse } = useChat({
     id: threadId,
     messages: initialMessages,
     transport,
+    // Rejoins a run that was still going when the page loaded: GET /api/chat/<id>/stream.
+    resume: running,
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
     // A thread's first answer is what puts it in the sidebar; later turns don't change the list.
     onFinish: ({ messages: all }) => {
@@ -551,7 +449,7 @@ export function Chat({
   useEffect(() => {
     if (!ask || asked.current) return
     asked.current = true
-    if (tools && initialMessages.length === 0) send(ask)
+    if (initialMessages.length === 0) send(ask)
     navigate({ to: '/c/$threadId', params: { threadId }, search: {}, replace: true })
   }, [ask])
   const shown = messages.filter((m) => m.role === 'user' || hasContent(m))
@@ -581,7 +479,7 @@ export function Chat({
       <Conversation aria-busy={status === 'submitted' || status === 'streaming'}>
         <ConversationContent className="mx-auto w-full max-w-3xl">
           {messages.length === 0 ? (
-            <Intro onPick={(text) => tools && send(text)} mode={mode} />
+            <Intro onPick={send} mode={mode} />
           ) : (
             shown.map((message) => (
               <ChatMessage
@@ -616,15 +514,6 @@ export function Chat({
       </Conversation>
       <ApprovalDialog pending={pending} onApprove={addToolApprovalResponse} kind={kind} />
       <div className="mx-auto w-full max-w-3xl px-4 pb-4">
-        {!tools && (
-          <Alert variant="destructive" className="mb-3">
-            <AlertTitle>The agent API can't ask before running tools</AlertTitle>
-            <AlertDescription>
-              It is older than this web app, so the chat won't send anything. Restart it with{' '}
-              <code className="font-mono">uv run python -m agent api --host 127.0.0.1</code>.
-            </AlertDescription>
-          </Alert>
-        )}
         <PromptInputProvider>
           <CommandHints />
           <PromptInput
@@ -637,12 +526,19 @@ export function Chat({
             </PromptInputBody>
             <PromptInputFooter>
               <PromptInputTools>
-                {tools && tools.length > 0 && <ToolsMenu tools={tools} enabled={enabled} onChange={setEnabled} />}
                 <span className="truncate px-2 text-xs text-muted-foreground">
-                  {mode ? `Mode: ${mode.label} · every tool call asks first` : 'Every tool call asks first'}
+                  {mode ? `Mode: ${mode.label} · the policy decides which actions ask first` : 'The policy decides which actions ask first'}
                 </span>
               </PromptInputTools>
-              <PromptInputSubmit status={status} onStop={stop} disabled={!tools || pending.length > 0} />
+              <PromptInputSubmit
+                status={status}
+                // Closing the response leaves the agent working; Stop also stops its run.
+                onStop={() => {
+                  stop()
+                  stopRun({ data: { threadId } }).catch(() => {})
+                }}
+                disabled={pending.length > 0}
+              />
             </PromptInputFooter>
           </PromptInput>
         </PromptInputProvider>

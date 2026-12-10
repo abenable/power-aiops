@@ -42,6 +42,18 @@ class FlatLLM(FakeLLM):
         return AIMessage(content=self._reply)
 
 
+class ToolsSeenLLM(FlatLLM):
+    """Answers at once, and records the tool names it was offered on each call."""
+
+    def __init__(self, seen, reply="ok"):
+        super().__init__(reply)
+        self._seen = seen
+
+    def bind_tools(self, tools, **kw):
+        self._seen.append({getattr(t, "name", None) or t["name"] for t in tools})
+        return self
+
+
 class RecordingLLM(FakeLLM):
     """Answers ``reply`` and records what the model was handed."""
 
@@ -95,11 +107,22 @@ def use_fake_llm(monkeypatch, llm):
 
 
 @pytest.fixture(autouse=True)
+def no_real_model(monkeypatch):
+    """Settings load the nearest .env, model key included (from a worktree too, it is agent/.env), so a test
+    that forgets its fake would call the real model. Unless the test sets its own, the model is unreachable."""
+    use_fake_llm(monkeypatch, DeadLLM())
+
+
+@pytest.fixture(autouse=True)
 def tmp_database(tmp_path, monkeypatch):
-    """Point the repository, the audit log, the policy and the checkpointer at temp files."""
+    """Point the repository, the audit log, the policy, the checkpointer, the goal file, the memory
+    files and the runtime's tables at temp files, and keep the tick from starting with the API."""
     import agent.watchlist.repository as repo
-    from agent import memory, policy
+    from agent import memory, outbox, policy, runtime, traces
     from agent import agent as agent_mod
+    from agent.bot import monitor
+    from agent.tools import memory as memory_files
+    from agent.tools import schedule
 
     test_path = tmp_path / "agent.db"
     monkeypatch.setattr(repo, "DB_PATH", test_path)
@@ -109,4 +132,18 @@ def tmp_database(tmp_path, monkeypatch):
     monkeypatch.setattr(memory, "MEMORY_DB_PATH", tmp_path / "memory.db")
     monkeypatch.setattr(memory, "_CHECKPOINTER", InMemorySaver())
     monkeypatch.setattr(agent_mod, "_AGENT", None)
+    monkeypatch.setattr(runtime, "DB_PATH", test_path)
+    monkeypatch.setattr(runtime, "GOAL_PATH", tmp_path / "goals" / "lab.md")
+    monkeypatch.setattr(memory_files, "MEMORY_DIR", tmp_path / "memory")
+    for module in (outbox, monitor, schedule, traces):
+        monkeypatch.setattr(module, "DB_PATH", test_path)
+    # Tests run one tick() or poll() at a time; the loop would poll whatever the environment configures.
+    monkeypatch.setattr(runtime, "ticker", _no_tick)
+    # Each test has its own event loop: nothing queued or in flight carries over.
+    for name, empty in (("runs", set()), ("active", {}), ("queue", [])):
+        monkeypatch.setattr(runtime.supervisor, name, empty)
     return test_path
+
+
+async def _no_tick():
+    pass

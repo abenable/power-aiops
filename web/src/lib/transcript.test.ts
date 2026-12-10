@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { parseCommand } from './commands.ts'
 import type { TranscriptMessage } from './transcript.ts'
-import { sourceOf, toUIMessages, turnsOf } from './transcript.ts'
+import { beforeRunInFlight, heldCalls, sourceOf, toUIMessages, turnsOf } from './transcript.ts'
 
 const at = (s: number) => new Date(Date.UTC(2026, 8, 27, 12, 0, s)).toISOString()
 
@@ -25,6 +25,10 @@ test('commands parse with arguments and ignore unknown slashes', () => {
 
 test('sources come from the thread id', () => {
   assert.equal(sourceOf('web-1f2e'), 'web')
+  // A background run a web chat delegated opens as a chat too, so its held actions can be approved.
+  assert.equal(sourceOf('bg:web-1f2e:2'), 'web')
+  assert.equal(sourceOf('bg:1526921636857516062:1'), 'other')
+  assert.equal(sourceOf('bg:web-1f2e'), 'other')
   assert.equal(sourceOf('1526921636857516062'), 'discord')
   assert.equal(sourceOf('harbor'), 'other')
 })
@@ -65,4 +69,21 @@ test('a denied call comes back denied, not as an error', () => {
   ]
   const [part] = toUIMessages(denied)[1].parts
   assert.equal(part.type === 'dynamic-tool' && part.state, 'output-denied')
+})
+
+test('a run still going is replayed from its question, so its partial steps are not shown twice', () => {
+  const messages = toUIMessages(thread.slice(0, 4))
+  assert.deepEqual(beforeRunInFlight(messages, false), messages)
+  assert.deepEqual(beforeRunInFlight(messages, true).map((m) => m.id), ['h1'])
+})
+
+test('the calls a paused run holds come from the turn that asked, on any thread', () => {
+  // An incident on a node's container: the web shows it as a transcript, and its held restart is decided there.
+  const incident: Array<TranscriptMessage> = [
+    { id: 'h1', type: 'human', content: 'nginx went down', at: at(0) },
+    { id: 'a1', type: 'ai', content: '', at: at(2), tool_calls: [{ id: 'r1', name: 'restart_container', args: { container: 'pi1/nginx' } }] },
+  ]
+  assert.deepEqual(heldCalls(incident, ['r1']), [{ id: 'r1', name: 'restart_container', args: { container: 'pi1/nginx' } }])
+  assert.deepEqual(heldCalls(incident, []), [])
+  assert.deepEqual(heldCalls(thread, ['r1']), [])
 })

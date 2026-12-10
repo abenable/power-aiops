@@ -15,7 +15,8 @@ export const Route = createFileRoute('/api/chat')({
         if (!user) return Response.json({ error: 'Sign in first.' }, { status: 401 })
         const parsed = ChatRequest.safeParse(await request.json().catch(() => null))
         if (!parsed.success) return Response.json({ error: parsed.error.issues }, { status: 400 })
-        return chatResponse(parsed.data, request.signal, operator(user))
+        // The run is the signed-in user's: the API's actor is set from the session, never from the browser.
+        return chatResponse(parsed.data, request.signal, { actor: `user:${user.email}`, operator: operator(user) })
       },
     },
   },

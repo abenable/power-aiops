@@ -9,39 +9,60 @@ database holds the people who can sign in.
 
 | Page | Path | What's there |
 |---|---|---|
-| Chat | `/c/{thread}` | Ask questions and watch the answer stream in, with a card for every tool call. `/` opens a new conversation. |
+| Chat | `/c/{thread}` | Ask questions and watch the answer stream in, with a card for every tool call. `/` opens a new conversation. Closing the tab leaves the agent working: open the conversation again, here or on another device, and it picks up the answer in progress. **Stop** stops the run. |
 | History | `/conversations` | Every conversation the agent remembers, searchable and filterable by source: this app, Discord, or API and eval runs. |
 | Reports | `/reports` | The daily or weekly digest the bot posts to Discord, rendered on demand, and incident reports: pick a container and it opens as a conversation. |
-| Transcript | `/transcripts/{thread}` | One conversation laid out for review: per-turn outcome (answered, failed, no answer), duration, tool calls with arguments, results and latency, token counts, a per-tool table, and the raw JSON to download. |
+| Transcript | `/transcripts/{thread}` | One conversation laid out for review: per-turn outcome (answered, failed, no answer), duration, tool calls with arguments, results and latency, token counts, a per-tool table, and the raw JSON to download. An action the run holds waits at the top with **Approve** and **Deny**. |
 | Users | `/users` | Admins only: add people, change their role, set a new password, remove them. |
 | Sign in | `/login` | Email and password. The only page open to someone who is not signed in. |
 
-Every tool call the agent makes from the web asks first. The run pauses, a
-pop-up lists the calls with their arguments, and nothing runs until you approve
-or deny each one (or all at once). You can also answer from the card in the
-chat. A denied call does not run; the agent is told so and answers from what it
-has. A reload keeps the pending calls, and a new question is refused until they
-are decided. The **Tools** menu in the message box chooses which tools the agent
-may use at all; the choice is remembered in this browser. Discord and the plain
-`/investigate` API are unchanged and do not ask.
+The operating policy decides what waits for a person, the same rule as on
+Discord. Reads run straight away. When the agent wants to take an action that
+the policy holds for confirmation, the run pauses, a pop-up lists the held calls
+with the policy's reason, and nothing runs until you approve or deny each one
+(or all at once). You can also answer from the card in the chat. A denied call
+does not run; the agent is told so and answers from what it has. A reload keeps
+the pending calls, and a new question is refused until they are decided.
 
-Approval fails closed. If the API is too old to support it, the chat says so
-and sends nothing; and if a tool result ever arrives for a call nobody
-approved, the web server stops the answer there.
+The web server picks neither the tools nor the approvals. A web run gets every
+tool the agent has in the current mode, and the API records it as the signed-in
+user (`user:<email>`) on the `web` surface; see
+[architecture.md](architecture.md#who-a-run-is-for). An API older than this web
+app refuses the request, so the chat shows the error and nothing runs.
 
 The chat also takes the Discord bot's commands: `/status`, `/containers`,
-`/watchlist`, `/report <service>` (run by the agent, so its tool calls ask too), `/digest [daily|weekly]`, `/help`, and
-`/watch` / `/unwatch <container>`. `/status`, `/containers`, `/watch` and `/unwatch`
-ask for approval the same way.
+`/watchlist`, `/report <service>` (run by the agent, so a held action asks as
+above), `/digest [daily|weekly]`, `/help`, and `/watch` / `/unwatch <container>`.
+`/status`, `/containers`, `/watch` and `/unwatch` are run by the web server, and
+it asks before each one.
 
 Web conversations use thread ids starting `web-`, so they never share memory
-with a Discord channel. Discord and API threads open read-only as transcripts;
-continuing them from the web would write into that channel's history. Command
+with a Discord channel. A background run that a web chat delegated
+(`bg:web-<id>:<n>`) opens as a chat too, so an action it holds can be approved
+there; the Overview's Review button goes to it. Discord and API threads open
+read-only as transcripts; continuing them from the web would write into that
+channel's history. So do incident, goal check and report threads, and the
+background runs of all of these. When a run on one of them holds an action, its
+transcript lists each held call with **Approve** and **Deny**, and sends the
+decisions together once every call has one. That is the request the chat sends,
+from the same roles, and the audit names who decided. The run then goes on as the
+run that paused, so an incident's answer still goes to the incident channel and
+a DM's to the DM. The transcript has no box for a new question. Command
 results are not stored in agent memory, so a reloaded chat shows the
 investigations but not the command output.
 
-History includes Discord DMs. Anyone signed in to the web app, or able to reach
-the API's `/threads` routes, can read them.
+Discord DMs are for admins only. History lists them, their transcripts open,
+and the Actions page and a transcript's audit panel show their runs' audit rows
+(actions, and the notes written to memory) only for an admin; for an operator
+the API leaves them out and answers `404`. There is no link from a Discord account to a web user, so "only the
+person who wrote it" cannot be checked, and the rule is admins instead. A thread
+counts as a DM when any run on it came from one, a delegated run of a DM
+included. A Discord thread that no run has recorded as a shared channel, such as
+one from before runs carried a surface, counts as a DM too. Shared-channel,
+web, API and runtime threads stay open to every signed-in user. The web server
+sets the API's `include_dm` (on `/threads`, `/threads/{id}`, `/audit` and a
+decision sent to `/investigate/stream`) for an admin, so only an admin can
+approve or reject what a DM run holds. Anyone holding the API key can set it too.
 
 ## Signing in and roles
 
@@ -59,21 +80,28 @@ Each person has one of two roles:
 | Role | Can |
 |---|---|
 | operator | See every page, chat with the agent, approve or reject held actions, and stop every action. |
-| admin | Everything an operator can, and also change the autonomy mode and manage users on the Users page. |
+| admin | Everything an operator can, and also change the autonomy mode, halt the agent, and manage users on the Users page. |
 
 The web server checks the role on every call that needs admin, so an operator
-gets `403` from any mode change but the stop (to observe) and from every user-management route, whatever
+gets `403` from any mode change but the stop (to observe), from the halt, and from every user-management route, whatever
 the page shows. For an operator the mode control on the Actions page is
 disabled, and the sidebar has no Users link. The last admin cannot be demoted,
 and nobody can remove themselves, so there is always someone who can manage
 users.
 
-Settings has the kill switch, **Stop all actions**, for both roles. It sets
-the mode to observe from the agent's next step, the same as `/stop` on
-Discord; only an admin can raise the mode again, on the Actions page.
+Settings has two controls. **Stop all actions**, for both roles, sets the
+mode to observe from the agent's next step, the same as `/stop` on Discord.
+The agent keeps answering but takes no action, and only an admin can raise the
+mode again, on the Actions page. **Halt the agent**, for admins only, stops the
+agent itself: every run in flight is cancelled, new runs are refused, and a run
+that slips through ends before its next model call. The halt does not change
+the mode, and **Lift the halt** puts the agent back in whatever mode it had, so
+to keep it from acting afterwards, stop all actions as well. Operators see
+whether the agent is halted but cannot change it. See
+[architecture.md](architecture.md#the-halt).
 
-When someone approves or rejects a held action, or changes the mode, the web
-server tells the API who it was, and the audit log on the Actions page shows
+When someone approves or rejects a held action, changes the mode, or halts the
+agent, the web server tells the API who it was, and the audit log on the Actions page shows
 it as, for example, `by able@example.com (admin)`. See
 [api.md](api.md#who-acted-x-operator).
 
@@ -131,6 +159,29 @@ npm run dev                     # http://localhost:3000
 
 `npm test` runs the transcript and command-parsing tests and the role checks
 (against an in-memory database), and `npm run typecheck` checks types.
+
+To look at a page without touching a running agent, its secrets or its users,
+run both halves on spare ports against scratch files. `PYTHON_DOTENV_DISABLED=1`
+and `env -i` keep the repository's `.env` out; the model address points
+nowhere, so no run can reach a model. From the repository root:
+
+```bash
+S=/tmp/scratch && mkdir -p $S/data && cp policy.toml $S/
+openssl rand -hex 16 > $S/key && openssl rand -hex 32 > $S/secret && openssl rand -hex 12 > $S/pw
+(cd $S && env -i HOME=$HOME PATH=$PATH PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///$S/data/agent.db \
+  POLICY_FILE=$S/policy.toml API_KEY=$(cat $S/key) LLM_PROVIDER=openai LLM_BASE_URL=http://127.0.0.1:9/v1 \
+  DOCKER_HOST=tcp://127.0.0.1:9 $OLDPWD/.venv/bin/python -m uvicorn agent.api:app --port 8765) &
+cd web
+WEB="env -i HOME=$HOME PATH=$PATH AUTH_DB=$S/auth.db BETTER_AUTH_SECRET=$(cat $S/secret) AGENT_API_URL=http://127.0.0.1:8765 API_KEY=$(cat $S/key)"
+$WEB node scripts/users.ts add admin@scratch.test "Scratch Admin" --role admin < $S/pw
+$WEB npx vite dev --port 3765 --strictPort --host 127.0.0.1
+```
+
+Sign in at `http://127.0.0.1:3765/login` with the password in `$S/pw`. For a
+screenshot, start `google-chrome --headless=new --remote-debugging-port=9333`
+and drive it over the DevTools protocol: post the sign-in to
+`/api/auth/sign-in/email` from the login page, open the page, then
+`Page.captureScreenshot`.
 
 ## Deploying it
 
@@ -194,7 +245,13 @@ TanStack Start with file-based routes in `web/src/routes/`:
 - **Streaming** goes through one server route, `POST /api/chat`. It relays the
   API's `/investigate/stream` events as an AI SDK UI message stream, which the
   chat renders with AI Elements (message, tool, confirmation, shimmer,
-  prompt input) on shadcn/ui.
+  prompt input) on shadcn/ui. The run belongs to the thread, not the request:
+  when the browser goes away the response ends and the run goes on. A chat page
+  that opens while its thread has a run in flight shows the transcript up to that
+  run's question and rejoins it through `GET /api/chat/{thread}/stream`
+  (`useChat`'s `resume`), which relays the API's
+  `GET /threads/{thread}/stream`. Stop calls `DELETE /threads/{thread}/run`
+  through the `stopRun` server function.
 
 The look follows `web/DESIGN.md` (from `npx getdesign@latest add framer`) with
 the palette cut to black, white and grays. The sidebar is shadcn's `sidebar-07`

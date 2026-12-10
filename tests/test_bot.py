@@ -1,8 +1,13 @@
 """Smoke tests for Discord command wiring."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+import httpx2 as httpx
+import yaml
 
 from agent.bot.utils import split_discord_text
 
@@ -71,7 +76,7 @@ def test_stop_sets_observe_through_the_api_and_names_who(monkeypatch):
 
     # The API refuses it (here the bot sends a wrong key): the reply says so, and nothing changes.
     with monkeypatch.context() as m:
-        m.setattr("agent.bot.slash.settings", SimpleNamespace(api_key="wrong", api_port=8000))
+        m.setattr("agent.bot.utils.settings", SimpleNamespace(api_key="wrong", api_port=8000))
         asyncio.run(stop(interaction))
     assert "NOT stopped" in sent.call_args.args[0] and "stop bot api" in sent.call_args.args[0]
     assert policy.load_policy().mode == "self-heal"
@@ -150,3 +155,103 @@ def test_pack_joins_lines_and_respects_the_limit():
 
     # a single over-long line is truncated, not dropped
     assert pack(["y" * 500], limit=100) == ["y" * 100]
+
+
+def test_the_bot_container_holds_only_the_discord_token_and_the_api_key():
+    """No .env, no data/, no Docker socket: the node key, the router, Tailscale, Prometheus, Loki and LLM
+    secrets, the memory and the audit log stay with the API."""
+    bot = yaml.safe_load((Path(__file__).parents[1] / "docker-compose.yml").read_text())["services"]["bot"]
+    assert "env_file" not in bot and "volumes" not in bot
+    secrets = {k for k in bot["environment"] if not k.startswith("DISCORD_") or k == "DISCORD_BOT_TOKEN"}
+    assert secrets == {"DISCORD_BOT_TOKEN", "API_KEY", "API_PORT"}
+
+
+def test_the_bot_asks_the_api_for_what_needs_docker_or_the_database(monkeypatch):
+    from agent import api
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.ASGITransport(app=api.app), **kw))
+    for name, value in (("api_key", ""), ("docker_name_filter", ""), ("nodes", "")):
+        monkeypatch.setattr(api.settings, name, value)
+    loki = {"Names": ["/lab-loki"], "State": "exited", "Status": "Exited (1) 5m ago", "Image": "loki"}
+    monkeypatch.setattr(api.docker, "list_containers", AsyncMock(return_value=[loki]))
+    monkeypatch.setattr(api, "get_monitored_endpoints", lambda: {"prom": "http://p/-/healthy"})
+    monkeypatch.setattr(api, "probe", AsyncMock(return_value=False))
+    asked = []
+
+    async def investigate(question, thread_id=None, interrupt=False, **who):
+        asked.append(who)
+        return "loki ran out of disk."
+
+    monkeypatch.setattr(api, "investigate", investigate)
+    sent = AsyncMock()
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=42), guild=object(), channel_id=7, expires_at=datetime.now(UTC) + timedelta(minutes=15),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=sent), followup=SimpleNamespace(send=sent),
+    )
+    commands = _slash_commands()
+
+    def said(name, *args) -> str:
+        asyncio.run(commands[name](interaction, *args))
+        return sent.call_args.args[0]
+
+    assert "`lab-loki` — Exited (1) 5m ago" in said("status") and "(unreachable)" in said("status")
+    assert "`lab-loki`" in said("containers")
+    assert "Now watching `lab-loki`" in said("watch", "loki")  # resolved by the API
+    assert "`lab-loki`" in said("watchlist")
+    assert said("unwatch", "lab_loki") == "Stopped watching `lab-loki`."  # the stored name, not the typed one
+    assert "not on the watch list" in said("unwatch", "lab-loki")
+    assert said("mode").startswith("**Mode:** Observe only")
+    assert "loki ran out of disk." in said("investigate", "why is loki down?")
+    assert asked == [{"actor": "user:discord:42", "surface": "discord-channel"}]
+
+
+def test_an_api_outage_is_logged_once_not_every_outbox_round(monkeypatch, caplog):
+    """The bot's log goes to a Discord channel, so a deploy's restart must not post a traceback every 2 s."""
+    from agent.bot import client
+
+    rounds = iter([httpx.ConnectError("api down")] * 3 + [None, asyncio.CancelledError()])
+
+    async def post_outbox(bot):
+        if exc := next(rounds):
+            raise exc
+
+    monkeypatch.setattr(client, "post_outbox", post_outbox)
+    monkeypatch.setattr(client, "OUTBOX_SECONDS", 0)
+    caplog.set_level("INFO", logger=client.logger.name)
+    try:
+        asyncio.run(client._post_outbox(None))
+    except asyncio.CancelledError:
+        pass
+    assert [r.getMessage() for r in caplog.records] == [
+        "could not post the outbox; retrying every 0 s", "the outbox is reachable again"]
+
+
+def test_an_answer_after_discords_follow_up_window_goes_to_the_channel_through_the_outbox(monkeypatch):
+    """Discord refuses a follow-up 15 minutes after the command; a long investigation still gets its answer posted."""
+    import discord
+
+    from agent import api, outbox
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.ASGITransport(app=api.app), **kw))
+    monkeypatch.setattr(api.settings, "api_key", "")
+    monkeypatch.setattr(api, "investigate", AsyncMock(return_value="loki ran out of disk."))
+    monkeypatch.setattr(api, "report", AsyncMock(return_value="**Summary** loki ran out of disk."))
+    sent = AsyncMock()
+    user = SimpleNamespace(id=42, mention="<@42>")
+    created = datetime.now(UTC) - timedelta(minutes=16)  # the run took 16 minutes
+    interaction = SimpleNamespace(user=user, guild=object(), channel_id=7, expires_at=created + timedelta(minutes=15),
+                                  response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=sent))
+    commands = _slash_commands()
+
+    asyncio.run(commands["investigate"](interaction, "why is loki down?"))
+    assert sent.await_count == 0
+    assert [(r["channel_id"], r["title"], r["body"]) for r in outbox.pending()] == [
+        (7, "", "<@42> **Question:** why is loki down?\n\nloki ran out of disk.")]
+
+    # Inside the window by the bot's clock, but Discord refuses it: the same, from the piece it refused.
+    interaction.expires_at = datetime.now(UTC) + timedelta(minutes=5)
+    sent.side_effect = discord.HTTPException(SimpleNamespace(status=401, reason="Unauthorized"), "Invalid Webhook Token")
+    asyncio.run(commands["report"](interaction, "loki"))
+    assert outbox.pending()[-1]["body"].startswith("<@42> **Incident report")

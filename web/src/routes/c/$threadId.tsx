@@ -2,7 +2,7 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import { z } from 'zod'
 import { Chat, threadTitle } from '@/components/chat'
 import { Skeleton } from '@/components/ui/skeleton'
-import { sourceOf, toUIMessages } from '@/lib/transcript'
+import { beforeRunInFlight, sourceOf, toUIMessages } from '@/lib/transcript'
 import { getThread, listTools } from '@/server/functions'
 
 export const Route = createFileRoute('/c/$threadId')({
@@ -17,12 +17,14 @@ export const Route = createFileRoute('/c/$threadId')({
     }
   },
   loader: async ({ params }) => {
-    // No tool list means an API too old to ask before running tools; the chat refuses to send (null).
+    // The tool list only labels each call a read or an action; null when the API does not answer.
     const [thread, tools] = await Promise.all([
       getThread({ data: { threadId: params.threadId } }),
       listTools().catch(() => null),
     ])
-    return { messages: toUIMessages(thread?.messages ?? [], thread?.awaiting_approval), tools }
+    // A run still going (the tab was closed, or another device asked): the chat rejoins it.
+    const running = !!thread?.running
+    return { messages: beforeRunInFlight(toUIMessages(thread?.messages ?? [], thread?.awaiting_approval), running), tools, running }
   },
   head: ({ loaderData }) => {
     const title = loaderData && threadTitle(loaderData.messages)
@@ -34,9 +36,9 @@ export const Route = createFileRoute('/c/$threadId')({
 
 function ChatRoute() {
   const { threadId } = Route.useParams()
-  const { messages, tools } = Route.useLoaderData()
+  const { messages, tools, running } = Route.useLoaderData()
   const { ask } = Route.useSearch()
-  return <Chat key={threadId} threadId={threadId} initialMessages={messages} tools={tools} ask={ask} />
+  return <Chat key={threadId} threadId={threadId} initialMessages={messages} tools={tools} ask={ask} running={running} />
 }
 
 function ChatSkeleton() {
