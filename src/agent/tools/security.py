@@ -24,12 +24,20 @@ from agent.tools import docker, loki
 # sshd runs as ssh.service (Debian, Ubuntu) or sshd.service, and logs as `sshd` or, from
 # OpenSSH 9.8, `sshd-session`. The unit is set by journald, so a local `logger` cannot fake it.
 SSHD_UNIT = "sshd?(@.+)?.service"
+SSHD = f'unit=~"{SSHD_UNIT}"'
+NOT_SSHD = f'unit!~"{SSHD_UNIT}"'
 _FAILED = "Failed |Invalid user |(Connection closed by|Disconnected from) (invalid|authenticating) user "
 SSH_LINES = f"|~ `^(Accepted |{_FAILED})`"
-PRIVILEGE_LINES = (
-    "|~ `(?i)COMMAND=|incorrect password attempt|not in (the )?sudoers|new user: name=|new group: name=|delete user '"
-    "|(add|delete) '[^']+' (to|from) group '|(added|removed) by \\S+ (to|from) group |password changed for `"
+# Privilege lines are matched only from the start of the message, as sudo, useradd, usermod,
+# gpasswd, userdel and pam_unix write them, and never from sshd's unit: anyone who can reach
+# port 22 chooses text that sshd logs (a username, a disconnect reason). Where Alloy labels
+# the syslog identifier as `ident`, only those programs' lines count.
+_PRIVILEGE_START = (
+    r"^\s*\S+ : .*COMMAND=|^new user: name=|^new group: name=|^delete user '|^(add|delete) '[^']+' (to|from) group '"
+    r"|^user \S+ (added|removed) by \S+ (to|from) group |^pam_unix\(\S+:chauthtok\): password changed for "
 )
+_PRIVILEGE_IDENTS = '| ident="" or ident=~"sudo|sudo-rs|useradd|usermod|userdel|groupadd|groupdel|gpasswd|passwd|chpasswd"'
+PRIVILEGE_LINES = f"|~ `{_PRIVILEGE_START}` {_PRIVILEGE_IDENTS}"
 
 _NODE = re.compile(r"[\w.-]{1,64}")
 _ACCOUNT = re.compile(r"[A-Za-z_][\w.-]{0,31}\$?")
@@ -48,13 +56,13 @@ _PRIVILEGE = (
     ("sudo", re.compile(r"^\s*(?P<user>\S+) : (?:(?P<problem>[^;=]*?) ; )?(?:TTY=\S+ ; )?PWD=.*? ; USER=(?P<runas>\S+) ;.*?COMMAND=(?P<command>.*)$")),
     ("new user", re.compile(r"new user: name=(?P<user>[^,]+),")),
     ("new group", re.compile(r"new group: name=(?P<group>[^,]+),")),
-    ("deleted user", re.compile(r"delete user '(?P<user>[^']+)'")),
-    ("added to group", re.compile(r"add '(?P<user>[^']+)' to group '(?P<group>[^']+)'")),
-    ("added to group", re.compile(r"user (?P<user>\S+) added by \S+ to group (?P<group>\S+)")),
-    ("removed from group", re.compile(r"delete '(?P<user>[^']+)' from group '(?P<group>[^']+)'")),
-    ("removed from group", re.compile(r"user (?P<user>\S+) removed by \S+ from group (?P<group>\S+)")),
-    ("password changed", re.compile(r"password changed for (?P<user>\S+)")),
-)
+    ("deleted user", re.compile(r"delete user '(?P<user>[^']+)'$")),
+    ("added to group", re.compile(r"add '(?P<user>[^']+)' to group '(?P<group>[^']+)'$")),
+    ("added to group", re.compile(r"user (?P<user>\S+) added by \S+ to group (?P<group>\S+)$")),
+    ("removed from group", re.compile(r"delete '(?P<user>[^']+)' from group '(?P<group>[^']+)'$")),
+    ("removed from group", re.compile(r"user (?P<user>\S+) removed by \S+ from group (?P<group>\S+)$")),
+    ("password changed", re.compile(r"pam_unix\(\S+:chauthtok\): password changed for (?P<user>\S+)$")),
+)  # each matched from the start of the line (re.match)
 
 
 def _account(name: str, invalid: bool = False) -> str:
@@ -83,7 +91,7 @@ def parse_sshd(line: str) -> dict | None:
 def parse_privilege(line: str) -> dict | None:
     """One sudo, useradd, usermod, gpasswd or passwd journal line as fields; None for other lines."""
     for kind, pattern in _PRIVILEGE:
-        if m := pattern.search(line):
+        if m := pattern.match(line):
             f = {k: v for k, v in m.groupdict().items() if v}
             if "user" in f:
                 f["user"] = _account(f["user"])
@@ -124,14 +132,13 @@ def known_fingerprints() -> set[str]:
     return set(_FINGERPRINT.findall(settings.known_key_fingerprints)) | ({agent_fingerprint()} - {None})
 
 
-def _journal(node: str = "", unit: str = "") -> str:
-    labels = ['job="journal"', *([f'node="{node}"'] if node else []), *([f'unit=~"{unit}"'] if unit else [])]
-    return "{" + ", ".join(labels) + "}"
+def _journal(node: str = "", *matchers: str) -> str:
+    return "{" + ", ".join(['job="journal"', *([f'node="{node}"'] if node else []), *matchers]) + "}"
 
 
 def log_rules() -> dict[str, str]:
     """The security alert rules, ``name -> LogQL``. Each fires when its query returns anything over the last 5 minutes."""
-    sshd = _journal(unit=SSHD_UNIT)
+    sshd = _journal("", SSHD)
     known = "".join(f' != "{fp}"' for fp in sorted(known_fingerprints()))
     # Connections, not lines: each attempt logs two or three lines, all with the same source port.
     per_connection = r"| regexp `^.* (?P<addr>[0-9A-Fa-f.:]+) port (?P<port>[0-9]+)( ssh2.*| \[preauth\])?$`"
@@ -142,8 +149,8 @@ def log_rules() -> dict[str, str]:
         ),
         "ssh_login_unknown_key": f"{sshd} |~ `^Accepted `{known}",
         "user_or_admin_group_change": (
-            f"{_journal()} |~ `new user: name=|(add|delete) '[^']+' (to|from) group '(sudo|docker)'"
-            r"|(added|removed) by \S+ (to|from) group (sudo|docker)$`"
+            f"{_journal('', NOT_SSHD)} |~ `^new user: name=|^(add|delete) '[^']+' (to|from) group '(sudo|docker)'$"
+            rf"|^user \S+ (added|removed) by \S+ (to|from) group (sudo|docker)$` {_PRIVILEGE_IDENTS}"
         ),
     }
 
@@ -179,7 +186,7 @@ async def ssh_logins(node: str = "", minutes: int = 60) -> str:
         return error
     minutes, limit = _minutes(minutes), settings.loki_max_limit
     own, known = agent_fingerprint(), known_fingerprints()
-    sshd = _journal(node, SSHD_UNIT)
+    sshd = _journal(node, SSHD)
     payload = await loki.query_range(f"{sshd} {SSH_LINES}" + (f' != "{own}"' if own else ""), minutes, limit)
     accepted: dict[tuple, list] = {}
     failed: dict[tuple, dict] = {}
@@ -222,7 +229,7 @@ async def privilege_events(node: str = "", minutes: int = 60) -> str:
     if error := _bad_node(node):
         return error
     minutes, limit = _minutes(minutes), settings.loki_max_limit
-    payload = await loki.query_range(f"{_journal(node)} {PRIVILEGE_LINES}", minutes, limit)
+    payload = await loki.query_range(f"{_journal(node, NOT_SSHD)} {PRIVILEGE_LINES}", minutes, limit)
     seen: dict[tuple, list] = {}
     read = 0
     for where, ts, line in _lines(payload):

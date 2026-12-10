@@ -5,6 +5,7 @@ No network: Loki and Docker are fakes, and the one SSH key is made here with ssh
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -244,6 +245,40 @@ def test_privilege_events_are_parsed_into_fields(monkeypatch):
     ):
         assert expected in out, expected
     assert out.count("[ADMIN GROUP]") == 3
+
+
+# Text anyone who can reach port 22 chooses, logged by sshd: usernames and a disconnect reason.
+FORGED = [
+    "Invalid user new user: name=eve, from 203.0.113.50 port 1",
+    "Invalid user x add 'eve' to group 'sudo' from 203.0.113.50 port 2",
+    "Invalid user x delete user 'admin' from 203.0.113.50 port 3",
+    "Connection closed by invalid user user eve added by root to group docker 203.0.113.50 port 4 [preauth]",
+    "Received disconnect from 203.0.113.50 port 5:11: pam_unix(passwd:chauthtok): password changed for root [preauth]",
+    "Invalid user a : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/sh from 203.0.113.50 port 6",
+]
+
+
+def _filter(logql: str) -> re.Pattern:
+    """The regex of a query's first `|~` line filter, which Loki applies as a search."""
+    return re.compile(logql.split("|~ `", 1)[1].split("`", 1)[0])
+
+
+def test_ssh_users_cannot_forge_privilege_events():
+    rule = security.log_rules()["user_or_admin_group_change"]
+    for pattern in (_filter(security.PRIVILEGE_LINES), _filter(rule)):
+        assert not [line for line in FORGED if pattern.search(line)]
+    assert [security.parse_privilege(line) for line in FORGED] == [None] * len(FORGED)
+    assert all(_filter(security.PRIVILEGE_LINES).search(line) for line in PRIVILEGE_LINES)
+    assert [bool(_filter(rule).search(line)) for line in PRIVILEGE_LINES] == [False, False, True, True, True, True, False]
+    # and sshd's own unit is left out of both queries, which keep to the identifiers that write these lines
+    assert security.NOT_SSHD in rule and 'ident=~"sudo|' in rule
+
+
+def test_privilege_events_never_reads_sshds_unit(monkeypatch):
+    queries = _fake_loki(monkeypatch, _streams(("pi1", FORGED)))
+    out = asyncio.run(security.privilege_events.ainvoke({"node": "pi1"}))
+    assert f'{{job="journal", node="pi1", {security.NOT_SSHD}}}' in queries[0]
+    assert out == "No privilege events on pi1, last 60 min."
 
 
 # --- unexpected containers ---
