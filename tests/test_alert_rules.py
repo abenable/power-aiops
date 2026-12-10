@@ -150,3 +150,24 @@ def test_a_flapping_rule_opens_one_investigation_in_ten_minutes(monkeypatch):
 
     asyncio.run(run())
     assert opened == ["brownout", "brownout"]  # at 5 s and again once 600 s had passed
+
+
+def test_an_incident_continues_the_rules_own_thread(monkeypatch):
+    """Each firing of a rule is a run on ``incident:{name}``, not a thread thrown away."""
+    import asyncio
+
+    monkeypatch.setattr(monitor.settings, "discord_incident_channel_id", 2)
+    asked, posted = [], []
+
+    async def _ask(question, thread_id=None):
+        asked.append(thread_id)
+        return "the PSU sagged"
+
+    async def _post(_channel, title, chunks, _bot):
+        posted.append((title, chunks))
+
+    monkeypatch.setattr(monitor, "ask", _ask)
+    monkeypatch.setattr(monitor.discord_alert, "post_report", _post)
+    asyncio.run(monitor._open_incident(None, "brownout", "power_supply_volts_min < 11.5"))
+    assert asked == ["incident:brownout"]
+    assert posted == [("Incident — brownout", ["the PSU sagged"])]

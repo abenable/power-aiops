@@ -3,14 +3,20 @@
 ## The shape of it
 
 ```
-Discord
-  │  slash command, DM, or @mention
-  ▼
-agent/bot/          slash.py · nl.py · client.py
+Discord                                    web app
+  │  slash command, DM, or @mention          │  chat
+  ▼                                          │
+agent/bot/   slash.py · nl.py · client.py    │
+  │  HTTP to 127.0.0.1:API_PORT              │  HTTP
+  ▼                                          ▼
+agent/api.py        POST /investigate · /investigate/stream · /report
   │
   ▼
 agent/workflows/    investigate.py · report.py
   │  question + thread_id
+  ▼
+agent/runtime.py    the supervisor: every run starts here
+  │
   ▼
 agent/agent.py      ONE create_agent instance ── agent/tools/  (reads; actions gated by agent/policy.py)
   │                                          └── agent/memory.py (SQLite checkpointer)
@@ -27,11 +33,14 @@ agent/bot/digest.py    daily/weekly reports ──────────> #rep
                        status snapshot every 2h ──────> #status-updates
 ```
 
-A second entry point, `power-aiops api`, serves the same workflows over HTTP; see
-[api.md](api.md). Compose runs it alongside the bot, bound to loopback. The
-bot and the API import the same loop, tool layer, and stores rather than talking
-to each other, so neither is a client of the other and there is still one
-implementation of every behaviour.
+The agent runs in one process, `power-aiops api` ([api.md](api.md)). Compose
+runs it alongside the bot, bound to loopback. The bot is a client of the API:
+a mention, `/investigate`, `/report`, an incident or the weekly digest's
+**Why** section is a request to `POST /investigate` or `POST /report`, and
+`/stop` is a `PUT /policy/mode`. The bot never builds the agent or opens its
+memory. The monitor and digest loops still run in the bot, and they post their
+alerts with no model call, so an alert still goes out when the API or the model
+is down.
 
 ## The agent
 
@@ -60,7 +69,7 @@ rather than from code in this repository.
 
 `get_agent()` caches that instance, keyed on checkpointer identity, and every
 workflow shares it. Adding a workflow means writing a new prompt, not building
-a second agent.
+a second agent. Only the API process calls `get_agent()`.
 
 ### The middleware
 
@@ -85,10 +94,40 @@ through arguments. `settings._export_provider_env()` publishes
 `OPENAI_API_BASE`, `OPENAI_API_KEY`, and `GOOGLE_API_KEY` at import, which is
 what points a `provider:model` string at a self-hosted endpoint.
 
-Two ceilings sit above the client. `ModelRetryMiddleware` retries a failed call
-twice, and `investigate()` wraps the whole run in `asyncio.wait_for` at 60s, so
-a provider that hangs past the retries returns `Investigation timed out after
-60s` rather than holding the Discord interaction open.
+A run has no wall-clock cap. Each model call times out at 30s,
+`ModelRetryMiddleware` retries a failed call twice, and `ToolCallLimitMiddleware`
+ends the run at `MAX_TOOL_STEPS` tool calls. Work that needs more than one run
+continues on the same thread at the next run.
+
+## The runtime
+
+`src/agent/runtime.py` holds the run supervisor, started and stopped by the
+API's lifespan. Every run of the agent starts in `supervisor.submit()`:
+`investigate()` submits a run and waits for it, and `POST /investigate/stream`
+submits one and relays its events. A web client that leaves the stream ends its
+run, and the next message continues the thread from its last checkpoint.
+
+On startup the supervisor reads the checkpoints. A thread whose last checkpoint
+still has work to do and no interrupt, because the process stopped mid-run, is
+resumed from that checkpoint. A thread paused for the operator's approval stays
+paused until the web sends the decision. On shutdown the supervisor cancels the
+runs in flight, so the next start resumes them, and closes the checkpointer.
+
+The supervisor has no queue: two runs on one thread run side by side. Queues,
+the halt switch and the schedule loop are later stages of
+`docs/plans/persistent-agent-runtime.md`.
+
+### The goal
+
+`data/goals/lab.md` holds the outcome the agent works toward and a target. The
+operator edits it; the runtime creates it with a default (at most 60 minutes of
+watched-service downtime over the digest window) when it is missing. The metric
+is the downtime of containers, endpoints and nodes in the `events` table over
+`DIGEST_LOOKBACK_DAYS`, paired the way the weekly digest pairs them. Rule
+firings are not counted. `wake_goal()` writes the latest figure onto the file
+and submits a run on the thread `goal:lab` whose message holds the goal, the
+fresh figure and the previous one. Nothing calls it on a timer yet; the
+heartbeat in the plan's schedules stage will.
 
 ## Memory
 
@@ -100,10 +139,11 @@ There is one thread per Discord channel or DM, keyed by `thread_id`. Ask a
 follow-up in the same channel and the earlier turn is there; ask in another
 channel and it is not. Nothing recalls across threads.
 
-Threads survive a bot restart. The saver is opened inside an `AsyncExitStack`
-held for the life of the process, and `close_memory()` has to run before the
-loop ends, or aiosqlite's worker thread hangs the process at exit. Long threads
-stay bounded because `SummarizationMiddleware` compresses them in place.
+Threads survive a restart. The saver is opened inside an `AsyncExitStack`
+held for the life of the API process, and `close_memory()` has to run before the
+loop ends, or aiosqlite's worker thread hangs the process at exit; the
+supervisor's `stop()` runs it. Long threads stay bounded because
+`SummarizationMiddleware` compresses them in place.
 
 `thread_config(thread_id)` returns `{"configurable": {"thread_id": ...}}`, which
 is the only handle on a conversation. There is deliberately no external API to
@@ -219,7 +259,7 @@ or `failed`. Actions are never retried, because a retry could run one twice.
 
 At observe the acting tools are not offered and the system prompt is the
 read-only one. The cached default agent is keyed on its tool set, so a change of
-mode reaches the bot's and the API's next run without a restart. The web app
+mode reaches the next run without a restart. The web app
 and the bot's `/stop` change the mode through `PUT /policy/mode` (`set_mode`), which rewrites only the
 `mode` line, in place, and logs a `mode` event. `docker.sock` is mounted `:ro` in Compose, but that only makes
 the socket *file* read only. The Engine API behind it is writable and
@@ -233,8 +273,11 @@ Thin wrappers that give the shared agent a question and a thread.
 | Module | Entry | Notes |
 |---|---|---|
 | `workflows/investigate.py` | `investigate(question, thread_id=None)` | Free-form. A stable `thread_id` gives a conversation; omitting it gives a one-shot thread. |
-| `workflows/report.py` | `report(service)` | Fills an incident-report template and runs it one-shot. |
-| `workflows/nl.py` | `handle_message(bot, message)` | DMs and `@mentions`, keyed to the channel id. Always replies, even on failure. |
+| `workflows/report.py` | `report(service)` | Fills an incident-report template and runs it on the thread `report:{service}`, so the next report on that service sees the last one. |
+| `workflows/nl.py` | `handle_message(bot, message)` | DMs and `@mentions`, sent to `POST /investigate` with the channel id as the thread. Always replies, even on failure. |
+
+The monitor's incident investigation runs on `incident:{rule}` and the weekly
+digest's **Why** on `digest:weekly`, so each continues its own thread.
 
 ## Storage
 

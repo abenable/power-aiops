@@ -71,7 +71,7 @@ def test_stop_sets_observe_through_the_api_and_names_who(monkeypatch):
 
     # The API refuses it (here the bot sends a wrong key): the reply says so, and nothing changes.
     with monkeypatch.context() as m:
-        m.setattr("agent.bot.slash.settings", SimpleNamespace(api_key="wrong", api_port=8000))
+        m.setattr("agent.bot.utils.settings", SimpleNamespace(api_key="wrong", api_port=8000))
         asyncio.run(stop(interaction))
     assert "NOT stopped" in sent.call_args.args[0] and "stop bot api" in sent.call_args.args[0]
     assert policy.load_policy().mode == "self-heal"

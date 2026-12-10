@@ -8,9 +8,7 @@ from discord.ext import commands
 from agent.bot.digest import build_daily, build_weekly
 from agent.bot.digest import post as post_digest
 from agent.bot.monitor import get_monitored_endpoints
-from agent.bot.summarize import clean
-from agent.bot.utils import format_container_list, split_discord_text
-from agent.config.settings import settings
+from agent.bot.utils import api_request, ask, format_container_list, split_discord_text
 from agent.normalize import AmbiguousName
 from agent.policy import load_policy
 from agent.tools import docker
@@ -19,8 +17,6 @@ from agent.watchlist.repository import (
     list_watched_containers,
     remove_watched_container,
 )
-from agent.workflows import investigate as investigator
-from agent.workflows.report import report as generate_report
 
 
 async def _send_chunks(interaction: discord.Interaction, text: str) -> None:
@@ -40,14 +36,7 @@ MODE_INFO = {
 
 async def _set_mode(mode: str, by: str) -> None:
     """Set the mode through the API, the one writer of policy.toml (the bot's copy is read-only)."""
-    headers = {"X-Operator": by}
-    if settings.api_key:
-        headers["X-API-Key"] = settings.api_key
-    async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.put(
-            f"http://127.0.0.1:{settings.api_port}/policy/mode", json={"mode": mode}, headers=headers
-        )
-        r.raise_for_status()
+    await api_request("PUT", "/policy/mode", json={"mode": mode}, by=by)
 
 
 def setup_slash_commands(bot: commands.Bot) -> None:
@@ -64,27 +53,24 @@ def setup_slash_commands(bot: commands.Bot) -> None:
             sections.append("Containers: none found (is the Docker socket mounted?)")
         endpoints = get_monitored_endpoints()
         if endpoints:
-            lines = [f"- {name}: {url}" for name, url in endpoints.items()]
-            sections.append("Monitored endpoints:\n" + "\n".join(lines))
-        summary = await clean(
-            "\n\n".join(sections),
-            service="the infrastructure",
-            action="summarize current infrastructure health (containers and monitored endpoints)",
-        )
-        await _send_chunks(interaction, summary)
+            lines = [f"- {name}: <{url}>" for name, url in endpoints.items()]
+            sections.append("**Monitored endpoints**\n" + "\n".join(lines))
+        await _send_chunks(interaction, "\n\n".join(sections))
 
     @bot.tree.command(name="investigate", description="Ask the agent to investigate an ops question")
     @app_commands.describe(question="What to look into, e.g. 'why is the api container restarting?'")
     async def slash_investigate(interaction: discord.Interaction, question: str):
         await interaction.response.defer()
-        answer = await investigator.investigate(question, thread_id=str(interaction.channel_id))
+        answer = await ask(question, thread_id=str(interaction.channel_id))
         await _send_chunks(interaction, f"**Question:** {question}\n\n{answer}")
 
     @bot.tree.command(name="report", description="Generate a structured incident report for a service")
     @app_commands.describe(service="Service or container name (partial or separator-variant ok)")
     async def slash_report(interaction: discord.Interaction, service: str):
         await interaction.response.defer()
-        text = await generate_report(service)
+        text = (await api_request(
+            "POST", "/report", json={"service": service}, timeout=httpx.Timeout(10, read=None)
+        )).json()["answer"]
         await _send_chunks(interaction, f"**Incident report — `{service}`**\n\n{text}")
 
     @bot.tree.command(name="digest", description="Render the daily or weekly infra report now")
@@ -118,12 +104,7 @@ def setup_slash_commands(bot: commands.Bot) -> None:
                 "No containers found (is the Docker socket mounted?).", ephemeral=True
             )
             return
-        summary = await clean(
-            format_container_list(items),
-            service="all containers",
-            action="list Docker containers grouped by status",
-        )
-        await interaction.followup.send(summary)
+        await _send_chunks(interaction, format_container_list(items))
 
     @bot.tree.command(name="watching", description="List the HTTP endpoints polled by the monitor")
     async def slash_watching(interaction: discord.Interaction):
@@ -223,7 +204,7 @@ def setup_slash_commands(bot: commands.Bot) -> None:
     async def slash_help(interaction: discord.Interaction):
         lines = [
             "**Commands**",
-            "- `/status` — summarize container + endpoint health",
+            "- `/status` — container state and the monitored endpoints",
             "- `/investigate <question>` — free-form agentic investigation",
             "- `/report <service>` — structured incident report for one service",
             "- `/digest [daily|weekly]` — render a scheduled report now",

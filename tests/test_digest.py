@@ -18,7 +18,6 @@ def quiet_infra(monkeypatch):
     monkeypatch.setattr(digest.docker, "list_containers", AsyncMock(return_value=[]))
     monkeypatch.setattr(digest, "get_monitored_endpoints", dict)
     monkeypatch.setattr(digest, "list_watched_containers", list)
-    monkeypatch.setattr(digest, "clean", AsyncMock(return_value="Everything looks fine."))
 
 
 @pytest.fixture
@@ -75,28 +74,32 @@ def test_weekly_counts_an_unclosed_outage_as_still_down():
     assert stats["web"]["downtime"] >= timedelta(hours=2)
 
 
-def test_weekly_asks_the_agent_about_a_flapping_target(quiet_infra, monkeypatch):
+def test_the_posted_weekly_asks_the_agent_about_a_flapping_target_on_its_thread(quiet_infra, sent, monkeypatch):
     for _ in range(digest._FLAP_THRESHOLD):
         record_event("lab-agent-api", "container", "down")
         record_event("lab-agent-api", "container", "up")
 
-    asked: list[str] = []
+    asked: list[tuple] = []
 
-    async def _fake_investigate(question, thread_id=None):
-        asked.append(question)
+    async def _fake_ask(question, thread_id=None):
+        asked.append((question, thread_id))
         return "It runs out of memory."
 
-    monkeypatch.setattr("agent.workflows.investigate.investigate", _fake_investigate)
-    body = asyncio.run(digest.build_weekly())
+    monkeypatch.setattr(digest, "ask", _fake_ask)
+    assert "**Why**" not in asyncio.run(digest.build_weekly())  # rendering on request asks no model
+    assert asked == []
 
-    assert "**Why**" in body
-    assert "It runs out of memory." in body
-    assert "lab-agent-api" in asked[0]
+    asyncio.run(digest.post(None, "weekly"))
+    body = sent[0][1][0]
+    assert "**Why**\nIt runs out of memory." in body
+    assert "lab-agent-api" in asked[0][0] and asked[0][1] == "digest:weekly"
 
 
-def test_weekly_skips_the_narrative_when_nothing_flapped(quiet_infra):
+def test_weekly_skips_the_narrative_when_nothing_flapped(quiet_infra, sent, monkeypatch):
+    monkeypatch.setattr(digest, "ask", AsyncMock(side_effect=AssertionError("nothing flapped")))
     record_event("lab-agent-api", "container", "down")
-    body = asyncio.run(digest.build_weekly())
+    asyncio.run(digest.post(None, "weekly"))
+    body = sent[0][1][0]
     assert "**Why**" not in body
     assert "down 1×" in body
 

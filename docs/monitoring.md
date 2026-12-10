@@ -1,7 +1,7 @@
 # Monitoring, alerts, and digests
 
 Three background jobs start with the bot: a poller that watches infrastructure,
-a scheduler that posts summaries, and a loop that posts a periodic status
+a scheduler that posts digests, and a loop that posts a periodic status
 snapshot.
 
 ## The monitor
@@ -61,9 +61,11 @@ the backend is unreachable, is logged and skipped — it never counts as resolve
 since "we could not check" and "it is fine" are different facts.
 
 A rule that starts firing alerts `DISCORD_ALERT_CHANNEL_ID` and, when
-`DISCORD_INCIDENT_CHANNEL_ID` is set, hands the rule to the agent and posts the
-resulting investigation there. That costs one agent run per firing edge, not per
-cycle. Unset the incident channel and no investigation runs.
+`DISCORD_INCIDENT_CHANNEL_ID` is set, hands the rule to the agent through the
+API and posts the resulting investigation there. That costs one agent run per
+firing edge, not per cycle. Each rule has its own thread, `incident:<rule>`, so
+the next firing continues what the agent found last time. Unset the incident
+channel and no investigation runs.
 
 ### Security rules (LogQL)
 
@@ -121,16 +123,19 @@ counts and total downtime:
 
 An outage with no matching recovery counts as still down, measured to now.
 
-The weekly digest also explains flapping. Any target that went down twice or
-more gets handed to the agent, which investigates it with the same tools it uses
-for `/investigate` and adds a **Why** section. A template can count restarts,
-but only the agent can read the logs and say what caused them.
+The posted weekly digest also explains flapping. Any target that went down
+twice or more gets handed to the agent through the API, on the thread
+`digest:weekly`, which investigates it with the same tools it uses for
+`/investigate` and adds a **Why** section. A template can count restarts, but
+only the agent can read the logs and say what caused them.
 
-Both digests are passed through the summarizer before posting, so what lands in
-Discord is prose rather than a raw list. Long reports are chunked to fit
-Discord's embed limit; in a forum channel the whole digest becomes one thread.
+Apart from that section the digests are the raw lists, with no model call. Long
+reports are chunked to fit Discord's embed limit; in a forum channel the whole
+digest becomes one thread.
 
-Render either on demand with `/digest daily` or `/digest weekly`.
+Render either on demand with `/digest daily` or `/digest weekly`, or with
+`GET /digest/{kind}` on the API. A digest rendered on demand has no **Why**
+section and asks no model.
 
 ## Status snapshots
 

@@ -1,8 +1,10 @@
 # The HTTP API
 
-`power-aiops api` starts a FastAPI service over the same workflows the Discord bot
-runs. It exists so the agent is reachable from something that is not Discord —
-a script, a dashboard, a CI job — without a second implementation of anything.
+`power-aiops api` starts a FastAPI service, and the agent runs only here. The
+Discord bot, the web app, a script or a CI job are all clients of it, so there
+is no second implementation of anything. Its lifespan starts the run supervisor
+(`agent/runtime.py`), which resumes any run a restart cut off; see
+[architecture.md](architecture.md#the-runtime).
 
 ```bash
 power-aiops api                # binds API_HOST:API_PORT
@@ -21,13 +23,13 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `GET` | `/status` | Current health of nodes, containers and endpoints, with `nodes_down` / `containers_down` / `endpoints_down` called out. `nodes` is empty unless `NODES` is set. |
 | `GET` | `/nodes` | Every node with its health: `down`, `docker_reachable`, container counts, and the latest CPU, memory, temperature, Pi undervoltage/throttling and Jetson power readings (null where unknown). |
 | `GET` | `/events?hours=24` | Recorded up/down transitions. `hours` is 1–2160 (the event log keeps 90 days). |
-| `POST` | `/investigate` | `{"question": "...", "thread_id": "..."}` → the agent's answer. |
+| `POST` | `/investigate` | `{"question": "...", "thread_id": "..."}` → the agent's answer, once the run ends. There is no time cap, so set no read timeout on the client. |
 | `POST` | `/investigate/stream` | Same body, answered as server-sent events: `token`, `tool_call`, `tool_result`, `error`, then `done`. Optional `tools` (names from `/tools`) narrows the agent; `approval: true` pauses before every tool call with an `approval_required` event (an acting tool's entry also carries `policy`: the policy's `verdict`, `mode` and `reason` for it), and the run resumes when you send `{"thread_id": ..., "decisions": {"<tool call id>": true or false}, "approval": true}`. Send `report` (a service name) instead of `question` to ask the `/report` incident-report question. |
 | `GET` | `/tools` | The tools the agent can use here, with a one-line description and backend each. Acting tools also say whether they are `reversible`. |
 | `GET` | `/policy` | The operating policy in force: `mode`, `max_actions_per_incident`, `rules`, and `actions` (each action and whether it can be undone). An invalid or missing `policy.toml` reads as observe. |
 | `PUT` | `/policy/mode` | `{"mode": "observe" \| "recommend" \| "confirm" \| "self-heal"}` sets the operator's mode in `policy.toml`. Only the top-level `mode` line changes, written in place (a rename would break a Docker bind mount), and the change goes to the audit log as event `mode`. It applies from the agent's next step without a restart: raising it from observe gives the agent its acting tools, lowering it to observe takes them away. Returns the policy, as `GET /policy` does. |
 | `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
-| `POST` | `/report` | `{"service": "..."}` → a structured incident report. |
+| `POST` | `/report` | `{"service": "..."}` → a structured incident report, on the thread `report:<service>`. |
 | `GET` | `/digest/{daily\|weekly}` | Render a digest without waiting for its scheduled hour. |
 | `GET` | `/watchlist` | Containers pinned into monitoring scope. |
 | `POST` | `/watchlist` | `{"container": "..."}` pins one. |
@@ -52,8 +54,8 @@ curl -s localhost:8000/status -H "X-API-Key: $API_KEY"
 ```
 
 Without a key the API listens only on loopback (`API_HOST` defaults to
-`127.0.0.1`), where its only clients are the web server and the bot's `/stop`
-on the same host. Set
+`127.0.0.1`), where its only clients are the web server and the bot on the same
+host. Set
 `API_HOST` to anything else and leave `API_KEY` unset, and `power-aiops api`
 refuses to start.
 
@@ -90,11 +92,11 @@ acting tools, and only as the operating policy allows; at `observe` it has none.
 
 ## Running it alongside the bot
 
-Both processes open `memory.db`. SQLite is in WAL mode, so concurrent access
-works, but two writers is a different shape from the single-writer design
-[architecture.md](architecture.md) describes. Conversations are keyed by
-`thread_id`, and the bot uses Discord channel ids — pass API thread ids that
-cannot collide with those if you do not want the two surfaces sharing history.
+Only the API opens `memory.db`. Conversations are keyed by `thread_id`. The bot
+uses Discord channel ids, `incident:<rule>`, `report:<service>` and
+`digest:weekly`, and the runtime uses `goal:lab`, so pass API thread ids that
+cannot collide with those if you do not want to share their history.
 
-Compose runs both by default. Nothing requires the API: `docker compose up -d
-bot` starts the bot alone.
+Compose runs both by default. The bot needs the API for anything that asks the
+agent: without it, mentions and `/investigate` reply with the error. Its alerts,
+status posts and digests do not need the API.

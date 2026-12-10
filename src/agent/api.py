@@ -1,6 +1,7 @@
-"""HTTP API exposing the same workflows the Discord bot runs."""
+"""The HTTP API: the one process that runs the agent. Discord and the web app are its clients."""
 
 import json
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -13,6 +14,7 @@ from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
 from agent.policy import MODES, audit_log, load_policy, set_mode
+from agent.runtime import supervisor
 from agent.tools import (
     ACTION_TOOLS,
     DOCKER_TOOLS,
@@ -46,10 +48,21 @@ async def require_key(x_api_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
 
 
+@asynccontextmanager
+async def lifespan(_app):
+    """Run the supervisor for the life of the API: it resumes cut-off runs on start."""
+    await supervisor.start()
+    try:
+        yield
+    finally:
+        await supervisor.stop()
+
+
 app = FastAPI(
     title="power-aiops (Power-Aware AIOps Agent)",
     description="HTTP access to the agent's status, investigation and reporting workflows, its operating policy and audit log.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 guarded = [Depends(require_key)]
 

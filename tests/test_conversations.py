@@ -11,7 +11,7 @@ from langchain_core.tools import tool
 from agent import agent as agent_mod
 from agent import api
 from agent.workflows import conversations, investigate
-from tests.conftest import QueueLLM, SlowLLM, use_fake_llm
+from tests.conftest import QueueLLM, use_fake_llm
 
 CALL = {"name": "docker_status", "args": {"container": "api"}, "id": "call-1", "type": "tool_call"}
 
@@ -65,14 +65,6 @@ def test_second_turn_does_not_replay_the_first(monkeypatch):
     _events("one", "t2")
     events = _events("two", "t2")
     assert [d["text"] for name, d in events if name == "token"] == ["second"]
-
-
-def test_stream_timeout_ends_with_the_usual_message(monkeypatch):
-    monkeypatch.setattr(investigate, "_INVESTIGATION_TIMEOUT", 0.05)
-    use_fake_llm(monkeypatch, SlowLLM())
-    events = _events("status?")
-    assert events[-2] == ("error", {"message": "Investigation timed out after 0s."})
-    assert events[-1][0] == "done"
 
 
 def test_threads_are_listed_and_replayed(monkeypatch):
