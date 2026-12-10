@@ -89,8 +89,7 @@ async function runAgent(
     const offered = new Set((await agentJson<{ tools: Array<{ name: string }> }>('/tools')).tools.map((t) => t.name))
     body = { ...body, tools: body.tools.filter((t) => offered.has(t)) }
   }
-  const decided = new Set(Object.keys(body.decisions ?? {}))
-  const denied = new Set(Object.entries(body.decisions ?? {}).flatMap(([id, ok]) => (ok ? [] : [id])))
+  // The signal ends this response only: the run belongs to the thread and goes on (the Stop button stops it).
   const response = await agentFetch('/investigate/stream', {
     method: 'POST',
     body: JSON.stringify({ ...body, approval: true }),
@@ -98,12 +97,20 @@ async function runAgent(
     // Who decided, for the audit log; set only when resuming with decisions.
     headers: operator ? { 'X-Operator': operator } : undefined,
   })
+  await relay(writer, response.body!, body.decisions ?? {})
+}
+
+// The agent's events as chat parts. With `decisions`, only calls decided in this request may produce a result:
+// anything else ran without asking. A rejoined run (no decisions) was checked by the request that started it.
+async function relay(writer: Writer, body: ReadableStream<Uint8Array>, decisions?: Record<string, boolean>) {
+  const decided = new Set(Object.keys(decisions ?? {}))
+  const denied = new Set(Object.entries(decisions ?? {}).flatMap(([id, ok]) => (ok ? [] : [id])))
   let open: string | null = null
   const close = () => {
     if (open) writer.write({ type: 'text-end', id: open })
     open = null
   }
-  for await (const { event, data } of serverSentEvents(response.body!)) {
+  for await (const { event, data } of serverSentEvents(body)) {
     if (event === 'token') {
       const id = data.id ?? 'answer'
       if (open !== id) {
@@ -116,8 +123,7 @@ async function runAgent(
       close()
       writer.write({ type: 'tool-input-available', toolCallId: data.id, toolName: data.name, input: data.args, dynamic: true })
     } else if (event === 'tool_result') {
-      // Only calls decided in this request may produce a result; anything else ran without asking.
-      if (!decided.has(data.id)) {
+      if (decisions && !decided.has(data.id)) {
         close()
         throw new Error(UNAPPROVED)
       }
@@ -140,6 +146,21 @@ async function runAgent(
     }
   }
   close()
+}
+
+// Follows the run in flight on a thread, from its start, for a tab that opened while it runs. 204: none is.
+export async function resumeResponse(threadId: string, signal: AbortSignal): Promise<Response> {
+  const response = await agentFetch(`/threads/${encodeURIComponent(threadId)}/stream`, { signal })
+  if (response.status === 204) return new Response(null, { status: 204 })
+  const stream = createUIMessageStream({
+    execute: async ({ writer }) => {
+      writer.write({ type: 'start' })
+      await relay(writer, response.body!)
+      writer.write({ type: 'finish' })
+    },
+    onError: (error) => (error instanceof Error ? error.message : String(error)),
+  })
+  return createUIMessageStreamResponse({ stream })
 }
 
 type Status = {

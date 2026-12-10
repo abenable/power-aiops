@@ -7,14 +7,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
 from agent.policy import MODES, audit_log, halted, load_policy, set_halt, set_mode
-from agent.runtime import supervisor
+from agent.runtime import Busy, Halted, supervisor
 from agent.tools import (
     ACTION_TOOLS,
     DOCKER_TOOLS,
@@ -37,7 +37,7 @@ from agent.watchlist.repository import (
     remove_watched_container,
 )
 from agent.workflows.conversations import awaiting_approval, list_threads, read_thread
-from agent.workflows.investigate import investigate, stream_investigation
+from agent.workflows.investigate import investigate, start, stream_investigation
 from agent.workflows.report import report, report_question
 
 MAX_EVENT_HOURS = 24 * 90
@@ -71,6 +71,16 @@ guarded = [Depends(require_key)]
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     thread_id: str | None = Field(default=None, max_length=100)
+    # False: queue the run and return; its reply goes to the Discord channel the thread belongs to.
+    wait: bool = True
+    # Stop the run already on the thread; this question goes next. Otherwise it waits its turn.
+    interrupt: bool = False
+
+    @model_validator(mode="after")
+    def _thread_to_reply_on(self):
+        if not self.wait and not self.thread_id:
+            raise ValueError("a question that does not wait needs the thread_id its reply belongs to")
+        return self
 
 
 class StreamRequest(BaseModel):
@@ -83,6 +93,7 @@ class StreamRequest(BaseModel):
     approval: bool = False
     decisions: dict[str, bool] | None = None
     report: str | None = Field(default=None, min_length=1, max_length=200)
+    interrupt: bool = False
 
     @model_validator(mode="after")
     def _one_request(self):
@@ -107,6 +118,11 @@ class WatchRequest(BaseModel):
 
 class Answer(BaseModel):
     answer: str
+
+
+class Submitted(BaseModel):
+    thread_id: str
+    run_id: str
 
 
 async def _containers() -> list[dict]:
@@ -204,10 +220,21 @@ async def events(hours: int = 24) -> dict:
     return {"since": since.isoformat(), "count": len(found), "events": found}
 
 
-@app.post("/investigate", dependencies=guarded, response_model=Answer, tags=["agent"])
-async def run_investigation(body: Question) -> Answer:
-    """Put a free-form ops question to the agent."""
-    return Answer(answer=await investigate(body.question, thread_id=body.thread_id))
+@app.post("/investigate", dependencies=guarded, response_model=Answer | Submitted, tags=["agent"])
+async def run_investigation(body: Question) -> Answer | Submitted:
+    """Put a free-form ops question to the agent, and wait for the answer.
+
+    With ``wait: false`` the run is queued and this returns at once: 409 while halted, 429 when
+    the thread already has too many waiting. The reply goes to the thread's Discord channel.
+    """
+    if body.wait:
+        return Answer(answer=await investigate(body.question, thread_id=body.thread_id, interrupt=body.interrupt))
+    try:
+        return Submitted(**start(body.question, body.thread_id, interrupt=body.interrupt))
+    except Halted as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Busy as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
 
 @app.get("/tools", dependencies=guarded, tags=["agent"])
@@ -252,6 +279,8 @@ async def stream_investigate(body: StreamRequest, operator: str | None = Operato
     ``tools`` narrows the agent to those tools. With ``approval`` the run pauses before
     every tool call (event ``approval_required``); resume it by sending ``decisions``.
     ``report`` (a service name) asks the ``/report`` incident-report question instead.
+    The run waits behind one already on the thread, unless ``interrupt`` stops that one.
+    A client that disconnects ends this response only; ``GET /threads/{thread_id}/stream`` follows the run again.
     """
     available = {t.name for t in configured_tools()}
     if unknown := sorted(set(body.tools or []) - available):
@@ -265,6 +294,7 @@ async def stream_investigate(body: StreamRequest, operator: str | None = Operato
             approval=body.approval,
             decisions=body.decisions,
             by=operator,
+            interrupt=body.interrupt,
         ):
             yield f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -361,7 +391,37 @@ async def thread(thread_id: str) -> dict:
         "thread_id": thread_id,
         "messages": messages,
         "awaiting_approval": await awaiting_approval(thread_id),
+        "running": supervisor.busy(thread_id),
     }
+
+
+@app.get("/threads/{thread_id}/stream", dependencies=guarded, tags=["conversations"])
+async def thread_stream(thread_id: str, after: int | None = Query(None, ge=0)) -> Response:
+    """Replay the thread's stream events after ``after`` (each frame's ``id``), then follow new ones until
+    no run is in flight or waiting on the thread. The events are those of ``/investigate/stream``.
+
+    Without ``after`` it starts at the run in flight, or answers 204 when there is none.
+    """
+    if after is None:
+        if not supervisor.busy(thread_id):
+            return Response(status_code=204)
+        after = supervisor.last_done(thread_id)
+
+    async def events():
+        async for row_id, event, data in supervisor.tail(thread_id, after):
+            yield f"id: {row_id}\nevent: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.delete("/threads/{thread_id}/run", dependencies=guarded, tags=["conversations"])
+async def stop_run(thread_id: str) -> dict:
+    """Stop the run in flight on the thread and drop those waiting. The thread keeps its last checkpoint."""
+    return {"thread_id": thread_id, "stopped": supervisor.cancel(thread_id)}
 
 
 @app.get("/watchlist", dependencies=guarded, tags=["watchlist"])

@@ -11,7 +11,7 @@ from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
-from agent.runtime import Halted, supervisor
+from agent.runtime import Busy, Halted, supervisor
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS
 
@@ -46,18 +46,19 @@ def _key(message) -> tuple | None:
     return None
 
 
-async def investigate(question: str, thread_id: str | None = None) -> str:
+async def investigate(question: str, thread_id: str | None = None, *, interrupt: bool = False) -> str:
     """Answer a free-form ops question: one run through the supervisor, waited for.
 
     No wall-clock cap: each model call has its own timeout and the tool cap ends the run.
+    It waits its turn behind a run already on the thread, unless ``interrupt`` stops that one.
     """
     started = time.monotonic()
     logger.info("investigating [thread=%s]: %s", thread_id or "-", question[:200])
     config = thread_config(thread_id)
     try:
-        await supervisor.submit({"messages": [HumanMessage(content=question)]}, config)
+        await supervisor.submit({"messages": [HumanMessage(content=question)]}, config, interrupt=interrupt)
         state = await (await get_agent()).aget_state(config)
-    except Halted as exc:
+    except (Halted, Busy) as exc:
         return str(exc)
     except asyncio.CancelledError:
         if not _halted_run():
@@ -75,6 +76,15 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
         len(answer),
     )
     return answer
+
+
+def start(question: str, thread_id: str, *, interrupt: bool = False) -> dict:
+    """Submit a question and return at once; the run's reply goes on the outbox, to the Discord channel
+    the thread belongs to. Raises ``Halted`` or ``Busy`` as ``submit`` does."""
+    config = thread_config(thread_id)
+    config["configurable"]["kind"] = "chat"
+    supervisor.submit({"messages": [HumanMessage(content=question)]}, config, interrupt=interrupt)
+    return {"thread_id": thread_id, "run_id": config["configurable"]["run_id"]}
 
 
 def reply(state, thread_id: str) -> str:
@@ -112,14 +122,68 @@ def _held(call: dict) -> dict:
     return held
 
 
-def _awaiting(state) -> list[dict]:
-    """Tool calls a paused run is holding for a person's decision."""
-    if not state.interrupts:
-        return []
+def _unanswered(state) -> list[dict]:
+    """The last model turn's tool calls that have no result yet."""
     messages = state.values.get("messages", [])
     answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
     last = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
     return [c for c in (last.tool_calls if last else []) if c["id"] not in answered]
+
+
+def _awaiting(state) -> list[dict]:
+    """Tool calls a paused run is holding for a person's decision."""
+    return _unanswered(state) if state.interrupts else []
+
+
+class Relay:
+    """Turns what the graph streams into the chat's events: ``token`` (answer text), ``tool_call`` and
+    ``tool_result``; at the end ``approval_required`` (the run paused before these calls ran), or ``error``
+    when the model said nothing. The supervisor stores them for every run."""
+
+    def __init__(self, state):
+        self.seen = {_key(m) for m in state.values.get("messages", [])} - {None}
+        self.streamed: set[str] = set()
+        self.wrote_text = self.paused = False
+
+    def events(self, item):
+        mode, data = item
+        if mode == "messages":
+            chunk, meta = data
+            if meta.get("langgraph_node") == "model" and isinstance(chunk, AIMessageChunk) and (delta := _joined(chunk.content)):
+                self.streamed.add(chunk.id)
+                self.wrote_text = True
+                yield "token", {"id": chunk.id, "text": delta}
+            return
+        if "__interrupt__" in (data or {}):
+            self.paused = True
+            return
+        for update in (data or {}).values():
+            messages = update.get("messages", []) if isinstance(update, dict) else []
+            for message in messages if isinstance(messages, list) else [messages]:
+                key = _key(message)
+                if key in self.seen:
+                    continue
+                if key:
+                    self.seen.add(key)
+                if isinstance(message, ToolMessage):
+                    yield "tool_result", {
+                        "id": message.tool_call_id,
+                        "name": message.name,
+                        "content": _text(message.content),
+                        "status": message.status,
+                    }
+                elif isinstance(message, AIMessage):
+                    if message.id not in self.streamed and (text := _text(message.content)):
+                        self.wrote_text = True
+                        yield "token", {"id": message.id, "text": text}
+                    for call in message.tool_calls:
+                        yield "tool_call", {"id": call["id"], "name": call["name"], "args": call["args"]}
+
+    async def end(self, agent, config) -> list[tuple[str, dict]]:
+        if self.paused:
+            waiting = _awaiting(await agent.aget_state(config))
+            return [("approval_required", {"tool_calls": [_held(c) for c in waiting]})]
+        return [] if self.wrote_text else [("error", {"message": "The model returned an empty answer."})]
 
 
 async def stream_investigation(
@@ -130,26 +194,29 @@ async def stream_investigation(
     approval: bool = False,
     decisions: dict[str, bool] | None = None,
     by: str | None = None,
+    interrupt: bool = False,
 ):
     """Answer like ``investigate``, yielding ``(event, data)`` pairs as the agent works.
 
     Events: ``token`` (answer text as it is generated), ``tool_call``, ``tool_result``,
-    ``approval_required`` (with ``approval``, the run paused before these tool calls ran),
-    ``error`` (the same messages ``investigate`` returns on failure), then ``done``.
+    ``approval_required`` (the run paused before these tool calls ran), ``error`` (the same
+    messages ``investigate`` returns on failure), then ``done``.
 
-    ``tools`` narrows the agent to those tool names. To resume a paused run, pass
-    ``decisions`` (tool call id -> approved) instead of a question; a call left out is rejected.
-    ``by`` names who decided, for the audit log.
+    ``tools`` narrows the agent to those tool names; ``approval`` pauses before every tool call.
+    To resume a paused run, pass ``decisions`` (tool call id -> approved) instead of a question;
+    a call left out is rejected. ``by`` names who decided, for the audit log.
+
+    The run belongs to the thread, not to this stream: a client that leaves ends the stream and
+    the run goes on (``GET /threads/{id}/stream`` follows it again). On a Discord channel's thread
+    the reply also goes to that channel.
     """
     config = thread_config(thread_id)
     thread = config["configurable"]["thread_id"]
+    if thread.isdigit():
+        config["configurable"]["kind"] = "chat"
     logger.info("streaming investigation [thread=%s]: %s", thread, (question or "resuming")[:200])
-    wrote_text = paused = False
-    run = None
     try:
-        # Reading state does not depend on the tool set, so the cached agent serves.
-        agent = await get_agent()
-        state = await agent.aget_state(config)
+        state = await (await get_agent()).aget_state(config)
         waiting = _awaiting(state)
         if decisions is not None and not waiting:
             raise _Refused("No tool calls are waiting for approval.")
@@ -164,68 +231,10 @@ async def stream_investigation(
             if decisions is not None
             else {"messages": [HumanMessage(content=question)]}
         )
-        seen = {_key(m) for m in state.values.get("messages", [])} - {None}
-        streamed: set[str] = set()
-        queue: asyncio.Queue = asyncio.Queue()
-        run = supervisor.submit(payload, config, tools=tools, approval=approval, events=queue.put_nowait)
-        while (item := await queue.get()) is not None:
-            mode, data = item
-            if mode == "messages":
-                chunk, meta = data
-                if (
-                    meta.get("langgraph_node") == "model"
-                    and isinstance(chunk, AIMessageChunk)
-                    and (delta := _joined(chunk.content))
-                ):
-                    streamed.add(chunk.id)
-                    wrote_text = True
-                    yield "token", {"id": chunk.id, "text": delta}
-                continue
-            if "__interrupt__" in (data or {}):
-                paused = True
-                continue
-            for update in (data or {}).values():
-                messages = update.get("messages", []) if isinstance(update, dict) else []
-                for message in messages if isinstance(messages, list) else [messages]:
-                    key = _key(message)
-                    if key in seen:
-                        continue
-                    if key:
-                        seen.add(key)
-                    if isinstance(message, ToolMessage):
-                        yield "tool_result", {
-                            "id": message.tool_call_id,
-                            "name": message.name,
-                            "content": _text(message.content),
-                            "status": message.status,
-                        }
-                    elif isinstance(message, AIMessage):
-                        if message.id not in streamed and (text := _text(message.content)):
-                            wrote_text = True
-                            yield "token", {"id": message.id, "text": text}
-                        for call in message.tool_calls:
-                            yield "tool_call", {
-                                "id": call["id"],
-                                "name": call["name"],
-                                "args": call["args"],
-                            }
-        await run  # raises what the run raised
-        if paused:
-            waiting = _awaiting(await agent.aget_state(config))
-            yield "approval_required", {"tool_calls": [_held(c) for c in waiting]}
-        elif not wrote_text:
-            yield "error", {"message": "The model returned an empty answer."}
-    except (_Refused, Halted) as exc:
+        supervisor.submit(payload, config, tools=tools, approval=approval, actor=by or "", interrupt=interrupt)
+        async for _, event, data in supervisor.tail(thread, run_id=config["configurable"]["run_id"]):
+            yield event, data
+        return
+    except (_Refused, Halted, Busy) as exc:
         yield "error", {"message": str(exc)}
-    except asyncio.CancelledError:
-        if not _halted_run():
-            raise
-        yield "error", {"message": policy.HALTED}
-    except Exception as exc:
-        logger.exception("investigation failed")
-        yield "error", {"message": f"Investigation failed: {exc}"}
-    finally:
-        # A client that leaves ends its run; the next message continues the thread.
-        if run is not None:
-            run.cancel()
     yield "done", {"thread_id": thread}

@@ -64,6 +64,7 @@ import { COMMANDS, parseCommand } from '@/lib/commands'
 import { MODE_INFO } from '@/lib/policy'
 import type { AgentTool } from '@/lib/transcript'
 import { cn } from '@/lib/utils'
+import { stopRun } from '@/server/functions'
 
 const root = getRouteApi('__root__')
 
@@ -499,11 +500,13 @@ export function Chat({
   initialMessages,
   tools,
   ask,
+  running = false,
 }: {
   threadId: string
   initialMessages: Array<UIMessage>
   tools: Array<AgentTool> | null
   ask?: string
+  running?: boolean
 }) {
   const router = useRouter()
   const navigate = useNavigate()
@@ -538,6 +541,8 @@ export function Chat({
     id: threadId,
     messages: initialMessages,
     transport,
+    // Rejoins a run that was still going when the page loaded: GET /api/chat/<id>/stream.
+    resume: running,
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
     // A thread's first answer is what puts it in the sidebar; later turns don't change the list.
     onFinish: ({ messages: all }) => {
@@ -642,7 +647,15 @@ export function Chat({
                   {mode ? `Mode: ${mode.label} · every tool call asks first` : 'Every tool call asks first'}
                 </span>
               </PromptInputTools>
-              <PromptInputSubmit status={status} onStop={stop} disabled={!tools || pending.length > 0} />
+              <PromptInputSubmit
+                status={status}
+                // Closing the response leaves the agent working; Stop also stops its run.
+                onStop={() => {
+                  stop()
+                  stopRun({ data: { threadId } }).catch(() => {})
+                }}
+                disabled={!tools || pending.length > 0}
+              />
             </PromptInputFooter>
           </PromptInput>
         </PromptInputProvider>

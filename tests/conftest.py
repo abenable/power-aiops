@@ -118,6 +118,9 @@ def tmp_database(tmp_path, monkeypatch):
         monkeypatch.setattr(module, "DB_PATH", test_path)
     # Tests run one tick() or poll() at a time; the loop would poll whatever the environment configures.
     monkeypatch.setattr(runtime, "ticker", _no_tick)
+    # Each test has its own event loop: nothing queued or in flight carries over.
+    for name, empty in (("runs", set()), ("active", {}), ("queue", [])):
+        monkeypatch.setattr(runtime.supervisor, name, empty)
     return test_path
 
 

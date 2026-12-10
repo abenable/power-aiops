@@ -155,3 +155,18 @@ def test_an_outbox_row_the_channel_refuses_at_the_send_is_dropped():
     bot.get_channel.return_value = channel
     asyncio.run(post_outbox(bot))
     assert outbox.pending() == []
+
+
+def test_an_answer_without_a_title_is_posted_as_plain_text_in_pieces():
+    """A person's question from Discord: the reply reads like a reply, not a report embed."""
+    from agent import outbox
+    from agent.alerting.discord import post_outbox
+
+    outbox.put(7, "line\n" * 600)
+    channel = AsyncMock()
+    bot = MagicMock()
+    bot.get_channel.return_value = channel
+    asyncio.run(post_outbox(bot))
+    sent = [c.args[0] for c in channel.send.await_args_list]
+    assert len(sent) == 2 and all(len(m) <= 1900 for m in sent) and "embed" not in channel.send.call_args.kwargs
+    assert outbox.pending() == []

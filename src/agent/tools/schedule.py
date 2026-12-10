@@ -1,14 +1,15 @@
-"""Schedules: the runs the runtime starts on a timer (``agent/runtime.py``), and the agent's tools for its own.
+"""Schedules: the runs the runtime starts on a timer (``agent/runtime.py``), and the agent's tools for its own runs.
 
 One row per schedule in ``agent.db``. The runtime seeds the heartbeat, the two digests and the
-status clock; ``schedule_run`` adds rows of kind ``agent``. Neither tool is an action, so observe
-mode keeps them, and neither runs the graph.
+status clock; ``schedule_run`` adds rows of kind ``agent``. ``delegate`` hands work to a background
+run now. None of these tools is an action, so observe mode keeps them, and none runs the graph itself.
 """
 
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
+from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
@@ -134,4 +135,38 @@ async def stay_quiet(config: RunnableConfig, reason: str = "") -> str:
     return "Nothing from this run will be posted."
 
 
-SCHEDULE_TOOLS = [schedule_run, stay_quiet]
+@tool
+async def delegate(config: RunnableConfig, task: str) -> str:
+    """Hand a longer investigation to a background run of yourself, and carry on here without waiting for it.
+
+    `task` is everything that run needs: what to look into, with the names, times and evidence you have,
+    since it starts with nothing else. Its answer comes back to this conversation as a new message when it
+    finishes. Returns the background run's conversation id.
+    """
+    from agent.memory import thread_config
+    from agent.policy import halted
+    from agent.runtime import Busy, Halted, _db, supervisor  # here: the runtime imports the tools
+
+    configurable = config.get("configurable", {})
+    parent = str(configurable.get("thread_id", ""))
+    if halted():
+        return "The agent is halted, so nothing was delegated."
+    if parent.startswith("bg:"):
+        return "A delegated run cannot delegate again. Do the work here."
+    if not task.strip():
+        return "Say in `task` what the background run should look into."
+    prefix = f"bg:{parent}:"
+    with _db() as db:
+        (n,) = db.execute("SELECT COUNT(DISTINCT thread_id) FROM runs WHERE substr(thread_id, 1, ?) = ?",
+                          (len(prefix), prefix)).fetchone()
+    child = f"{prefix}{n + 1}"
+    message = f"Background task handed over from the conversation `{parent}`:\n\n{task.strip()}\n\nInvestigate it and answer."
+    try:
+        supervisor.submit({"messages": [HumanMessage(content=message)]}, thread_config(child), priority="background",
+                          actor=str(configurable.get("actor", "")), parent=configurable.get("run_id"))
+    except (Halted, Busy) as exc:
+        return f"Nothing was delegated: {exc}"
+    return f"Started the background run `{child}`. Its answer will come back here when it finishes; do not wait for it."
+
+
+SCHEDULE_TOOLS = [schedule_run, stay_quiet, delegate]

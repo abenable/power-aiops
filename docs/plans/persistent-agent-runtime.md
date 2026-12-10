@@ -16,7 +16,7 @@ todos:
     status: pending
   - id: steering
     content: Queue one run per thread, with interactive runs ahead of background runs. A second message waits; an interrupt cancels at the last checkpoint and the new message is the next run. Add a delegate tool that starts a child run and returns. Store stream events so a client can disconnect and another client can rejoin.
-    status: pending
+    status: completed
   - id: identity
     content: Put actor, surface, and agent id on every run. Bind tools to the overlap of that actor and the agent. Omit acting and network tools in a shared Discord channel. Schedules use the service identity. Hide Discord DM transcripts from non-admin web users. Stop the web from forcing approval on every tool and from choosing the tool list.
     status: pending

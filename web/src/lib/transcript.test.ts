@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { parseCommand } from './commands.ts'
 import type { TranscriptMessage } from './transcript.ts'
-import { sourceOf, toUIMessages, turnsOf } from './transcript.ts'
+import { beforeRunInFlight, sourceOf, toUIMessages, turnsOf } from './transcript.ts'
 
 const at = (s: number) => new Date(Date.UTC(2026, 8, 27, 12, 0, s)).toISOString()
 
@@ -65,4 +65,10 @@ test('a denied call comes back denied, not as an error', () => {
   ]
   const [part] = toUIMessages(denied)[1].parts
   assert.equal(part.type === 'dynamic-tool' && part.state, 'output-denied')
+})
+
+test('a run still going is replayed from its question, so its partial steps are not shown twice', () => {
+  const messages = toUIMessages(thread.slice(0, 4))
+  assert.deepEqual(beforeRunInFlight(messages, false), messages)
+  assert.deepEqual(beforeRunInFlight(messages, true).map((m) => m.id), ['h1'])
 })

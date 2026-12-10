@@ -109,34 +109,92 @@ continues on the same thread at the next run.
 
 `src/agent/runtime.py` holds the run supervisor, started and stopped by the
 API's lifespan. Every run of the agent starts in `supervisor.submit()`:
-`investigate()` submits a run and waits for it, and `POST /investigate/stream`
-submits one and relays its events. A web client that leaves the stream ends its
-run, and the next message continues the thread from its last checkpoint.
+`investigate()` submits a run and waits for it, `POST /investigate/stream`
+submits one and relays its events, a Discord message submits one and returns,
+and the tick and `delegate` submit background runs.
 
-Each run in flight has a row in `inflight_runs` in `agent.db`, with its
-thread, its tool list and whether it asks before every tool call. The row goes
-when the run ends, fails, or is stopped by its client. A crash leaves it, and
-so does a shutdown: on shutdown the supervisor cancels the runs in flight,
-keeps their rows, and closes the checkpointer. On startup the supervisor reads
-those rows. A thread whose last checkpoint still has work to do and no
-interrupt is resumed from that checkpoint, with the same tools and approval. A
-thread paused for the operator's approval stays paused until the web sends the
-decision. A run a person stopped, or one that was cut off before this table
-existed, is not resumed.
+### The queue
+
+`submit()` queues the run and returns a future that settles when it ends. A
+thread has one run at a time: a second message on a busy thread waits until
+the first run ends, then runs on its checkpoint. At most `MAX_CONCURRENT_RUNS`
+runs (default 2) are in flight across all threads. When a slot frees, the
+supervisor starts an `interactive` run first (a Discord message, a slash
+command, the web chat, an API call), then a `background` one (the heartbeat,
+digests, incidents, agent follow-ups, delegated runs and their answers),
+oldest first within each. A person's message waits for a free slot but never
+behind background work that came earlier. A thread takes at most
+`MAX_QUEUED` (5) waiting runs; past that `submit()` raises `Busy`, so one
+channel cannot fill the queue.
+
+With `interrupt` the new run goes to the front of its thread's queue and the
+run in flight there is cancelled. It keeps its last checkpoint, and the new
+message is the next run on it. A tool call that had already run is not undone.
+A call the cancel cut off has no result in the checkpoint, so the next run
+first gives it one saying it was cut off and may or may not have run; the
+model never sees a tool call without a result. The same applies after the web's
+Stop and after a halt. Cancelling the future (a caller that stops waiting, as
+`investigate()` does when its own task is cancelled) cancels the run.
+
+A run that raises is retried once from its last checkpoint, then marked
+failed. The middleware has already retried the model call and the read tools
+inside the run, so this catches what escapes them, such as a database error.
+
+### Runs and their events
+
+Each run has a row in `runs` in `agent.db`: thread, priority, status
+(`queued`, `running`, `done`, `failed`, `cancelled`, or `restarted` when a
+later start picked it up), actor, kind, parent run, tool list, whether it asks
+before every tool call, and the question it started with. The rows stay after
+the run ends.
+
+Everything a run streams goes to `run_events`: `token` (answer text, gathered
+for a quarter of a second per row rather than a row per token), `tool_call`,
+`tool_result`, `approval_required`, `error`, and a last `done` with the run's
+status. A cancelled run also gets an `error` saying why (stopped, or halted).
+Rows older than a day are deleted. The stream belongs to the thread, not to an
+HTTP response: a web client that disconnects ends its response and the run goes
+on. `GET /threads/{thread_id}/stream` replays a thread's events and follows new
+ones, so the same tab after a reload, or another device, sees the run in flight
+from its start. `DELETE /threads/{thread_id}/run` (the web's Stop) cancels it.
+
+### Restarts
+
+On shutdown the supervisor cancels the runs in flight and leaves their rows
+`running`, sets the queued ones aside as `queued`, and closes the checkpointer.
+On startup it reads those rows. A thread whose last checkpoint still has work
+to do and no interrupt is resumed from that checkpoint, with the same tools and
+approval. A queued question is asked again, after the resumed run on its
+thread. A thread paused for the operator's approval stays paused until the web
+sends the decision. A run a person stopped is not resumed.
+
+### Delivery
 
 A run the tick started carries its kind in the config (`incident`, `digest`,
-`heartbeat` or `agent`), and its `inflight_runs` row keeps it, so a resumed run
-keeps it too. When such a run ends, the supervisor puts its reply on the outbox
-for the channel its thread belongs to: `incident:` threads to the incident
-channel, the digests and `goal:lab` to the reports channel, a Discord channel's
-own thread back to that channel. A heartbeat or follow-up run that called
-`stay_quiet` posts nothing. A run that raised posts the error instead. A run
-that pauses for approval posts where to approve it; the web's later decision
-answers in the web only. A run a person started has no kind and answers that
-person directly.
+`heartbeat` or `agent`), and its row keeps it, so a resumed run keeps it too.
+A Discord message runs as kind `chat`, and so does a web stream on a Discord
+channel's thread. When such a run ends, the supervisor puts its reply on the
+outbox for the channel its thread belongs to: `incident:` threads to the
+incident channel, the digests and `goal:lab` to the reports channel, a Discord
+channel's own thread back to that channel (a `chat` reply as plain text, the
+rest as embeds). A heartbeat or follow-up run that called `stay_quiet` posts
+nothing. A run that raised posts the error instead. A run that pauses for
+approval posts where to approve it; the web's later decision answers in the web
+only. Any other run answers whoever waits on it, or the clients following its
+thread.
 
-The supervisor has no queue: two runs on one thread run side by side. Queues
-are a later stage of `docs/plans/persistent-agent-runtime.md`.
+### Delegated runs
+
+`delegate(task)` is a tool on the same agent. It starts a background run on
+the thread `bg:<parent>:<n>` with `task` as its question and returns that
+thread id at once; the conversation does not wait. When the child ends, the
+supervisor queues a background run on the parent thread whose message carries
+the child's answer. That run has the parent run's kind, tools and approval, so
+a Discord or incident conversation gets the follow-up where it lives, and a web
+conversation's follow-up asks before each tool call like the rest of it. A
+delegated run cannot delegate again, and `delegate` refuses while the agent is
+halted. The child has the default tools and asks only where the policy says;
+nobody could approve its calls from the parent's chat.
 
 ### The tick
 
@@ -152,9 +210,9 @@ and the outbox are described in [monitoring.md](monitoring.md).
 ### The halt
 
 `POST /halt` stops the agent itself, not only its actions. `Supervisor.halt()`
-stores the halt in the `halt` table in `agent.db`, then cancels every run in
-flight. A run cancelled this way loses its `inflight_runs` row, so it is not
-resumed, and its thread keeps its last checkpoint. While halted, `submit()`
+stores the halt in the `halt` table in `agent.db`, then drops the queued runs
+and cancels every run in flight. A run cancelled this way is marked
+`cancelled`, so it is not resumed, and its thread keeps its last checkpoint. While halted, `submit()`
 refuses every run: `investigate()` and the stream answer with the halt sentence
 instead, and an approval waiting in the web chat cannot be sent until the halt
 is lifted. The `brake` hook reads the same flag before every model call, so a
@@ -165,7 +223,8 @@ off is logged as `failed`, since it may already have run.
 `policy.halted()` is the one check. The tick calls it before it submits any
 run: a due schedule is skipped and an incident gets no run, while the monitor
 still stores each transition and posts its alert, and the status clock still
-posts. `delegate` will call it when it lands. The halt leaves the mode alone,
+posts. `delegate` refuses, and a delegated run's answer does not go back to its
+parent. The halt also drops every queued run. The halt leaves the mode alone,
 and observe mode is still the brake on actions: `PUT /policy/mode` to observe
 (the web's **Stop all actions**, Discord's `/stop`) stops actions and leaves
 the agent answering, while the halt stops it answering and leaves the mode as
@@ -339,7 +398,7 @@ Thin wrappers that give the shared agent a question and a thread.
 |---|---|---|
 | `workflows/investigate.py` | `investigate(question, thread_id=None)` | Free-form. A stable `thread_id` gives a conversation; omitting it gives a one-shot thread. |
 | `workflows/report.py` | `report(service)` | Fills an incident-report template and runs it on the thread `report:{service}`, so the next report on that service sees the last one. |
-| `workflows/nl.py` | `handle_message(bot, message)` | DMs and `@mentions`, sent to `POST /investigate` with the channel id as the thread. Always replies, even on failure. |
+| `workflows/nl.py` | `handle_message(bot, message)` | DMs and `@mentions`, queued with `POST /investigate` (`wait: false`) on the channel id as the thread. The bot marks the message seen and returns; the answer comes on the outbox. A refused submit gets a reply saying why. |
 
 The monitor's incident investigation runs on `incident:{rule}` and the weekly
 digest's **Why** on `digest:weekly`, so each continues its own thread.
@@ -350,7 +409,7 @@ Two SQLite files under `data/`:
 
 | File | Holds | Opened by |
 |---|---|---|
-| `agent.db` | `watched_containers`, `events`; `audit`, `halt`, `model_calls`; `inflight_runs` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/runtime.py` (sync) |
+| `agent.db` | `watched_containers`, `events`; `audit`, `halt`, `model_calls`; `runs`, `run_events` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/runtime.py` (sync) |
 | `memory.db` | conversation checkpoints | `agent/memory.py` (async, sole connection) |
 
 `DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it.
