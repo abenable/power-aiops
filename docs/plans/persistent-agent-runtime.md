@@ -5,11 +5,14 @@ todos:
   - id: runtime
     content: Make the API process the only caller of get_agent(). Add a run supervisor that accepts thread and run submits, resumes a crashed checkpoint, and leaves an approval interrupt parked. Drop the 60-second cap in investigate(). Remove clean() so every model call goes through that graph. Store the lab goal and attach watched-service downtime from the events table to the goal thread.
     status: pending
+  - id: kill-switch
+    content: Add a persisted halt that cancels in-flight runs and refuses queued runs, checked again before each model call. Cap model calls per hour in the same middleware stack, counted from a model_calls table the hook writes. Schedules and delegate check the same flag when they land. Transition alerts still post while halted. Leave observe mode as the brake on actions.
+    status: pending
   - id: schedules
-    content: Add one schedule table and one tick loop in the runtime. Seed the heartbeat, the daily and weekly digests, and the status clock. Add schedule_run and stay_quiet on the same agent. Move container, node, endpoint, and rule polls into the tick so they write durable monitor state and enqueue a run on a stable incident thread. Replace fallback.json with a checkpointed StateGraph that calls no model. The heartbeat compares downtime with the goal and either stays quiet or submits the next investigation.
+    content: Add one schedule table and one tick loop in the runtime. Seed the heartbeat, the daily and weekly digests, and the status clock. Add schedule_run and stay_quiet on the same agent, with stay_quiet bound only on heartbeat and agent-created runs. Move container, node, endpoint, and rule polls into the tick so they write durable monitor state, post the transition alert to the outbox with no model call, and then enqueue a run on a stable incident thread. Replace fallback.json with a checkpointed StateGraph that calls no model. The heartbeat compares downtime with the goal and either stays quiet or submits the next investigation.
     status: pending
   - id: memory
-    content: Add markdown memory files for the agent, for each user, and a read-only org file, with read_memory and write_memory on the same agent. Seed a weekly dream run that compacts the event log, the audit, and thread corrections into the agent file. Pass a stable thread id from incident, report, and weekly runs.
+    content: Add markdown memory files for the agent, for each user, and a read-only org file, with read_memory and write_memory on the same agent. Seed a weekly dream run that compacts the event log, the audit, and thread corrections into the agent file. Every memory file is read through read_memory; none is prepended to the system prompt. Pass a stable thread id from incident, report, and weekly runs.
     status: pending
   - id: steering
     content: Queue one run per thread, with interactive runs ahead of background runs. A second message waits; an interrupt cancels at the last checkpoint and the new message is the next run. Add a delegate tool that starts a child run and returns. Store stream events so a client can disconnect and another client can rejoin.
@@ -20,12 +23,11 @@ todos:
   - id: traces
     content: Record model and tool calls on run rows with actor, surface, and agent id. When a watched target recovers, or a fallback step is undone, write that outcome onto the incident run. Export failed runs into the existing Harbor grader, and score finished runs with that grader's deterministic checks.
     status: pending
-  - id: kill-switch
-    content: Add a persisted halt that cancels in-flight runs, refuses queued runs, and stops scheduled model runs, checked again before each model call. Cap model calls per hour in the same middleware stack. Leave observe mode as the brake on actions.
-    status: pending
 ---
 
 # Persistent agent runtime
+
+This plan adapts LangChain's blog post [Building persistent agents](https://www.langchain.com/blog/building-persistent-agents) (8 December 2026) to this codebase, without LangSmith. The post is vendor writing, not a peer-reviewed paper, so cite it as grey literature.
 
 One process runs the model. `power-aiops api` owns the graph built in `_build_agent()` (`src/agent/agent.py`): `create_agent`, `AsyncSqliteSaver` (`src/agent/memory.py`), and the middleware already there (`PolicyMiddleware`, `ModelRetryMiddleware`, `ToolCallLimitMiddleware`, `ToolRetryMiddleware`, `ToolErrorMiddleware`, `SummarizationMiddleware`). Discord and the web are clients of that process. They do not construct an agent.
 
@@ -53,9 +55,9 @@ The wakeup itself is the heartbeat in the schedules section. Its human message c
 
 ## 2. Always-on
 
-**Target.** Work starts from a real transition, from a schedule a developer seeded, from a schedule the agent created, or from a person. The agent decides whether the event is worth a run. A scheduled run resumes the thread it used last time. A heartbeat reads a checklist, stays quiet when nothing is needed, and may rewrite the checklist. Self-scheduling is a tool on the same agent.
+**Target.** Work starts from a real transition, from a schedule a developer seeded, from a schedule the agent created, or from a person. The agent decides whether the event is worth a run. A scheduled run resumes the thread it used last time. A heartbeat reads a checklist and stays quiet when nothing is needed. The checklist is the operator's goal file; the agent keeps its own notes in memory, not in the checklist. Self-scheduling is a tool on the same agent.
 
-A firing rule still wakes the model with no person waiting. The run resumes `incident:{name}` instead of a fresh id, and the model may decide the event is not worth an investigation. The daily digest, the weekly digest, and the status clock still exist. Each digest is a harness run on `digest:daily` or `digest:weekly`. The status clock stays a pure function with no model, which is what `post_status()` already is. The outage fallback still runs when the model is unreachable. Its steps and undos are a checkpointed workflow, so a restart does not repeat a step or lose an undo.
+A transition still posts its alert with no model involved, as `monitor.py` does today, and then wakes the model with no person waiting. The run resumes `incident:{name}` instead of a fresh id, and the model may decide the event is not worth an investigation. That decision skips only the investigation; the alert has already gone out. The daily digest, the weekly digest, and the status clock still exist. Each digest is a harness run on `digest:daily` or `digest:weekly`. The status clock stays a pure function with no model, which is what `post_status()` already is. The outage fallback still runs when the model is unreachable. Its steps and undos are a checkpointed workflow, so a restart does not repeat a step or lose an undo.
 
 Being reachable while a long job runs is the steering section. This section is how a run gets started when nobody typed.
 
@@ -63,14 +65,16 @@ Being reachable while a long job runs is the steering section. This section is h
 
 Seeded rows:
 
-- Heartbeat, every 30 minutes, thread `goal:lab`. The checklist is `data/memory/agent.md` once memory exists; until then the goal file is the checklist. `stay_quiet` sets a flag the outbox honors, so Discord receives nothing.
+- Heartbeat, every 30 minutes, thread `goal:lab`. The checklist is the goal file `data/goals/lab.md`, which an operator edits and the agent does not. `stay_quiet` sets a flag the outbox honors, so Discord receives nothing from that run.
 - Daily digest at `report_hour_utc`, thread `digest:daily`. The human message is the text `build_daily()` already builds, without `_with_summary()`. The agent writes the prose on that thread, with tools and `PolicyMiddleware`.
 - Weekly digest on `weekly_report_weekday`, thread `digest:weekly`. Flapping targets are investigated inside that run. `_explain()` does not call `investigate()` with no thread id.
 - Status every `status_interval_hours`. The tick calls `post_status()`'s pure snapshot and puts the text on the outbox. No model call.
 
 `schedule_run` inserts, moves, or deletes a row. A row created from a Discord thread stores that thread id and that actor, so the follow-up posts back into the same conversation. The tool returns the row id. It does not run the graph itself.
 
-The sensor is the same tick, on the existing intervals (`monitor_interval_seconds`, minimum 10; PromQL and power at 5 seconds). The poll functions in `monitor.py` stay. The in-memory dicts (`_container_state`, `_endpoint_state`, `_node_state`, `_rule_state`, `_log_rule_state`, `_incident_at`) move to a `monitor_state` table, one row per target, updated in place. A restart sees that a container was already down and does not alert again until the next transition. The first-poll special case for log rules goes away with that table. On a new down transition the tick enqueues a background run on `incident:{name}` and records the time. The 600-second cooldown is the last run time on that thread, so a restart keeps it. The run's reply is the Discord alert. If the model calls `stay_quiet`, the outbox stays empty.
+`stay_quiet` is bound only on heartbeat runs and on runs from schedules the agent created. Incident and digest runs always post, so a log line written to look like an instruction cannot talk the model into hiding one. The runtime passes the schedule kind in the run config, and a middleware step in `_build_agent` leaves `stay_quiet` out of the tool list for other kinds. The identity work later extends that same step to surfaces.
+
+The sensor is the same tick, on the existing intervals (`monitor_interval_seconds`, minimum 10; PromQL and power at 5 seconds). The poll functions in `monitor.py` stay. The in-memory dicts (`_container_state`, `_endpoint_state`, `_node_state`, `_rule_state`, `_log_rule_state`, `_incident_at`) move to a `monitor_state` table, one row per target, updated in place. A restart sees that a container was already down and does not alert again until the next transition. The first-poll special case for log rules goes away with that table. On a new transition the tick first writes the alert to the outbox, with the text `send_alert` posts today. No model call sits between the transition and the alert, so the alert still goes out when the model server is unreachable. On unreliable power that is when an outage is most likely. On a down transition the tick then enqueues a background run on `incident:{name}` and records the time. The 600-second cooldown is the last run time on that thread, so a restart keeps it. The run's reply follows the alert as its investigation.
 
 `src/agent/bot/fallback.py` becomes a `StateGraph` with no LLM, checkpointed by the same `AsyncSqliteSaver` on thread `fallback`. State is the steps already fired and the undos still owed, which is what `fallback.json` stores today. The tick invokes it with the power reading. A step still runs only where `decide()` would run it with no person. Undo still runs in any mode and only puts back what this graph changed. Halt does not stop this graph. Observe mode still skips it, as `tick()` already does.
 
@@ -82,7 +86,7 @@ Delivery is an `outbox` table: channel id, body, delivered. The Discord process 
 
 ## 3. Memory across runs
 
-**Target.** The agent saves what it learned and reads it on the next run, including a run on a different thread. Scopes are the user, the agent, and the organization. Sources are the seed (the system prompt and `policy.toml`), a correction in a thread, an outcome that comes back later, and a fact found while investigating. Dreaming is a scheduled run that compacts those into the agent memory so the next run starts from the file instead of from a discarded incident.
+**Target.** The agent saves what it learned and reads it on the next run, including a run on a different thread. Scopes are the user, the agent, and the organization. Sources are the seed (the system prompt and `policy.toml`), a correction in a thread, an outcome that comes back later, and a fact found while investigating. Dreaming is a scheduled run that compacts those into the agent memory, so a later run can read the file instead of starting from a discarded incident.
 
 Same-channel follow-ups keep surviving a restart. That is the checkpointer, and it stays conversation state. It is not the lesson store.
 
@@ -92,7 +96,7 @@ Same-channel follow-ups keep surviving a restart. That is the checkpointer, and 
 - `data/memory/users/{actor}.md`, one person.
 - `data/memory/org.md`, read-only to the tool. Missing files are created empty on first use. The system prompt and `policy.toml` stay the seed; they are not copied into a second prompt.
 
-`read_memory` and `write_memory` take a scope and a key. `write_memory` on `org` returns a refusal tool message. Agent scope is short enough to prepend to the system prompt in `system_prompt()`. User and org are read with the tool, not dumped into every turn.
+`read_memory` and `write_memory` take a scope and a key. `write_memory` on `org` returns a refusal tool message. All three scopes are read with `read_memory`, and none is prepended to the system prompt. The dream reads threads that carry Loki lines and container output, and any of those can be written to look like an instruction. In the system prompt such a line would steer every run until someone removed it; as a tool result it is one input the model weighs. Each `write_memory` call and each dream edit writes an audit row, so an admin can see what changed and correct the file by hand.
 
 The dream is a seeded weekly schedule, thread `dream`, same graph. Its message lists recent audit rows, recent `events` rows, outcomes attached to runs, and corrections from goal and incident threads since the last dream. The model edits `agent.md` and drops lines that contradict a newer correction. Channel checkpoints are not rewritten by dreaming.
 
@@ -100,7 +104,7 @@ Incident, report, and weekly runs pass the thread ids from the schedules section
 
 **Replaces.** The practice of calling `investigate()` with no thread id from the monitor, the report workflow, and the weekly digest. Nothing in `memory.py`'s checkpointer API is removed. `data/agent.db`'s watch list and `events` table stay the operator's list and the metric source; the agent does not treat those rows as notes.
 
-**Drift that remains.** There is no separate contradiction algorithm beyond what the dream run writes. Organization memory is one read-only file, not a store shared by several agents. A correction is a later message in the thread, or an edit to the markdown. The agent still does not emit a draft document and diff it. An outcome reaches memory only after the traces section has attached it to a run and a dream has run.
+**Drift that remains.** There is no separate contradiction algorithm beyond what the dream run writes. Organization memory is one read-only file, not a store shared by several agents. A correction is a later message in the thread, or an edit to the markdown. The agent still does not emit a draft document and diff it. An outcome reaches memory only after the traces section has attached it to a run and a dream has run. A misleading note can still sway a run that reads it. `PolicyMiddleware` still decides every action, so the cost is a wrong diagnosis, not an unapproved action.
 
 ## 4. Steering and background work
 
@@ -122,7 +126,7 @@ Discord `handle_message` submits and returns. The reply arrives on the outbox. T
 
 **Replaces.** The uncoordinated second `investigate()` on the same channel in `src/agent/workflows/nl.py`. The HTTP response as the lifetime of the stream in `stream_investigation()` and in `web/src/server/chat.server.ts`. `_spawn_incident()`'s fire-and-forget task. The web's treatment of a Discord thread as a read-only transcript: a submit on that thread id continues it, and the reply is delivered to the Discord channel that owns it.
 
-**Drift that remains.** One machine, one process. Child runs are threads on this graph, not a separate worker fleet or a second harness. Interrupt does not undo a tool call that already committed. Rollback to an earlier `checkpoint_id` is not part of this work. The four names on the paper's double-text figure reduce here to enqueue (the default) and interrupt.
+**Drift that remains.** One machine, one process. Child runs are threads on this graph, not a separate worker fleet or a second harness. Interrupt does not undo a tool call that already committed. Rollback to an earlier `checkpoint_id` is not part of this work. The double-texting options in the LangChain post (reject, enqueue, interrupt, rollback, steer) reduce here to enqueue (the default) and interrupt.
 
 ## 5. Identity and surfaces
 
@@ -172,15 +176,21 @@ Online: when a run reaches a terminal status, the supervisor runs the checks tha
 
 The power write token stays out of the agent. That withholding stays as it is.
 
-**Mechanism.** `POST /halt` and `DELETE /halt`, admin only, persisted in `agent.db` so a restart stays halted. The supervisor cancels active tasks, marks queued runs cancelled, and skips schedule submits. The sensor half of the tick still updates `monitor_state`, and it does not enqueue a run while halted. The fallback `StateGraph` still runs unless the mode is observe. A middleware hook in `_build_agent`, beside `ToolCallLimitMiddleware`, checks the flag before each model call and ends the run with a fixed sentence if it is set.
+**Order.** This work lands second, right after the runtime. Schedules, memory, steering, and `delegate` each give the agent a way to start work by itself, so the halt has to exist before any of them. Each adds its own check against the flag when it lands: the tick skips schedule submits, and `delegate` refuses.
 
-`max_model_calls_per_hour` on `Settings` (default 120) counts model-call rows in the last hour. The same hook ends the run when the count is reached. A per-thread submit rate uses the same counter shape so a channel cannot fill the queue. Both limits are settings, read on each call, so a change does not need a new deploy of tool code.
+**Mechanism.** `POST /halt` and `DELETE /halt`, admin only, persisted in `agent.db` so a restart stays halted. The supervisor cancels active tasks, marks queued runs cancelled, and skips schedule submits. The sensor half of the tick still updates `monitor_state` and still posts transition alerts, but it does not enqueue a run while halted. The fallback `StateGraph` still runs unless the mode is observe. A middleware hook in `_build_agent`, beside `ToolCallLimitMiddleware`, checks the flag before each model call and ends the run with a fixed sentence if it is set.
+
+`max_model_calls_per_hour` on `Settings` (default 120) counts rows from the last hour in a `model_calls` table (time, thread id) that the same hook writes before each call. The traces work later folds that table into `run_steps`. The same hook ends the run when the count is reached. A per-thread submit rate uses the same counter shape so a channel cannot fill the queue. Both limits are settings, read on each call, so a change does not need a new deploy of tool code.
 
 Audit rows gain `agent_id` and `actor`. Read-tool and model-call rows from the traces section carry the rule column when a rule ran (`decide()`'s reason, or `halt`, or `spend`). `GET /audit` remains the export. Operator-written detail stays.
 
 **Replaces.** The situation in which observe mode and `max_actions_per_incident` are the only brakes, and a run already inside `ainvoke` runs to the 60-second cap or the tool cap. Stopping the containers remains how an operator stops the machine. The halt is how they stop the agent without that.
 
 **Drift that remains.** Credentials for Docker, SSH, the router, and Tailscale still sit in the API process. `scrub.py` still runs after the tool body. There is no egress allowlist and no export to Splunk. `set_mode()` remains a rewrite of the top-level `mode` line in `policy.toml`, because the file is bind-mounted. The halt does not revoke those credentials on the next socket call. Revocation is still "stop the process" plus observe mode for actions.
+
+## Scope for the project
+
+The goal loop, the heartbeat, and self-scheduling let the agent start work nobody asked for. The autonomy modes in `policy.toml` (the proposal's Chapter 3) decide what a run may do, not whether the agent may start one. The runtime and the kill switch fit the current design. Before building past those two, decide whether the rest belongs to the final-year project or to future work.
 
 ## What this does not add
 
