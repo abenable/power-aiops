@@ -138,6 +138,17 @@ def test_an_outage_drains_the_battery_and_every_change_is_logged(service):
     assert client.get("/log", params={"since": later}, headers=TOKEN).json()["entries"] == []
 
 
+def test_the_log_skips_a_torn_line_and_the_caller_name_is_capped(service):
+    client, sim = service
+    client.post("/supply", json={"on": False}, headers=TOKEN | {"X-Caller": "x" * 500})
+    with sim.log_path.open("a") as f:
+        f.write('{"at": "2026-12-10T10:00:00+00:00", "change": "rel\n{}\n[1]\n')  # a crash mid-write
+    client.post("/supply", json={"on": True}, headers=TOKEN)
+    log = client.get("/log", headers=TOKEN)
+    assert log.status_code == 200
+    assert [(e["change"], e["caller"]) for e in log.json()["entries"]] == [("supply", "x" * 64), ("supply", "injector")]
+
+
 def test_reset_restores_nominal_with_a_full_battery_and_logs_it(service):
     client, sim = service
     client.post("/supply", json={"on": False}, headers=TOKEN)

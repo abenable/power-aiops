@@ -275,7 +275,7 @@ def create_app(config: Config, data_dir: Path, token: str) -> FastAPI:
             raise HTTPException(503, "POWER_TOKEN is not set, so no change is accepted")
         if not secrets.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
             raise HTTPException(401, "this needs the operator's token")
-        return request.headers.get("x-caller") or (request.client.host if request.client else "unknown")
+        return (request.headers.get("x-caller") or (request.client.host if request.client else "unknown"))[:64]
 
     @app.get("/metrics", response_class=PlainTextResponse)
     async def metrics() -> str:
@@ -340,10 +340,17 @@ def create_app(config: Config, data_dir: Path, token: str) -> FastAPI:
             lines = sim.log_path.read_text().splitlines()
         except FileNotFoundError:
             lines = []
-        entries = [json.loads(line) for line in lines if line]
         if since is not None:
             since = since if since.tzinfo else since.replace(tzinfo=UTC)
-            entries = [e for e in entries if datetime.fromisoformat(e["at"]) >= since]
+        entries = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                at = datetime.fromisoformat(entry["at"])
+            except (ValueError, KeyError, TypeError):
+                continue  # a line torn by a crash mid-write
+            if since is None or at >= since:
+                entries.append(entry)
         return {"entries": entries}
 
     return app
