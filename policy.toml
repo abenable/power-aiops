@@ -27,6 +27,9 @@ max_actions_per_incident = 3
 # Actions: restart_container, stop_container and start_container (irreversible);
 # pause_container, unpause_container and set_cpu_limit (reversible); set_node_power_cap
 # (target node:<name>), shed_load and restore_load (target class:<criticality>), all reversible.
+# Node actions (with NODES set): restart_unit (target node:<name>/<unit>), vacuum_journal,
+# prune_images, update_packages and reboot_node (target node:<name>), all irreversible;
+# exclude_node and include_node (target node:<name>), reversible.
 # Network actions, offered only at their access level, always ask a person whatever the
 # rules say: router_block_address and router_unblock_address (target `address:<ip>`),
 # tailnet_deauthorize_device and tailnet_authorize_device (target `tailnet:<device>`).
@@ -102,6 +105,19 @@ mode = "observe"
 
 [[rule]]
 target = "node:ctl/*"
+mode = "observe"
+
+# A reboot always waits for a person, in every mode above observe. It also checks for itself
+# that another node is not down, that the node booted over 30 min ago and that its config
+# has not drifted from what bootstrap.sh set.
+[[rule]]
+action = "reboot_node"
+mode = "recommend"
+
+# JetPack upgrades can break the Jetson: never upgrade its packages from the agent.
+[[rule]]
+action = "update_packages"
+target = "node:jetson"
 mode = "observe"
 
 # Deferrable work holds jobs in progress: a person approves shedding it.
