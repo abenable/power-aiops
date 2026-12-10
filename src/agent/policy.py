@@ -6,6 +6,7 @@ operator's approval, or refuses it, whatever the model asked for, and writes eac
 step to the audit log. A missing or invalid policy file means observe-only.
 """
 
+import asyncio
 import fnmatch
 import functools
 import json
@@ -434,6 +435,10 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
             return _refusal(call, reason)
         try:
             result = await handler(request)
+        except asyncio.CancelledError:
+            # A halt, a shutdown or a client leaving cut the run off mid-action; the call may still have landed.
+            record(thread, call, "failed", mode, "the run was cancelled while this action ran; it may have taken effect")
+            raise
         except Exception as exc:
             record(thread, call, "failed", mode, str(exc))
             raise
@@ -488,7 +493,11 @@ def _brake(thread: str) -> str | None:
         if conn.execute("SELECT 1 FROM halt").fetchone():
             return HALTED
         # ponytail: keeps only the last hour, all the cap reads; the traces stage keeps model calls in run_steps
-        conn.execute("DELETE FROM model_calls WHERE at <= ?", ((now - timedelta(hours=1)).isoformat(timespec="seconds"),))
+        # A row dated after now is from before the clock stepped back (no RTC on the Pis); it would block the cap.
+        conn.execute(
+            "DELETE FROM model_calls WHERE at <= ? OR at > ?",
+            ((now - timedelta(hours=1)).isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
+        )
         (count,) = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()
         if count >= limit:
             return (

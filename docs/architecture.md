@@ -134,7 +134,8 @@ refuses every run: `investigate()` and the stream answer with the halt sentence
 instead, and an approval waiting in the web chat cannot be sent until the halt
 is lifted. The `brake` hook reads the same flag before every model call, so a
 run that starts in the gap between the flag and the cancel ends at its next
-call. On startup a halted supervisor resumes nothing.
+call. On startup a halted supervisor resumes nothing. An action the cancel cut
+off is logged as `failed`, since it may already have run.
 
 `policy.halted()` is the one check. The schedule tick and `delegate` will call
 it when they land. The halt leaves the mode alone, and observe mode is still
@@ -285,6 +286,8 @@ operator's decision is never skipped. Each step goes to the `audit` table in the
 agent database as `asked`, `approved`, `rejected`, `refused`, `started`, `done`
 or `failed`. Every row names the agent (`agent_id`, `power-aiops`) and, where a
 person acted (a decision, a change of mode, a halt), that person (`actor`). Actions are never retried, because a retry could run one twice.
+An action whose run is cancelled while it runs (a halt, a shutdown, a client
+leaving) is logged as `failed`, with a note that it may have taken effect.
 
 At observe the acting tools are not offered and the system prompt is the
 read-only one. The cached default agent is keyed on its tool set, so a change of

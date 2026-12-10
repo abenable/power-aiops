@@ -32,6 +32,7 @@ from agent.tools.actions import (
     start_container,
     stop_container,
 )
+from agent.runtime import supervisor
 from agent.workflows import investigate
 from tests.conftest import QueueLLM, use_fake_llm
 
@@ -433,12 +434,37 @@ def test_the_hourly_cap_counts_model_calls_from_the_last_hour_only(monkeypatch):
         conn.executemany(
             "INSERT INTO model_calls VALUES (?, ?)",
             [((now - timedelta(hours=2)).isoformat(timespec="seconds"), "old"),
-             ((now - timedelta(minutes=10)).isoformat(timespec="seconds"), "recent")],
+             ((now - timedelta(minutes=10)).isoformat(timespec="seconds"), "recent"),
+             ((now + timedelta(days=3)).isoformat(timespec="seconds"), "clock-stepped-back")],
         )
     llm = _agent_checks(monkeypatch)
     answer = asyncio.run(investigate.investigate("is the api up?", thread_id="cap"))
     assert "(MAX_MODEL_CALLS_PER_HOUR = 2)" in answer and len(llm._responses) == 1
-    assert _model_calls() == ["recent", "cap"]  # the old call fell out; the refused one is not counted
+    # The old call and the one dated in the future fell out; the refused one is not counted.
+    assert _model_calls() == ["recent", "cap"]
+
+
+def test_an_action_cut_off_by_a_halt_is_logged(monkeypatch):
+    _set_policy(SELF_HEAL)
+
+    @tool
+    async def restart_container(container: str) -> str:
+        """Restart a container."""
+        await asyncio.sleep(5)
+        return "Restarted."
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "restart_container", restart_container)
+    use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[_call()]), AIMessage(content="Done.")]))
+
+    async def scenario():
+        asked = asyncio.create_task(investigate.investigate("lab-api is down", "heal"))
+        await asyncio.sleep(0.3)
+        await supervisor.halt(by="able@example.com (admin)")
+        return await asked
+
+    assert asyncio.run(scenario()) == policy.HALTED
+    (started, failed) = policy.audit_log("heal")
+    assert (started["event"], failed["event"]) == ("started", "failed") and "may have taken effect" in failed["detail"]
 
 
 # --- The acting tools themselves ---
