@@ -16,10 +16,12 @@ agent is still answering the last one waits its turn, and a person's question
 goes ahead of the agent's own scheduled and incident work.
 
 An empty mention gets a prompt rather than an investigation. If the question
-cannot be queued (the agent is halted, the API is down, or five questions are
-already waiting in that channel), the bot replies with the reason. If an admin
-halts the agent while your question is running or waiting, the bot posts the
-halt sentence in the channel once, so you are not left waiting for an answer.
+cannot be queued (the agent is halted, the API is down, five questions are
+already waiting in that channel, or the channel has had
+`MAX_RUNS_PER_THREAD_PER_HOUR` runs in the last hour, 20 by default), the bot
+replies with the reason. If an admin halts the agent while your question is
+running or waiting, the bot posts the halt sentence in the channel once, so you
+are not left waiting for an answer.
 
 A shared channel is not one person, so there the agent only looks: it has no
 tool that acts on a container and no network tool, whatever the mode. A

@@ -24,6 +24,7 @@ from langchain_core.messages import AIMessage, messages_to_dict
 from langgraph.config import get_config
 
 from agent.config.settings import DB_PATH, settings
+from agent.memory import short_thread_id
 from agent.scrub import scrub
 from agent.watchlist.repository import init_db
 
@@ -169,7 +170,7 @@ def incident_outcome(target: str, text: str, recovered: bool = False) -> None:
             row = db.execute(
                 "SELECT id FROM runs WHERE thread_id = ? AND at >= datetime('now', ?) AND at >= ? "
                 "ORDER BY at DESC, rowid DESC LIMIT 1",
-                (f"incident:{target}", RECENT, last[0][1]),
+                (short_thread_id(f"incident:{target}"), RECENT, last[0][1]),
             ).fetchone()
         if row:
             outcome(row[0], text)

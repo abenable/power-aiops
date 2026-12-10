@@ -116,7 +116,10 @@ most 5 seconds, and an unreachable Loki ends that cycle's rules at the first.
 ## Incidents
 
 After a down transition's alert is on the outbox, the tick starts a background
-run on the thread `incident:<name>`. The run's message is the alert text, and
+run on the thread `incident:<name>`. When that id would be longer than the 100
+characters the API and the web accept as a thread id, it is cut to 91 and ends
+with `~` and 8 hex digits of a hash of the full id, so the same target always
+gets the same thread and its transcript still opens. The run's message is the alert text, and
 the agent decides whether it needs an investigation. If it does not, it says
 why in one line. The alert has gone out either way. The reply is posted to
 `DISCORD_INCIDENT_CHANNEL_ID` after the alert, with the target's name in its
