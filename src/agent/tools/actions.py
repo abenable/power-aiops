@@ -369,7 +369,7 @@ async def _apt_update(node: str) -> None:
 
 @tool
 async def update_packages(node: str) -> str:
-    """Install a node's pending package updates: apt-get update, then apt-get upgrade, non-interactive, keeping every config file changed on the node. Waits up to 20 min for apt if unattended-upgrades is busy, and can take many minutes on a Pi. Installs no new packages and removes none, so some (often the kernel) may stay pending. The result lists what was upgraded and whether a reboot is now required; it never reboots (reboot_node is a separate action). Cannot be undone. Use the exact node name from list_nodes."""
+    """Install a node's pending package updates: apt-get update, then apt-get upgrade, non-interactive, keeping every config file changed on the node. Waits up to 20 min for apt if unattended-upgrades is busy, and can take many minutes on a Pi. Installs no new packages and removes none, so some may stay pending (phased updates, or a kernel that needs a new package). The result lists what was upgraded and whether a reboot is now required; it never reboots (reboot_node is a separate action). Cannot be undone. Use the exact node name from list_nodes."""
     if refusal := _node_refusal(node):
         return refusal
     before = _versions((await nodes.run_on_node(node, _VERSIONS))[1])
@@ -400,7 +400,8 @@ async def update_packages(node: str) -> str:
     lines = reboot[1].splitlines()
     text = f"Upgraded {len(changed)} package(s) on `{node}`" + (f": {_names(changed)}." if changed else ".")
     if left:
-        text += f"\nStill pending ({len(left)}, held back: upgrade installs no new packages): {_names(left)}."
+        # apt holds back phased updates, and any that need a new package (upgrade never installs one).
+        text += f"\nStill pending ({len(left)}, held back by apt: phased, or needing a new package): {_names(left)}."
     if any("restart required" in line for line in lines):
         needs = [line for line in lines if "***" not in line]
         text += "\nA reboot is now required" + (f", by {_names(needs)}" if needs else "") + "; reboot_node is a separate action."
@@ -457,8 +458,9 @@ async def exclude_node(node: str) -> str:
                 continue
             paused.append(name)
     state = _excluded()
-    state[node] = sorted({*state.get(node, []), *paused})
-    _save_excluded(state)
+    if merged := sorted({*state.get(node, []), *paused}):
+        state[node] = merged
+        _save_excluded(state)
     text = f"Excluded `{node}`: paused {len(paused)} container(s)" + (f": {', '.join(f'`{n}`' for n in paused)}" if paused else "")
     text += f'. Undo with include_node(node="{node}").'
     if kept:

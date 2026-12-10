@@ -588,7 +588,7 @@ def test_update_packages_runs_fixed_apt_argv_and_reports_what_changed(cluster, m
     assert upgrade[3].startswith("--unit=power-aiops-upgrade-") and upgrade[:3] + upgrade[4:] == UPGRADE
     assert not any("reboot" in a for argv in argvs for a in argv if not a.startswith("/var/run"))  # never chained
     assert "Upgraded 2 package(s) on `pi1`: pkg0 (1.0 → 1.1), pkg1 (1.0 → 1.1)." in out
-    assert "Still pending (1, held back: upgrade installs no new packages): linux-image-raspi." in out
+    assert "Still pending (1, held back by apt: phased, or needing a new package): linux-image-raspi." in out
     assert "A reboot is now required, by linux-image-6.17.0-1010-raspi, libc6; reboot_node is a separate action." in out
     assert "cannot be undone" in out
 
