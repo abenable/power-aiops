@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 import agent.watchlist.repository as repo
 from agent import agent as agent_mod
-from agent import memory, outbox, policy, runtime
+from agent import memory, outbox, policy, runtime, traces
 from agent.runtime import supervisor
 from agent.tools import memory as memory_files
 from agent.tools import schedule
@@ -172,6 +172,7 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
         await investigate.investigate("No: someone stopped loki by hand.", "incident:loki")  # a person's correction
         await investigate.investigate("Unrelated chat in a channel.", "4242")
         repo.record_event("loki", "container", "down")
+        traces.incident_outcome("loki", "recovered: the container `loki` is up again")
         policy.record("incident:loki", {"id": "c-1", "name": "restart_container", "args": {"container": "loki"}},
                       "refused", "observe", "observe mode")
         outbox_before = outbox.pending()
@@ -191,6 +192,7 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
         assert "refused `restart_container` loki on incident:loki: observe mode" in message
         assert "`loki` (container) down" in message and "grafana" not in message
         assert "on incident:loki: No: someone stopped loki by hand." in message
+        assert "on incident:loki: recovered: the container `loki` is up again" in message
         assert "This alert was just posted" not in message and "Unrelated chat" not in message
         assert outbox.pending() == outbox_before  # the dream posts nothing
         assert [r["next_at"] for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"] == [

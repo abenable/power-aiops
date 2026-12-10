@@ -22,7 +22,7 @@ todos:
     status: completed
   - id: traces
     content: Record model and tool calls on run rows with actor, surface, and agent id. When a watched target recovers, or a fallback step is undone, write that outcome onto the incident run. Export failed runs into the existing Harbor grader, and score finished runs with that grader's deterministic checks.
-    status: pending
+    status: completed
 ---
 
 # Persistent agent runtime

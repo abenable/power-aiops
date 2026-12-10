@@ -2,10 +2,12 @@
 and the agent runs, holds or refuses each action accordingly, logging every step."""
 
 import asyncio
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,7 +15,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 
 from agent import agent as agent_mod
-from agent import policy
+from agent import policy, traces
 from agent.policy import (
     MODES,
     OBSERVE,
@@ -447,16 +449,17 @@ def _agent_checks(monkeypatch, during=lambda: None) -> QueueLLM:
     return use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CHECK]), AIMessage(content="Up.")]))
 
 
-def _model_calls() -> list[str]:
+def _model_calls() -> list[tuple]:
     with policy._audit_db() as conn:
-        return [r[0] for r in conn.execute("SELECT thread_id FROM model_calls ORDER BY rowid")]
+        return conn.execute("SELECT thread_id, status, rule FROM run_steps WHERE kind = 'model' ORDER BY id").fetchall()
 
 
 def test_a_halt_ends_the_run_before_its_next_model_call(monkeypatch):
     # Set inside the run, the way a halt that lands between two model calls would be.
     llm = _agent_checks(monkeypatch, during=lambda: policy.set_halt(True, by="able@example.com (admin)"))
     assert asyncio.run(investigate.investigate("is the api up?", thread_id="halt")) == policy.HALTED
-    assert len(llm._responses) == 1 and _model_calls() == ["halt"]
+    # The call the halt stopped is logged with its rule.
+    assert len(llm._responses) == 1 and _model_calls() == [("halt", "done", ""), ("halt", "refused", "halt")]
 
 
 def test_the_hourly_cap_counts_model_calls_from_the_last_hour_only(monkeypatch):
@@ -464,16 +467,76 @@ def test_the_hourly_cap_counts_model_calls_from_the_last_hour_only(monkeypatch):
     now = datetime.now(UTC)
     with policy._audit_db() as conn:
         conn.executemany(
-            "INSERT INTO model_calls VALUES (?, ?)",
+            "INSERT INTO run_steps (at, run_id, thread_id, kind, name, status) VALUES (?, '', ?, 'model', 'm', 'done')",
             [((now - timedelta(hours=2)).isoformat(timespec="seconds"), "old"),
              ((now - timedelta(minutes=10)).isoformat(timespec="seconds"), "recent"),
              ((now + timedelta(days=3)).isoformat(timespec="seconds"), "clock-stepped-back")],
         )
     llm = _agent_checks(monkeypatch)
     answer = asyncio.run(investigate.investigate("is the api up?", thread_id="cap"))
+    # Only "recent" and the run's first call count: the old one and the one dated in the future do not.
     assert "(MAX_MODEL_CALLS_PER_HOUR = 2)" in answer and len(llm._responses) == 1
-    # The old call and the one dated in the future fell out; the refused one is not counted.
-    assert _model_calls() == ["recent", "cap"]
+    assert _model_calls()[3:] == [("cap", "done", ""), ("cap", "refused", "spend")]
+    # A refused call is not counted: the next run is refused at the same count, not a higher one.
+    assert "made 2 model calls" in asyncio.run(investigate.investigate("and now?", thread_id="cap"))
+
+
+# --- Traces: every model and tool call is a row in run_steps ---
+
+
+def _steps(thread_id: str) -> list[tuple]:
+    with policy._audit_db() as conn:
+        return conn.execute(
+            "SELECT kind, name, args, rule, status, detail, tokens_in, tokens_out FROM run_steps "
+            "WHERE thread_id = ? ORDER BY kind, name, id", (thread_id,)
+        ).fetchall()
+
+
+def test_every_model_and_tool_call_is_a_step_with_scrubbed_args_and_the_rule_that_decided_it(monkeypatch):
+    @tool
+    async def docker_status(container: str) -> str:
+        """Return the state of a Docker container (read-only)."""
+        return "running, LOKI_TOKEN=abcdef123456"
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", docker_status)
+    read = {**CHECK, "args": {"container": "api password=hunter2hunter2"}}
+    used = {"input_tokens": 50, "output_tokens": 7, "total_tokens": 57}
+    use_fake_llm(monkeypatch, QueueLLM([
+        AIMessage(content="", tool_calls=[read, _call("api")], usage_metadata=used), AIMessage(content="Up."),
+    ]))
+    asyncio.run(investigate.investigate("is the api up?", thread_id="steps"))
+    first, second, (_, _, args, rule, status, detail, _, _), refused = _steps("steps")
+    # Each model call: what it was offered (observe mode: no action), its tokens, how it went.
+    assert first[1] == policy.settings.model_id and first[3:] == ("", "done", "", 50, 7)
+    assert "docker_status" in json.loads(first[2]) and not set(json.loads(first[2])) & set(ACTIONS)
+    assert second[4] == "done" and second[6] is None  # this answer said nothing about its tokens
+    # A read: scrubbed arguments and result, no rule.
+    assert json.loads(args) == {"container": "api password=[redacted]"}
+    assert (rule, status, detail) == ("", "done", "running, LOKI_TOKEN=[redacted]")
+    # An action the model called anyway: refused, with the rule from decide().
+    assert refused[:2] == ("tool", "restart_container") and refused[4] == "refused"
+    assert refused[3] == "`restart_container` on `api` is in observe mode"
+
+
+def test_a_model_call_that_raises_is_a_step_with_its_error_even_with_no_row_from_the_brake():
+    """A retry inside ModelRetryMiddleware has no row of its own from the brake."""
+
+    async def down(_request):
+        raise ConnectionError("endpoint down")
+
+    request = SimpleNamespace(tools=[SimpleNamespace(name="docker_status")])
+    with pytest.raises(ConnectionError):
+        asyncio.run(traces.trace.awrap_model_call(request, down))
+    [(kind, _, args, _, status, detail, _, _)] = _steps("")
+    assert (kind, json.loads(args), status, detail) == ("model", ["docker_status"], "error", "endpoint down")
+
+
+def test_a_trace_that_cannot_be_written_fails_no_call(monkeypatch, tmp_path):
+    """A retry after a failed trace would run the calls of that step again, actions included."""
+    monkeypatch.setattr(traces, "DB_PATH", tmp_path)  # a directory: every trace write fails
+    _agent_checks(monkeypatch)
+    assert asyncio.run(investigate.investigate("is the api up?", thread_id="no-trace")) == "Up."
+    traces.incident_outcome("api", "recovered")  # nor does an outcome the monitor or the fallback adds raise
 
 
 def test_an_action_cut_off_by_a_halt_is_logged(monkeypatch):

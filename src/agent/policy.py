@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 import tomllib
 import uuid
 from contextlib import contextmanager, suppress
@@ -24,6 +25,7 @@ from langchain.agents.middleware import HumanInTheLoopMiddleware, before_model
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.config import get_config
 
+from agent import traces
 from agent.config.settings import AGENT_ID, DB_PATH, POLICY_PATH, settings
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS, APPROVAL_ONLY
@@ -249,7 +251,7 @@ def verdict(call: dict) -> tuple[str, str, str]:
 
 @contextmanager
 def _audit_db():
-    """``agent.db`` with the audit log, the halt and the model-call count in it."""
+    """``agent.db`` with the audit log, the halt, and the runs and their steps (where the brake counts model calls)."""
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     try:
         conn.execute(
@@ -277,7 +279,7 @@ def _audit_db():
                 with suppress(sqlite3.OperationalError):  # the bot's process added it first
                     conn.execute(f"ALTER TABLE audit ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
         conn.execute("CREATE TABLE IF NOT EXISTS halt (at TEXT NOT NULL, by TEXT NOT NULL)")
-        conn.execute("CREATE TABLE IF NOT EXISTS model_calls (at TEXT NOT NULL, thread_id TEXT NOT NULL)")
+        traces.schema(conn)
         with conn:
             yield conn
     finally:
@@ -422,18 +424,31 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         return HumanInTheLoopMiddleware._process_decision(decision, tool_call, config)
 
     async def awrap_tool_call(self, request, handler):
-        """The gate below, then every tool's result, read or action, scrubbed before the model reads it."""
-        result = await self._gate(request, handler)
+        """The gate below, then every tool's result, read or action, scrubbed before the model reads it, and
+        one ``run_steps`` row for the call: its scrubbed arguments, the rule that decided an action, its status."""
+        call, step, started = request.tool_call, {"rule": "", "status": "done"}, time.monotonic()
+        try:
+            result = await self._gate(request, handler, step)
+        except BaseException as exc:
+            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
+            traces.step("tool", call["name"], status, args=call["args"], rule=step["rule"], detail=str(exc), started=started)
+            raise
         if isinstance(getattr(result, "content", None), str):
             result.content = scrub(result.content)
+        if step["status"] == "done" and getattr(result, "status", "success") == "error":
+            step["status"] = "error"
+        traces.step("tool", call["name"], step["status"], args=call["args"], rule=step["rule"],
+                    detail=getattr(result, "content", ""), started=started)
         return result
 
-    async def _gate(self, request, handler):
+    async def _gate(self, request, handler, step: dict):
+        """Run, or refuse, one tool call. Puts the rule that decided it and a refusal in ``step``."""
         call = request.tool_call
         if off_surface(call["name"]):
             reason = f"`{call['name']}` is not available in a shared Discord channel; ask in a DM or the web chat"
             if call["name"] in ACTIONS:
                 record(_thread(), call, "refused", "", reason, actor=_actor())
+            step.update(rule=reason, status="refused")
             return _refusal(call, reason)
         if call["name"] not in ACTIONS:
             return await handler(request)
@@ -441,12 +456,15 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         decision, mode, reason = decide(policy, call["name"], _target(call))
         if decision == "ask" and not _logged(thread, call, "approved"):
             decision, reason = "refuse", reason + ", and the operator has not approved it"
+        step["rule"] = reason
         if decision == "refuse":
             record(thread, call, "refused", mode, reason, actor=actor)
+            step["status"] = "refused"
             return _refusal(call, reason)
         if not _start(thread, call, mode, policy.max_actions_per_incident, actor):
             reason = f"this incident has used all {policy.max_actions_per_incident} of its actions"
             record(thread, call, "refused", mode, reason, actor=actor)
+            step.update(rule=reason, status="refused")
             return _refusal(call, reason)
         try:
             result = await handler(request)
@@ -500,35 +518,36 @@ def set_halt(on: bool, by: str | None = None) -> dict | None:
     return halted()
 
 
-def _brake(thread: str) -> str | None:
-    """Why the next model call may not happen, or None once it is counted in ``model_calls``."""
+def _brake() -> str | None:
+    """Why the next model call may not happen, or None once it is logged in ``run_steps``, where the cap counts it.
+    A refused call is logged too, with the rule (``halt`` or ``spend``), and is not counted."""
     limit = settings.max_model_calls_per_hour  # read at every call, so a new value needs no rebuild
     now = datetime.now(UTC)
     with _audit_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM halt").fetchone():
+            traces.step("model", settings.model_id, "refused", rule="halt", conn=conn)
             return HALTED
-        # ponytail: keeps only the last hour, all the cap reads; the traces stage keeps model calls in run_steps
         # A row dated after now is from before the clock stepped back (no RTC on the Pis); it would block the cap.
-        conn.execute(
-            "DELETE FROM model_calls WHERE at <= ? OR at > ?",
+        (count,) = conn.execute(
+            "SELECT COUNT(*) FROM run_steps WHERE kind = 'model' AND status != 'refused' AND at > ? AND at <= ?",
             ((now - timedelta(hours=1)).isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
-        )
-        (count,) = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()
+        ).fetchone()
         if count >= limit:
+            traces.step("model", settings.model_id, "refused", rule="spend", conn=conn)
             return (
                 f"Stopped: the agent has made {count} model calls in the last hour, its limit "
                 f"(MAX_MODEL_CALLS_PER_HOUR = {limit}), so this run ended before its next one. "
                 "It can answer again once the oldest of those calls is an hour old."
             )
-        conn.execute("INSERT INTO model_calls VALUES (?, ?)", (now.isoformat(timespec="seconds"), thread))
+        traces.step("model", settings.model_id, "started", conn=conn)  # ``traces.trace`` fills in how it went
     return None
 
 
 @before_model(can_jump_to=["end"])
 def brake(state, runtime) -> dict | None:
     """Before each model call: end the run with a fixed sentence if the agent is halted or out of model calls."""
-    reason = _brake(_thread())
+    reason = _brake()
     if reason is None:
         return None
     logger.warning("ended the run on thread %s: %s", _thread(), reason)

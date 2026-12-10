@@ -126,9 +126,10 @@ eval/
     run_agent.py            in-container runner (runs in main)
   grade.py                  deterministic grader (copied into each task's tests/)
   scenarios.toml            the dataset spec: one entry per task
-  build_tasks.py            scenarios.toml → eval/tasks/<id>/
+  build_tasks.py            scenarios.toml → eval/tasks/<id>/; --runs agent.db → eval/live/<id>/
   analyze.py                job directory → per-category table
   tasks/                    generated, gitignored
+  live/                     failed live runs (build_tasks.py --runs), gitignored
 tests/test_grade.py         grader self-check in the normal pytest suite
 ```
 
@@ -349,6 +350,29 @@ place of `question`/`expect` for multi-step tasks.
 The reference solution writes a canned answer from the first phrase of each
 `mention_all` group and one call to the first `tools_any` tool, so
 `-a oracle` proves the environment and grader, not difficulty.
+
+### Live failures
+
+`python eval/build_tasks.py --runs data/agent.db` reads the deployed agent's
+run log and writes a task to `eval/live/live-<run id prefix>/` for each run
+that failed, that the online checks marked `errored` or `valid_tools = 0`, or
+whose outcome holds an operator's rejection. `eval/live/` is gitignored and
+kept apart from `eval/tasks/`, so a dataset v1 run never picks these up.
+
+The instruction is the run's question. A run that resumed a paused one (an
+approval decision) has none of its own and takes the question before it on
+the thread. `expected.json` lists in `available_tools` every tool the run's
+model calls were offered, so node, network, security and power tools count as
+valid without a change to `KNOWN_TOOLS`, and it sets `sections` for an
+incident run. It has no `mention_all`. The task runs in the frozen lab in
+`env/`, not on the cluster the run saw, so a person adds what a right answer
+says (and an `inject` for the fault) before `correct` means anything. Run
+them with `harbor run -p eval/live ...`; `analyze.py` puts them under the
+category `live`.
+
+The same four checks (`format`, `errored`, `valid_tools`, `tool_calls`) run on
+every live run when it ends and are stored on its row in `runs`
+([architecture.md](architecture.md#traces)).
 
 ---
 

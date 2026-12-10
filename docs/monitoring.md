@@ -122,6 +122,11 @@ still has a run going or waiting: that run is already on the incident.
 Incident runs are background work, so a person's question takes the next free
 slot ahead of them.
 
+When the target comes back, the up transition adds a recovery note to the
+outcome of the latest run on its incident thread from the last day, once, so a
+target that flaps does not repeat it. See
+[Traces](architecture.md#traces).
+
 ## The watch list
 
 `/watch <container>` adds a container to `watched_containers` in `data/agent.db`.
@@ -205,12 +210,15 @@ and the delivery honors it only on those two kinds.
 Once a week the dream schedule starts a run on the thread `dream`. Its message
 covers the time since the last dream started (a week, the first time), so what
 was written while that dream ran comes in the next one: the audit log rows
-(except the dream's own edits), the monitor's transitions, and what people wrote
-on `goal:` and `incident:` threads. Those messages come from the input
+(except the dream's own edits), the monitor's transitions, the outcomes added to
+runs (a recovery, an undo, a rejection; see [Traces](architecture.md#traces)),
+and what people wrote on `goal:` and `incident:` threads. An outcome can land up
+to a day after its run started, so that list reaches a day further back and may
+repeat one the last dream saw. What people wrote comes from the input
 checkpoint each run writes, read newest first and only back to the start of the
 window. A message the runtime wrote, such as a goal check or an alert, is in a
 checkpoint that carries its run's kind, so it is left out; a person's message is
-in one that does not. Each list keeps its newest lines (100, 100 and 30). A
+in one that does not. Each list keeps its newest lines (100, 100, 50 and 30). A
 dream whose model was unreachable still counts as the last dream, so the next
 one starts after it. The agent reads `data/memory/agent.md` with `read_memory` and
 rewrites it with `write_memory`, dropping notes that a newer correction

@@ -23,6 +23,7 @@ src/agent/
   config/settings.py  pydantic-settings, DB paths, provider env export
   tools/            read tools (docker, nodes, prometheus, loki) and actions.py
   policy.py         the operating policy: verdicts, PolicyMiddleware, audit log
+  traces.py         runs and run_steps: model and tool calls, outcomes, online checks
   workflows/        investigate, report, nl: question in, answer out
   api.py            the HTTP API (optional second entry point)
   runtime.py        the run supervisor and the tick: monitor, schedules, fallback, delivery

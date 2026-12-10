@@ -27,4 +27,5 @@ power.env
 
 # Evaluation: generated tasks and Harbor job output
 eval/tasks/
+eval/live/
 jobs/

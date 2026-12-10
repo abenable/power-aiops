@@ -6,6 +6,7 @@ two checks in a row, the bot runs the policy's ``[[power.fallback]]`` steps as t
 below each threshold, each once per outage, and logs them to the audit log under thread
 ``fallback``. Once mains has been back for ``ride_through_sec``, it undoes its own steps in
 reverse; an undo that fails stays queued and is tried again at every check until it works.
+An undo that works is added to the outcome of the recent incident run on each target it put back.
 
 The fallback does only what the policy lets run without a person: a step runs only where the
 verdict for its target is ``run``, since nobody can approve while the model is down. Listing a
@@ -29,6 +30,7 @@ import httpx2 as httpx
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
+from agent import traces
 from agent.config.settings import SERVICE, settings
 from agent.memory import checkpointer, thread_config
 from agent.policy import FallbackStep, Policy, _target, decide, load_policy, record
@@ -90,12 +92,16 @@ async def _undo(mode: str, entry: dict) -> bool:
     try:
         if action == "restore_load":
             left = await resume(args["containers"])
+            for name in args["containers"]:  # each as it comes back: a partial restore keeps only the rest
+                if name not in left:
+                    traces.incident_outcome(name, f"undone by the outage fallback: resumed {name}")
             if left:
                 args["containers"] = list(left)
                 raise RuntimeError("; ".join(f"`{n}`: {why}" for n, why in left.items()))
             detail = f"resumed {', '.join(entry['args']['containers'])}"
         else:
             detail = f"{args['node']} set to {args['level']} (was: {await power_cap(args['node'], args['level'])})"
+            traces.incident_outcome(args["node"], f"undone by the outage fallback: {detail}")
     except Exception as exc:  # noqa: BLE001 - stays queued for the next check
         logger.warning("fallback: undo %s %s failed, will retry: %s", action, args, exc)
         record(THREAD, call, "failed", mode, str(exc), actor=SERVICE)

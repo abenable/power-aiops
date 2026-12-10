@@ -3,7 +3,7 @@
 import asyncio
 from unittest.mock import AsyncMock
 
-from agent import outbox
+from agent import outbox, traces
 from agent.bot import monitor
 from agent.config.settings import Settings
 
@@ -101,6 +101,23 @@ def test_poll_containers_recovery_alert_to_status_channel(monkeypatch):
     ((channel, title, severity, body),) = _posted()
     assert (channel, severity) == (2, "info")
     assert "lab-agent-api" in body and "was exited" in body
+
+
+def test_a_recovery_is_the_outcome_of_the_latest_recent_incident_run_once(monkeypatch):
+    _use_settings(monkeypatch, docker_monitor=True, docker_name_filter="lab-", discord_alert_channel_id=1)
+    monkeypatch.setattr(monitor, "list_watched_containers", list)
+    with traces._db() as db:
+        db.executemany(
+            "INSERT INTO runs (id, at, thread_id, priority, status) VALUES (?, datetime('now', ?), ?, 'background', 'done')",
+            [("older", "-3 hours", "incident:lab-api"), ("latest", "-1 hours", "incident:lab-api"),
+             ("stale", "-2 days", "incident:lab-db")],
+        )
+    for state in ("running", "exited", "running", "exited", "running"):  # a baseline, then it flaps twice
+        _containers(monkeypatch, ("lab-api", state), ("lab-db", state))
+        asyncio.run(monitor._poll_containers())
+    with traces._db() as db:
+        outcomes = dict(db.execute("SELECT id, outcome FROM runs"))
+    assert outcomes == {"older": None, "latest": "recovered: the container `lab-api` is up again", "stale": None}
 
 
 def test_poll_containers_tracks_filtered_and_watched(monkeypatch):
