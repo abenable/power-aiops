@@ -20,12 +20,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from langchain.agents.middleware import wrap_model_call
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, messages_to_dict
 from langgraph.config import get_config
 
 from agent.config.settings import DB_PATH, settings
 from agent.memory import short_thread_id
 from agent.scrub import scrub
+from agent.watchlist.repository import init_db
 
 # The eval's grader, one stdlib-only file; the image copies it beside src/.
 GRADER = Path(__file__).resolve().parents[2] / "eval" / "grade.py"
@@ -36,7 +37,8 @@ logger = logging.getLogger(__name__)
 
 
 def schema(conn: sqlite3.Connection) -> None:
-    """The ``runs`` and ``run_steps`` tables; a ``runs`` table from before a column existed gains it."""
+    """The ``runs`` and ``run_steps`` tables; a ``runs`` table from before a column existed gains it, and the
+    ``model_calls`` table that ``run_steps`` replaced is dropped."""
     conn.execute(
         "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), "
         "thread_id TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, actor TEXT NOT NULL DEFAULT '', "
@@ -59,6 +61,7 @@ def schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS run_steps_run ON run_steps (run_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS run_steps_at ON run_steps (kind, at)")
+    conn.execute("DROP TABLE IF EXISTS model_calls")  # the hourly cap's count before run_steps held it
 
 
 @contextmanager
@@ -151,15 +154,23 @@ def outcome(run_id: str, text: str) -> None:
         )
 
 
-def incident_outcome(target: str, text: str) -> None:
-    """Add ``text`` to the latest run on ``incident:{target}`` from the last day, in flight or ended, if there is one.
-    Called after an alert or an undo, so it logs a failure instead of raising."""
+def incident_outcome(target: str, text: str, recovered: bool = False) -> None:
+    """Add ``text`` to the latest run on ``incident:{target}`` from the last day, in flight or ended, that started in
+    the target's outage: at or after its last down transition, with no up since (for ``recovered``, none but the up
+    just logged). A target with no outage open, such as a node the fallback capped, gets no note. Called after an
+    alert or an undo, so it logs a failure instead of raising."""
     try:
+        init_db()  # the monitor's transition log, which nothing may have written yet
         with _db() as db:
+            last = db.execute("SELECT state, at FROM events WHERE target = ? ORDER BY rowid DESC LIMIT 2", (target,)).fetchall()
+            if recovered:
+                last = last[1:]  # the up just logged
+            if not last or last[0][0] != "down":
+                return
             row = db.execute(
-                "SELECT id FROM runs WHERE thread_id = ? AND at >= datetime('now', ?) "
+                "SELECT id FROM runs WHERE thread_id = ? AND at >= datetime('now', ?) AND at >= ? "
                 "ORDER BY at DESC, rowid DESC LIMIT 1",
-                (short_thread_id(f"incident:{target}"), RECENT),
+                (short_thread_id(f"incident:{target}"), RECENT, last[0][1]),
             ).fetchone()
         if row:
             outcome(row[0], text)
@@ -175,17 +186,28 @@ def _grader():
     return module
 
 
-def score(run_id: str, kind: str | None, answer: str) -> dict:
+# The runs of one turn: this one and those before it on its thread, back to the last that started with a message.
+# A run that resumed another (an approval, a restart) has none of its own. ``eval/build_tasks.py`` reads the same.
+TURN = (
+    "SELECT t.id FROM runs r JOIN runs t ON t.thread_id = r.thread_id AND t.rowid <= r.rowid AND t.rowid >= "
+    "COALESCE((SELECT MAX(p.rowid) FROM runs p WHERE p.thread_id = r.thread_id AND p.message IS NOT NULL "
+    "AND p.rowid <= r.rowid), 0) WHERE r.id = ?"
+)
+
+
+def score(run_id: str, kind: str | None, answer: str, messages: list) -> dict:
     """Score an ended run with ``eval/grade.py``'s checks that need no lab, and store them on its row.
 
-    The tools it may call are the ones its model calls were offered, and its calls are the ones it made;
-    an incident run must end with **Likely Cause** and **Recommended Action**.
+    Over the whole turn, as the offline grader scores it: the calls are those since the last human message in
+    ``messages`` (the thread's), and the tools it may call are the ones its turn's model calls were offered.
+    An incident run must end with **Likely Cause** and **Recommended Action**.
     """
     grade = _grader()
+    calls = grade.this_turn_calls(messages_to_dict(messages))
     with _db() as db:
-        steps = db.execute("SELECT kind, name, args FROM run_steps WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
-        offered = {t for k, _, a in steps if k == "model" and a for t in json.loads(a)}
-        calls = [name for k, name, _ in steps if k == "tool"]
+        offered = {t for (a,) in db.execute(
+            f"SELECT args FROM run_steps WHERE kind = 'model' AND args != '' AND run_id IN ({TURN})", (run_id,)
+        ) for t in json.loads(a)}
         checks = grade.grade({"available_tools": sorted(offered), "sections": kind == "incident"}, answer, calls)
         db.execute(f"UPDATE runs SET {', '.join(f'{c} = ?' for c in CHECKS)} WHERE id = ?",
                    (*(checks[c] for c in CHECKS), run_id))

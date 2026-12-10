@@ -353,16 +353,20 @@ The reference solution writes a canned answer from the first phrase of each
 
 ### Live failures
 
-`python eval/build_tasks.py --runs data/agent.db` reads the deployed agent's
+`uv run python eval/build_tasks.py --runs data/agent.db` reads the deployed agent's
 run log and writes a task to `eval/live/live-<run id prefix>/` for each run
 that failed, that the online checks marked `errored` or `valid_tools = 0`, or
 whose outcome holds an operator's rejection. `eval/live/` is gitignored and
 kept apart from `eval/tasks/`, so a dataset v1 run never picks these up.
 
-The instruction is the run's question. A run that resumed a paused one (an
-approval decision) has none of its own and takes the question before it on
-the thread. `expected.json` lists in `available_tools` every tool the run's
-model calls were offered, so node, network, security and power tools count as
+The instruction is the run's question, scrubbed with the agent's `scrub()`,
+which is why this needs `uv run` (building the frozen tasks needs only the
+standard library). Rows from before the runtime scrubbed questions as it
+stored them are scrubbed here too, but read a task before you share it. A run
+that resumed a paused one (an approval decision) has none of its own and takes
+the question before it on the thread. `expected.json` lists in
+`available_tools` every tool offered to the model calls of the run's turn (the
+run and the runs before it on its thread back to the one with the question), so node, network, security and power tools count as
 valid without a change to `KNOWN_TOOLS`, and it sets `sections` for an
 incident run. It has no `mention_all`. The task runs in the frozen lab in
 `env/`, not on the cluster the run saw, so a person adds what a right answer
@@ -371,8 +375,8 @@ them with `harbor run -p eval/live ...`; `analyze.py` puts them under the
 category `live`.
 
 The same four checks (`format`, `errored`, `valid_tools`, `tool_calls`) run on
-every live run when it ends and are stored on its row in `runs`
-([architecture.md](architecture.md#traces)).
+every live run when it ends, over its whole turn as `grade.py` counts it, and
+are stored on its row in `runs` ([architecture.md](architecture.md#traces)).
 
 ---
 

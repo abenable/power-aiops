@@ -142,7 +142,8 @@ def _append(run: Run, event: str, data: dict) -> None:
 
 
 def _message(payload) -> str | None:
-    """The question of a run that starts with one: kept on its row, so a queued run survives a restart."""
+    """The question of a run that starts with one: kept on its row (scrubbed, as the audit is), so a queued run
+    survives a restart."""
     messages = payload.get("messages") if isinstance(payload, dict) else None
     if messages and len(messages) == 1 and isinstance(messages[0], HumanMessage):
         return str(messages[0].content)
@@ -214,7 +215,7 @@ class Supervisor:
                 "INSERT INTO runs (id, thread_id, priority, status, actor, surface, agent_id, agent_env, kind, parent, message) "
                 "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
                 (run.id, thread, priority, c.get("actor", ""), c.get("surface", ""), c.get("agent_id", ""),
-                 c.get("agent_env", ""), c.get("kind"), parent, _message(payload)),
+                 c.get("agent_env", ""), c.get("kind"), parent, scrub(_message(payload))),
             )
         run.done.add_done_callback(lambda f: self._settled(run, f))
         if interrupt:
@@ -630,7 +631,7 @@ async def _deliver(agent, config, error: Exception | None = None) -> None:
 
 async def _close(agent, run: Run, error: Exception | None = None) -> None:
     """A run ended on its own: copy the operator's rejections in it from the audit onto its row as its outcome,
-    and score its answer (``traces.score``). A run paused for approval is scored when the run that resumes it ends."""
+    and score its turn (``traces.score``). A run paused for approval is scored with the run that resumes it."""
     from agent.workflows.investigate import reply  # here: investigate imports this module
 
     try:
@@ -645,7 +646,7 @@ async def _close(agent, run: Run, error: Exception | None = None) -> None:
             answer = f"Investigation failed: {error}"
         else:  # a run that stayed quiet answered by posting nothing, whatever its last message says
             answer = "(stayed quiet)" if kind in QUIET_KINDS and _stayed_quiet(state) else reply(state, run.thread_id)
-        traces.score(run.id, kind, answer)
+        traces.score(run.id, kind, answer, state.values.get("messages", []))
     except Exception:  # noqa: BLE001 - the run itself is done
         logger.exception("could not score the run on thread %s", run.thread_id)
 

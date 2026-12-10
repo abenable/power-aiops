@@ -132,12 +132,16 @@ FAILED = "status = 'failed' OR errored = 1 OR valid_tools = 0 OR outcome LIKE '%
 def export_runs(db: Path, out: Path | None = None) -> list[str]:
     """A Harbor task in ``out`` (``eval/live/``) for each failed live run in the agent's ``agent.db``; returns their ids.
 
-    The instruction is the run's question (a run that resumed one, as an approval does, takes the
-    question before it on its thread). ``available_tools`` is every tool its model calls were offered,
-    so ``valid_tools`` knows the node, network, security and power tools; an incident run must end with
-    the two sections. What the answer should say is left for a person to add (``mention_all``): the lab
-    is the frozen one in ``env/``, not the cluster the run saw.
+    The instruction is the run's question, scrubbed as the agent scrubs what it stores (a run that resumed
+    one, as an approval does, takes the question before it on its thread). ``available_tools`` is every
+    tool its turn's model calls were offered, so ``valid_tools`` knows the node, network, security and
+    power tools; an incident run must end with the two sections. What the answer should say is left for
+    a person to add (``mention_all``): the lab is the frozen one in ``env/``, not the cluster the run saw.
+    Needs the agent's package (``uv run``); building the frozen tasks does not.
     """
+    from agent.scrub import scrub  # here: the frozen tasks build with the standard library alone
+    from agent.traces import TURN
+
     with closing(sqlite3.connect(db)) as conn:
         runs = conn.execute(
             "SELECT id, kind, COALESCE(message, (SELECT p.message FROM runs p WHERE p.thread_id = r.thread_id "
@@ -149,18 +153,18 @@ def export_runs(db: Path, out: Path | None = None) -> list[str]:
             if not question:
                 continue
             offered = sorted({t for (args,) in conn.execute(
-                "SELECT args FROM run_steps WHERE run_id = ? AND kind = 'model' AND args != ''", (run_id,)
+                f"SELECT args FROM run_steps WHERE kind = 'model' AND args != '' AND run_id IN ({TURN})", (run_id,)
             ) for t in json.loads(args)})
             expect = {"sections": kind == "incident"} | ({"available_tools": offered} if offered else {})
             task_id = f"live-{run_id[:8]}"
-            build({"id": task_id, "category": "live", "difficulty": "live", "question": question, "expect": expect},
+            build({"id": task_id, "category": "live", "difficulty": "live", "question": scrub(question), "expect": expect},
                   out or LIVE)
             built.append(task_id)
     return built
 
 
 def main() -> None:
-    if sys.argv[1:2] == ["--runs"]:  # python eval/build_tasks.py --runs data/agent.db
+    if sys.argv[1:2] == ["--runs"]:  # uv run python eval/build_tasks.py --runs data/agent.db
         built = export_runs(Path(sys.argv[2]))
         print(f"exported {len(built)} live runs into {LIVE}")
         return

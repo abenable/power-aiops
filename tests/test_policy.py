@@ -488,8 +488,9 @@ def test_a_halt_ends_the_run_before_its_next_model_call(monkeypatch):
     # Set inside the run, the way a halt that lands between two model calls would be.
     llm = _agent_checks(monkeypatch, during=lambda: policy.set_halt(True, by="able@example.com (admin)"))
     assert asyncio.run(investigate.investigate("is the api up?", thread_id="halt")) == policy.HALTED
-    # The call the halt stopped is logged with its rule.
+    # The call the halt stopped is logged with its rule, and the audit says the halt ended the run.
     assert len(llm._responses) == 1 and _model_calls() == [("halt", "done", ""), ("halt", "refused", "halt")]
+    assert [(r["event"], r["action"], r["detail"]) for r in policy.audit_log("halt")] == [("ended", "halt", policy.HALTED)]
 
 
 def test_the_hourly_cap_counts_model_calls_from_the_last_hour_only(monkeypatch):
@@ -507,8 +508,18 @@ def test_the_hourly_cap_counts_model_calls_from_the_last_hour_only(monkeypatch):
     # Only "recent" and the run's first call count: the old one and the one dated in the future do not.
     assert "(MAX_MODEL_CALLS_PER_HOUR = 2)" in answer and len(llm._responses) == 1
     assert _model_calls()[3:] == [("cap", "done", ""), ("cap", "refused", "spend")]
+    ([event, action, actor, detail],) = [(r["event"], r["action"], r["actor"], r["detail"]) for r in policy.audit_log("cap")]
+    assert (event, action, actor, detail) == ("ended", "spend", "local", answer)
     # A refused call is not counted: the next run is refused at the same count, not a higher one.
     assert "made 2 model calls" in asyncio.run(investigate.investigate("and now?", thread_id="cap"))
+
+
+def test_the_model_calls_table_run_steps_replaced_is_dropped():
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        conn.execute("CREATE TABLE model_calls (at TEXT NOT NULL, thread_id TEXT NOT NULL)")  # as the cap kept it
+    policy.halted()  # any connection to agent.db brings it up to date
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'model_calls'").fetchall() == []
 
 
 # --- Traces: every model and tool call is a row in run_steps ---

@@ -46,7 +46,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 |---|---|---|
 | `MAX_TOOL_STEPS` | `20` | Tool calls allowed per run. The call that would exceed it is not executed and the run ends. Counts **tool calls**, not model turns. |
 | `MAX_CONCURRENT_RUNS` | `2` | Runs of the agent in flight at once, across conversations. Further runs queue; when a slot frees, a person's question starts before scheduled, incident and delegated work. Each conversation has one run at a time whatever this says. Raise it if the model server can take more parallel requests. |
-| `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached. `0` allows none. Calls by the summarizer are not counted; a retry counts once it has happened. |
+| `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached, logged in the audit as event `ended`, action `spend`. `0` allows none. Calls by the summarizer are not counted; a retry counts once it has happened. |
 | `MAX_RUNS_PER_THREAD_PER_HOUR` | `20` | Runs started with a new message on one conversation (a Discord channel or DM, a web chat, an incident thread) in the last hour, counted from the `runs` table. Past it the supervisor refuses the next one with `Busy`, so one busy channel cannot use up `MAX_MODEL_CALLS_PER_HOUR`, which the heartbeat, incidents and digests share. People's messages, scheduled follow-ups and a delegated run's answer all count, and a refused follow-up or answer is dropped (logged). An approval decision does not, and neither does a run resumed at startup. Read at every submit. `0` refuses every new message. |
 | `MAX_FOLLOW_UPS_PER_THREAD` | `5` | Follow-ups one conversation may have waiting at once: the rows `schedule_run` made on its thread, repeating ones included. Past it, `schedule_run` refuses a new one and lists the thread's rows to move or delete. `0` allows none. |
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
@@ -147,7 +147,8 @@ the API process. Its state (the steps fired and the undos owed) is a checkpoint 
 `fallback` in `data/memory.db`. A check that has nothing to do (mains up with nothing owed, or an
 outage still inside `ride_through_sec`, or observe mode) runs no graph and writes no checkpoint.
 An undo that works is added to the outcome of the recent incident run on each container or node
-it put back.
+it put back, if that target is still down and the run started after it went down. A paused container
+counts as down; a capped node does not, so a cap's undo is noted on no run.
 
 ## Scheduled digests and status
 
