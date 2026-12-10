@@ -108,12 +108,21 @@ def _attach_discord_log_handler(bot: discord.Client) -> None:
 
 
 async def _post_outbox(bot: discord.Client) -> None:
-    """Post what the API process put on the outbox: alerts, status, digests, incidents and follow-ups."""
+    """Post what the API process put on the outbox: alerts, status, digests, incidents and follow-ups.
+
+    The outbox is behind the API, which a deploy or a crash takes down for a while: an outage is logged
+    once, and again when it ends, not every round (the log goes to a Discord channel)."""
+    failing = False
     while True:
         try:
             await post_outbox(bot)
+            if failing:
+                logger.info("the outbox is reachable again")
+            failing = False
         except Exception:  # noqa: BLE001 - the next round tries again
-            logger.exception("could not post the outbox")
+            if not failing:
+                logger.exception("could not post the outbox; retrying every %d s", OUTBOX_SECONDS)
+            failing = True
         await asyncio.sleep(OUTBOX_SECONDS)
 
 

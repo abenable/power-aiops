@@ -198,8 +198,29 @@ def test_the_bot_asks_the_api_for_what_needs_docker_or_the_database(monkeypatch)
     assert "`lab-loki`" in said("containers")
     assert "Now watching `lab-loki`" in said("watch", "loki")  # resolved by the API
     assert "`lab-loki`" in said("watchlist")
-    assert said("unwatch", "lab-loki") == "Stopped watching `lab-loki`."
+    assert said("unwatch", "lab_loki") == "Stopped watching `lab-loki`."  # the stored name, not the typed one
     assert "not on the watch list" in said("unwatch", "lab-loki")
     assert said("mode").startswith("**Mode:** Observe only")
     assert "loki ran out of disk." in said("investigate", "why is loki down?")
     assert asked == [{"actor": "user:discord:42", "surface": "discord-channel"}]
+
+
+def test_an_api_outage_is_logged_once_not_every_outbox_round(monkeypatch, caplog):
+    """The bot's log goes to a Discord channel, so a deploy's restart must not post a traceback every 2 s."""
+    from agent.bot import client
+
+    rounds = iter([httpx.ConnectError("api down")] * 3 + [None, asyncio.CancelledError()])
+
+    async def post_outbox(bot):
+        if exc := next(rounds):
+            raise exc
+
+    monkeypatch.setattr(client, "post_outbox", post_outbox)
+    monkeypatch.setattr(client, "OUTBOX_SECONDS", 0)
+    caplog.set_level("INFO", logger=client.logger.name)
+    try:
+        asyncio.run(client._post_outbox(None))
+    except asyncio.CancelledError:
+        pass
+    assert [r.getMessage() for r in caplog.records] == [
+        "could not post the outbox; retrying every 0 s", "the outbox is reachable again"]

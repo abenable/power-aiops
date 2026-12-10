@@ -137,12 +137,12 @@ def setup_slash_commands(bot: commands.Bot) -> None:
     @bot.tree.command(name="unwatch", description="Remove a container from the watch list")
     @app_commands.describe(container="Container name to stop watching")
     async def slash_unwatch(interaction: discord.Interaction, container: str):
-        try:
-            await api_request("DELETE", f"/watchlist/{quote(container, safe='')}")
+        try:  # the API matches separator-agnostically and says which name it removed
+            removed = (await api_request("DELETE", f"/watchlist/{quote(container, safe='')}")).json()["container"]
         except httpx.HTTPError as exc:  # not on the list (404), or several match (409)
             await interaction.response.send_message(refusal(exc), ephemeral=True)
             return
-        await interaction.response.send_message(f"Stopped watching `{container}`.", ephemeral=True)
+        await interaction.response.send_message(f"Stopped watching `{removed}`.", ephemeral=True)
 
     @bot.tree.command(name="watchlist", description="List the containers currently being watched")
     async def slash_watchlist(interaction: discord.Interaction):

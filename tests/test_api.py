@@ -228,3 +228,16 @@ def test_the_halt_is_persisted_and_logged_with_who_set_it(client):
         ("halt", "able@example.com (admin)", "power-aiops", "agent"),
         ("unhalt", "able@example.com (admin)", "power-aiops", "agent"),
     ]
+
+
+def test_the_bots_outbox_polls_stay_out_of_the_access_log():
+    """Every 2 s they would bury the API's own lines in `docker logs api`, which the agent reads."""
+    import logging
+
+    def line(path):
+        args = ("127.0.0.1:5", "GET", path, "1.1", 200)
+        return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d', args, None)
+
+    access = logging.getLogger("uvicorn.access")
+    assert not access.filter(line("/outbox")) and not access.filter(line("/outbox/7/delivered"))
+    assert access.filter(line("/status"))

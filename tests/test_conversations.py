@@ -210,3 +210,6 @@ def test_discord_dms_are_listed_and_read_only_for_an_admin(monkeypatch):
     for thread_id, status in (("111", 404), ("333", 404), ("222", 200), ("web-9", 200)):
         assert client.get(f"/threads/{thread_id}").status_code == status, thread_id
     assert client.get("/threads/111?include_dm=true").json()["messages"][0]["content"] == "hi"
+    # Its stored stream events too, which replay the run's tool calls and tokens.
+    assert client.get("/threads/111/stream?after=0").status_code == 404
+    assert client.get("/threads/111/stream?after=0&include_dm=true").status_code == 200

@@ -1,6 +1,7 @@
 """The HTTP API: the one process that runs the agent. Discord and the web app are its clients."""
 
 import json
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -44,6 +45,10 @@ from agent.workflows.investigate import investigate, start, stream_investigation
 from agent.workflows.report import report, report_question
 
 MAX_EVENT_HOURS = 24 * 90
+
+# The bot polls GET /outbox every 2 s and marks what it posted; those lines would bury the API's own in
+# `docker logs api` and Loki, which the agent reads to look into this container.
+logging.getLogger("uvicorn.access").addFilter(lambda record: "/outbox" not in record.getMessage())
 
 
 async def require_key(x_api_key: str | None = Header(default=None)) -> None:
@@ -417,12 +422,15 @@ async def thread(thread_id: str, include_dm: bool = IncludeDM) -> dict:
 
 
 @app.get("/threads/{thread_id}/stream", dependencies=guarded, tags=["conversations"])
-async def thread_stream(thread_id: str, after: int | None = Query(None, ge=0)) -> Response:
+async def thread_stream(thread_id: str, after: int | None = Query(None, ge=0), include_dm: bool = IncludeDM) -> Response:
     """Replay the thread's stream events after ``after`` (each frame's ``id``), then follow new ones until
     no run is in flight or waiting on the thread. The events are those of ``/investigate/stream``.
 
     Without ``after`` it starts at the run in flight, or answers 204 when there is none.
+    A Discord DM is a 404 without ``include_dm``, as for the transcript.
     """
+    if not include_dm and admin_only([thread_id]):
+        raise HTTPException(status_code=404, detail=f"no conversation '{thread_id}'")
     if after is None:
         if not supervisor.busy(thread_id):
             return Response(status_code=204)
