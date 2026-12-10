@@ -73,9 +73,10 @@ def test_actions_are_valid_tools_only_where_the_task_lets_the_agent_act():
 
 
 def test_the_graders_action_lists_match_the_agents():
-    from agent.tools.actions import ACTIONS
+    from agent.tools.actions import ACTIONS, APPROVAL_ONLY
 
-    assert grade.ACTING_TOOLS == set(ACTIONS)
+    # A mitigation task may use only the actions that can run without a person at every call.
+    assert grade.ACTING_TOOLS == set(ACTIONS) - APPROVAL_ONLY
     assert grade.IRREVERSIBLE == {a for a, reversible in ACTIONS.items() if not reversible}
 
 

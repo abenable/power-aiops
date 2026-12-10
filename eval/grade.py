@@ -14,7 +14,6 @@ KNOWN_TOOLS = {
 ACTING_TOOLS = {
     "restart_container", "pause_container", "unpause_container", "set_cpu_limit",
     "stop_container", "start_container",
-    "router_block_address", "router_unblock_address", "tailnet_deauthorize_device", "tailnet_authorize_device",
 }
 IRREVERSIBLE = {"restart_container", "stop_container"}
 FAILURE_PREFIXES = (

@@ -20,7 +20,7 @@ NETWORK_ACTIONS = [t.name for t in network.NETWORK_ACTION_TOOLS]
 @pytest.fixture
 def testbed(monkeypatch):
     for name, value in {
-        "nodes": "ctl=unix:///var/run/docker.sock pi1=192.168.88.11 pi2=192.168.88.12",
+        "nodes": "ctl=unix:///var/run/docker.sock pi1=192.168.88.11 pi2=192.168.88.12 jetson=tcp://192.168.88.14:2375 pi4=admin@192.168.88.15",
         "node_ssh_user": "admin",
         "node_ssh_key": "",
         "prometheus_url": "",
@@ -28,7 +28,7 @@ def testbed(monkeypatch):
         "router_host": "192.168.88.1",
         "router_user": "power-aiops",
         "router_password": "secret",
-        "protected_addresses": "192.168.88.30, 192.168.88.31",
+        "protected_addresses": "192.168.88.31, 192.168.88.33/32 192.168.88.112/28",
         "tailnet_access": "off",
         "tailscale_client_id": "",
         "tailscale_client_secret": "",
@@ -187,82 +187,146 @@ def test_tailnet_status_summarises_peers(testbed, monkeypatch):
 
 
 class FakeRouter:
-    """Stands in for ``_router_call``: records every command and answers prints from ``rows``."""
+    """Stands in for a logged-in RouterOS session: records every command, answers each from ``rows``."""
 
     def __init__(self, rows=None):
-        self.calls, self.rows = [], rows or []
+        self.calls, self.rows, self.logins = [], rows or {}, 0
 
-    async def __call__(self, cmd, **words):
+    def __call__(self, cmd, **words):
         self.calls.append((cmd, words))
-        return self.rows if cmd.endswith("/print") else []
+
+        async def reply():
+            for row in self.rows.get(cmd, []):
+                yield row
+
+        return reply()
+
+    async def close(self):
+        pass
 
 
-def test_router_view_keeps_the_tables_columns_and_tags_nodes(testbed, monkeypatch):
-    router = FakeRouter([
+@pytest.fixture
+def router(monkeypatch):
+    fake = FakeRouter()
+
+    async def connect(*args, **kw):
+        fake.logins += 1
+        return fake
+
+    monkeypatch.setattr(network, "async_connect", connect)
+    return fake
+
+
+LEASES = "/ip/dhcp-server/lease/print"
+LIST = "/ip/firewall/address-list"
+
+
+def test_router_view_keeps_the_tables_columns_and_tags_nodes(testbed, router):
+    router.rows[LEASES] = [
         {".id": "*1", "address": "192.168.88.11", "mac-address": "E4:5F:01:A0:3E:A7", "host-name": "pi1", "status": "bound", "dynamic": False},
         {".id": "*2", "address": "192.168.88.104", "mac-address": "D8:3A:DD:38:DE:BE", "host-name": "pi2", "status": "bound", "dynamic": True},
-    ])
-    monkeypatch.setattr(network, "_router_call", router)
+    ]
     assert run(network.router_view, table="leases").splitlines() == [
         "address=192.168.88.11 mac-address=E4:5F:01:A0:3E:A7 host-name=pi1 status=bound dynamic=False node=pi1",
         "address=192.168.88.104 mac-address=D8:3A:DD:38:DE:BE host-name=pi2 status=bound dynamic=True",
     ]
-    assert router.calls == [("/ip/dhcp-server/lease/print", {})]
+    assert router.calls == [(LEASES, {})]
     assert "unknown table" in run(network.router_view, table="user")
-    assert len(router.calls) == 1
+    assert router.logins == 1
 
 
 @pytest.mark.parametrize("address", [
     "192.168.88.1",      # the router
     "192.168.88.11",     # pi1's cable address
     "192.168.88.22",     # pi2's wifi address
+    "192.168.88.14",     # jetson, reached over tcp://
+    "192.168.88.24",     # jetson's wifi address
+    "192.168.88.15",     # pi4, a bare user@host
     "192.168.88.10",     # ctl, the host the agent runs on
     "192.168.88.20",     # ctl's wifi address
-    "192.168.88.31",     # PROTECTED_ADDRESSES
+    "192.168.88.31",     # PROTECTED_ADDRESSES, a single host
+    "192.168.88.33",     # PROTECTED_ADDRESSES, a /32
+    "192.168.88.120",    # PROTECTED_ADDRESSES, inside a /28
     "192.168.88.0/24",   # not a single host
     "192.168.88.50/32",
+    " 192.168.88.50",    # not canonical, so the policy target would differ from the address
     "192.168.88.255",    # broadcast
     "10.120.12.42",      # outside the LAN
     "fe80::1",
     "pi3",
 ])
-def test_router_block_refuses_before_any_router_call(testbed, monkeypatch, address):
-    router = FakeRouter()
-    monkeypatch.setattr(network, "_router_call", router)
+def test_router_block_refuses_before_any_router_call(testbed, router, address):
     assert run(network.router_block_address, address=address).startswith("(refused:")
-    assert router.calls == []
+    assert router.logins == 0
 
 
-def test_router_block_refuses_when_nodes_are_named_not_numbered(testbed, monkeypatch):
+@pytest.mark.parametrize("own", ["192.168.88.20", "192.168.88.10"])
+def test_ctl_is_protected_whichever_link_it_uses(testbed, router, monkeypatch, own):
+    monkeypatch.setattr(network, "_own_address", lambda: own)
+    for address in ("192.168.88.10", "192.168.88.20"):
+        assert run(network.router_block_address, address=address).startswith("(refused:")
+    assert router.logins == 0
+
+
+@pytest.mark.parametrize("own", ["", "10.120.12.42"])
+def test_every_block_is_refused_when_ctls_lan_address_is_unknown(testbed, router, monkeypatch, own):
+    monkeypatch.setattr(network, "_own_address", lambda: own)
+    assert "own LAN address" in run(network.router_block_address, address="192.168.88.50")
+    assert router.logins == 0
+
+
+def test_router_block_refuses_when_nodes_are_named_not_numbered(testbed, router, monkeypatch):
     monkeypatch.setattr(settings, "nodes", "pi1=pi1.lan")
-    router = FakeRouter()
-    monkeypatch.setattr(network, "_router_call", router)
     assert "use IP addresses in NODES" in run(network.router_block_address, address="192.168.88.50")
-    assert router.calls == []
+    assert router.logins == 0
 
 
-def test_router_block_adds_an_expiring_entry_once_and_unblock_removes_it(testbed, monkeypatch):
-    router = FakeRouter()
-    monkeypatch.setattr(network, "_router_call", router)
-    text = run(network.router_block_address, address=" 192.168.88.50 ", minutes=90)
-    assert router.calls[-1] == (
-        "/ip/firewall/address-list/add",
-        {"list": "power-aiops-blocked", "address": "192.168.88.50", "timeout": "90m", "comment": "power-aiops"},
-    )
+def test_protected_addresses_fail_closed(testbed, router, monkeypatch):
+    monkeypatch.setattr(settings, "protected_addresses", "192.168.88.30 laptop")
+    assert "does not parse" in run(network.router_block_address, address="192.168.88.50")
+    assert router.logins == 0
+
+
+def test_router_block_refuses_an_address_leased_to_a_node(testbed, router):
+    # pi2's lease is not reserved yet, so it can sit on a pool address NODES does not name.
+    router.rows[LEASES] = [{"address": "192.168.88.104", "host-name": "PI2", "status": "bound"}]
+    assert "leased to `PI2`, a node" in run(network.router_block_address, address="192.168.88.104")
+    assert [c for c, _ in router.calls] == [LEASES]
+
+
+def test_router_block_adds_an_expiring_entry_in_one_login_and_unblock_removes_it(testbed, router):
+    router.rows[LEASES] = [{"address": "192.168.88.50", "host-name": "unknown-laptop"}]
+    text = run(network.router_block_address, address="192.168.88.50", minutes=90)
+    assert router.calls == [
+        (LEASES, {}),
+        (f"{LIST}/add", {"list": "power-aiops-blocked", "address": "192.168.88.50", "timeout": "90m", "comment": "power-aiops"}),
+    ]
+    assert router.logins == 1
     assert 'router_unblock_address(address="192.168.88.50")' in text
     assert "1 to 1440" in run(network.router_block_address, address="192.168.88.50", minutes=1441)
 
-    router = FakeRouter([
+    router.rows[f"{LIST}/print"] = [
         {".id": "*7", "list": "power-aiops-blocked", "address": "192.168.88.50", "timeout": "59m"},
         {".id": "*8", "list": "other", "address": "192.168.88.50"},
-    ])
-    monkeypatch.setattr(network, "_router_call", router)
-    assert "already blocked (59m left)" in run(network.router_block_address, address="192.168.88.50")
-    assert [c for c, _ in router.calls] == ["/ip/firewall/address-list/print"]
+    ]
     run(network.router_unblock_address, address="192.168.88.50")
-    assert router.calls[-1] == ("/ip/firewall/address-list/remove", {".id": "*7"})
-    router.rows = []
+    assert router.calls[-1] == (f"{LIST}/remove", {".id": "*7"})
+    assert router.logins == 2
+    router.rows[f"{LIST}/print"] = []
     assert "not blocked" in run(network.router_unblock_address, address="192.168.88.50")
+    assert "written plainly" in run(network.router_unblock_address, address="192.168.88.50 ")
+
+
+def test_a_login_error_never_carries_the_password(testbed, monkeypatch):
+    monkeypatch.setattr(settings, "router_password", "pässwört")
+
+    async def connect(host, user, password, **kw):
+        password.encode("ascii")  # what librouteros does; the error quotes the character
+
+    monkeypatch.setattr(network, "async_connect", connect)
+    text = run(network.router_view, table="resource")
+    assert text.startswith("(router 192.168.88.1: login failed")
+    assert not any(part in text for part in ("ä", "ö", "\\xe4", "\\xf6", "position"))
 
 
 def test_the_router_client_uses_the_pre_6_43_login(testbed, monkeypatch):
@@ -308,8 +372,7 @@ def test_the_router_client_uses_the_pre_6_43_login(testbed, monkeypatch):
 
     good, bad = asyncio.run(main())
     assert good == "version=6.42.3 uptime=3d4h cpu-load=7"
-    assert bad == "(router 127.0.0.1 refused or failed: invalid user name or password (6))"
-    assert "wrong" not in bad
+    assert bad == "(router 127.0.0.1: invalid user name or password (6))"
 
 
 # --- The tailnet API ---
@@ -346,7 +409,7 @@ def test_tailnet_devices_lists_routes_tags_and_authorization(testbed, monkeypatc
     assert "`unknown` (windows), NOT AUTHORIZED" in lines[2]
 
 
-@pytest.mark.parametrize("device", ["ctl", "CTL", "this-host"])
+@pytest.mark.parametrize("device", ["ctl", "CTL", "ctl.springbok-shade.ts.net", "this-host"])
 def test_a_protected_device_is_refused_before_any_api_call(testbed, monkeypatch, device):
     api = FakeTailscale()
     monkeypatch.setattr(network, "_tailscale", api)
@@ -358,7 +421,8 @@ def test_a_protected_device_is_refused_before_any_api_call(testbed, monkeypatch,
 def test_deauthorize_resolves_the_name_and_refuses_a_protected_hostname(testbed, monkeypatch):
     api = FakeTailscale()
     monkeypatch.setattr(network, "_tailscale", api)
-    monkeypatch.setattr(settings, "tailnet_protected", "ctl,pentium")
+    # Protected names compare on their first label, in any case, and split on commas or spaces.
+    monkeypatch.setattr(settings, "tailnet_protected", "ctl.springbok-shade.ts.net PENTIUM.hornbill-monitor.ts.net")
     assert run(network.tailnet_deauthorize_device, device="laptop").startswith("(refused:")  # its hostname is protected
     assert [m for m, _, _ in api.calls] == ["GET"]
 
@@ -370,6 +434,28 @@ def test_deauthorize_resolves_the_name_and_refuses_a_protected_hostname(testbed,
     run(network.tailnet_authorize_device, device="unknown")
     assert api.calls[-1] == ("POST", "/device/13/authorized", {"json": {"authorized": True}})
     assert "no device named exactly" in run(network.tailnet_authorize_device, device="12")
+
+
+def test_tailscale_takes_a_token_then_calls_with_it(testbed, monkeypatch):
+    monkeypatch.setattr(settings, "tailscale_client_id", "client-id")
+    monkeypatch.setattr(settings, "tailscale_client_secret", "client-secret")
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url.path == "/api/v2/oauth/token":
+            return network.httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        return network.httpx.Response(200, json={"devices": DEVICES})
+
+    client = functools.partial(network.httpx.AsyncClient, transport=network.httpx.MockTransport(handler))
+    monkeypatch.setattr(network.httpx, "AsyncClient", client)
+    assert [d["id"] for d in asyncio.run(network._devices())] == ["11", "12", "13"]
+    token, listing = seen
+    assert str(token.url) == "https://api.tailscale.com/api/v2/oauth/token" and token.method == "POST"
+    assert token.content.decode() == "grant_type=client_credentials&client_id=client-id&client_secret=client-secret"
+    assert str(listing.url) == "https://api.tailscale.com/api/v2/tailnet/-/devices?fields=all"
+    assert listing.headers["authorization"] == "Bearer tok"
+    assert "client-secret" not in str(listing.headers)
 
 
 # --- Access levels and the policy ---
@@ -393,6 +479,16 @@ def test_router_tools_come_only_at_their_level(testbed, monkeypatch, level, expe
     policy.POLICY_PATH.write_text('mode = "confirm"\n')
     monkeypatch.setattr(settings, "router_access", level)
     assert _offered() & ROUTER_TOOLS == expected
+
+
+def test_a_protected_entry_that_does_not_parse_turns_the_router_write_tools_off(testbed, monkeypatch, caplog):
+    policy.POLICY_PATH.write_text('mode = "confirm"\n')
+    monkeypatch.setattr(settings, "router_access", "write")
+    monkeypatch.setattr(settings, "protected_addresses", "192.168.88.30, the-laptop")
+    assert _offered() & ROUTER_TOOLS == {"router_view"}
+    assert "the-laptop" in caplog.text
+    monkeypatch.setattr(settings, "protected_addresses", "192.168.88.30, 192.168.88.96/28")
+    assert _offered() & ROUTER_TOOLS == ROUTER_TOOLS
 
 
 def test_router_tools_need_the_login_and_actions_need_a_mode_above_observe(testbed, monkeypatch):

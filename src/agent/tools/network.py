@@ -8,10 +8,13 @@ decides every action, and a person approves each one (``APPROVAL_ONLY``).
 """
 
 import asyncio
+import functools
 import ipaddress
 import json
+import logging
 import re
 import socket
+from contextlib import asynccontextmanager
 from urllib.parse import quote, urlparse
 
 import httpx2 as httpx
@@ -23,6 +26,8 @@ from librouteros.login import async_token
 from agent.config.settings import settings
 from agent.tools import docker, prometheus
 from agent.tools.nodes import run_on_node
+
+logger = logging.getLogger(__name__)
 
 # ponytail: the testbed's LAN (MikroTik's default); make it a setting if another network needs it.
 LAN = ipaddress.ip_network("192.168.88.0/24")
@@ -165,8 +170,8 @@ async def interface_status(node: str) -> str:
 
 
 def node_hosts() -> dict[str, str]:
-    """Each SSH-reached node's host from ``NODES``; the local-socket node (``ctl``) has none."""
-    return {n: h for n, t in docker.docker_nodes().items() if t.startswith("ssh://") and (h := urlparse(t).hostname)}
+    """Each node's host from ``NODES``; the node on the local Docker socket (``ctl``) has none."""
+    return {n: h for n, t in docker.docker_nodes().items() if not t.startswith("unix://") and (h := urlparse(t).hostname)}
 
 
 def _wifi(host: str) -> str:
@@ -281,29 +286,49 @@ ROUTER_TABLES = {
 }
 
 
-async def _router_call(cmd: str, **words) -> list[dict]:
-    """Run one RouterOS API command as the agent's router user and return the reply rows."""
+class RouterError(Exception):
+    """A router failure whose message is safe to show anywhere: it never quotes the password."""
+
+
+def _router_failure(exc: Exception) -> RouterError:
+    if isinstance(exc, LibRouterosError | OSError):  # the router's own words, or a network error
+        return RouterError(getattr(exc, "message", "") or str(exc) or type(exc).__name__)
+    # Anything else (an encode error, a reply without the login challenge) could quote the password.
+    return RouterError("login failed; check ROUTER_USER and ROUTER_PASSWORD (ASCII only) and that RouterOS is older than 6.43")
+
+
+@asynccontextmanager
+async def _router():
+    """A logged-in RouterOS API session as the agent's router user."""
     # ponytail: RouterOS 6.42.3 on the testbed takes the pre-6.43 challenge login; after an
     # upgrade to 6.43 or later, use librouteros.login.async_plain instead.
-    api = await async_connect(
-        settings.router_host,
-        settings.router_user,
-        settings.router_password,
-        login_method=async_token,
-        encoding="latin-1",
-        timeout=10,
-    )
     try:
-        return [row async for row in api(cmd, **words)]
+        api = await async_connect(
+            settings.router_host,
+            settings.router_user,
+            settings.router_password,
+            login_method=async_token,
+            encoding="latin-1",
+            timeout=10,
+        )
+    except Exception as exc:  # noqa: BLE001 - replaced by a message that cannot carry the password
+        raise _router_failure(exc) from None
+    try:
+        yield api
     finally:
         await api.close()
 
 
-_ROUTER_ERRORS = (LibRouterosError, OSError, TimeoutError, KeyError)
+async def _rows(api, cmd: str, **words) -> list[dict]:
+    """One RouterOS API command in an open session: its reply rows."""
+    try:
+        return [row async for row in api(cmd, **words)]
+    except Exception as exc:  # noqa: BLE001 - replaced by a message that cannot carry the password
+        raise _router_failure(exc) from None
 
 
-def _router_error(exc: Exception) -> str:
-    return f"(router {settings.router_host} refused or failed: {getattr(exc, 'message', '') or str(exc) or type(exc).__name__})"
+def _router_error(exc: RouterError) -> str:
+    return f"(router {settings.router_host}: {exc})"
 
 
 @tool
@@ -313,8 +338,9 @@ async def router_view(table: str) -> str:
         return f"(unknown table '{table}'; use one of: {', '.join(ROUTER_TABLES)})"
     cmd, columns = ROUTER_TABLES[table]
     try:
-        rows = await _router_call(cmd)
-    except _ROUTER_ERRORS as exc:
+        async with _router() as api:
+            rows = await _rows(api, cmd)
+    except RouterError as exc:
         return _router_error(exc)
     by_address = {h: n for n, h in node_hosts().items()}
     lines = []
@@ -336,22 +362,52 @@ def _own_address() -> str:
             return ""
 
 
+@functools.lru_cache
+def _protected_networks(router_host: str, extra: str) -> tuple | None:
+    """The router and ``PROTECTED_ADDRESSES`` as networks (a host is a /32); None, logged once, if an entry does not parse."""
+    networks = []
+    for entry in [router_host, *re.split(r"[\s,]+", extra)]:
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            logger.error("ROUTER_HOST or PROTECTED_ADDRESSES has %r, not an address or network: no router write tools", entry)
+            return None
+    return tuple(networks)
+
+
+def _label(name: str) -> str:
+    """A host or device name as protected names are compared: lowercase, first label of an FQDN."""
+    return name.strip().lower().split(".")[0]
+
+
 def _refuse_address(address: str) -> str:
     """Why ``address`` may not be blocked, or "" if it may. Decided here, before any router call."""
     try:
-        ip = ipaddress.ip_address(address.strip())
+        ip = ipaddress.ip_address(address)
     except ValueError:
-        return f"`{address}` is not a single IP address"
+        return f"`{address}` is not one IP address written plainly, e.g. 192.168.88.50"
+    if str(ip) != address:  # so the policy's `address:` target is the address acted on
+        return f"write the address as {ip}"
     if ip not in LAN or ip in (LAN.network_address, LAN.broadcast_address):
         return f"{ip} is not a host on the testbed LAN {LAN}"
-    hosts = list(node_hosts().values())
-    if bad := [h for h in hosts if not _is_ip(h)]:
-        return f"NODES names {', '.join(bad)} by name, so the nodes' addresses cannot be checked; use IP addresses in NODES"
-    # Each node's cable address (ctl's is the one this host reaches the router from) and its wifi address, cable + 10.
-    nodes = {ipaddress.ip_address(h) for h in [*hosts, _own_address()] if _is_ip(h)}
-    protected = {p.strip() for p in [settings.router_host, *settings.protected_addresses.split(",")]}
-    if ip in nodes or (ip - 10) in nodes or str(ip) in protected:
-        return f"{ip} is protected: the router, a node's cable or wifi address, or in PROTECTED_ADDRESSES"
+    own = _own_address()
+    if not own or ipaddress.ip_address(own) not in LAN:
+        return "the agent cannot tell its own LAN address, so a block might cut ctl off from the router and the nodes"
+    if (protected := _protected_networks(settings.router_host, settings.protected_addresses)) is None:
+        return "ROUTER_HOST or PROTECTED_ADDRESSES does not parse"
+    # ctl (this host): whichever of cable or wifi it uses now, and the other one, 10 away.
+    near = {ipaddress.ip_address(own) + d for d in (-10, 0, 10)}
+    for name, target in docker.docker_nodes().items():
+        if target.startswith("unix://"):
+            continue
+        host = urlparse(target).hostname or ""
+        if not _is_ip(host):
+            return f"NODES names `{name}` by host name, so its address cannot be checked; use IP addresses in NODES"
+        near |= {ipaddress.ip_address(host), ipaddress.ip_address(host) + 10}  # cable and wifi
+    if ip in near or any(ip in network for network in protected):
+        return f"{ip} is protected: the router, ctl, a node's cable or wifi address, or in PROTECTED_ADDRESSES"
     return ""
 
 
@@ -363,42 +419,44 @@ def _is_ip(host: str) -> bool:
     return True
 
 
-async def _blocked(ip: str) -> list[dict]:
-    return [r for r in await _router_call(f"{_LIST_MENU}/print") if r.get("list") == BLOCK_LIST and r.get("address") == ip]
-
-
 @tool
 async def router_block_address(address: str, minutes: int = 60) -> str:
-    """Block one host on the testbed LAN at the router for `minutes` (1 to 1440, default 60): its address joins the router's `power-aiops-blocked` list, which the router drops, and leaves it by itself when the time is up. Refused for the router, any node (cable or wifi address), protected addresses, and anything that is not one host on the LAN. Undo with router_unblock_address."""
+    """Block one host on the testbed LAN at the router for `minutes` (1 to 1440, default 60): its address joins the router's `power-aiops-blocked` list, which the router drops, and leaves it by itself when the time is up. Refused for the router, any node (cable or wifi address, or a DHCP lease with a node's name), protected addresses, and anything that is not one host on the LAN. Undo with router_unblock_address."""
     if reason := _refuse_address(address):
         return f"(refused: {reason})"
     if not 1 <= minutes <= 1440:
         return "(minutes must be from 1 to 1440, which is 24 hours)"
-    ip = str(ipaddress.ip_address(address.strip()))
+    nodes = {_label(n) for n in docker.docker_nodes()}
     try:
-        if found := await _blocked(ip):
-            return f"`{ip}` is already blocked ({found[0].get('timeout', 'no timeout')} left); nothing changed."
-        await _router_call(f"{_LIST_MENU}/add", list=BLOCK_LIST, address=ip, timeout=f"{minutes}m", comment="power-aiops")
-    except _ROUTER_ERRORS as exc:
+        async with _router() as api:
+            # A node whose lease is not reserved can sit on an address NODES does not know.
+            for lease in await _rows(api, "/ip/dhcp-server/lease/print"):
+                leased = address in (lease.get("address"), lease.get("active-address"))
+                if leased and _label(str(lease.get("host-name") or "")) in nodes:
+                    return f"(refused: {address} is leased to `{lease['host-name']}`, a node)"
+            # RouterOS itself refuses a second entry for the same address.
+            await _rows(api, f"{_LIST_MENU}/add", list=BLOCK_LIST, address=address, timeout=f"{minutes}m", comment="power-aiops")
+    except RouterError as exc:
         return _router_error(exc)
-    return f'Blocked `{ip}` at the router for {minutes} min; it expires by itself. Undo with router_unblock_address(address="{ip}").'
+    return f'Blocked `{address}` at the router for {minutes} min; it expires by itself. Undo with router_unblock_address(address="{address}").'
 
 
 @tool
 async def router_unblock_address(address: str) -> str:
     """Lift a block made with router_block_address before it expires. Undo with router_block_address."""
-    if not _is_ip(address.strip()):
-        return f"(`{address}` is not a single IP address)"
-    ip = str(ipaddress.ip_address(address.strip()))
+    if not _is_ip(address) or str(ipaddress.ip_address(address)) != address:
+        return f"(`{address}` is not one IP address written plainly, e.g. 192.168.88.50)"
     try:
-        found = await _blocked(ip)
-        for entry in found:
-            await _router_call(f"{_LIST_MENU}/remove", **{".id": entry[".id"]})
-    except _ROUTER_ERRORS as exc:
+        async with _router() as api:
+            listed = await _rows(api, f"{_LIST_MENU}/print")
+            found = [r for r in listed if r.get("list") == BLOCK_LIST and r.get("address") == address]
+            for entry in found:
+                await _rows(api, f"{_LIST_MENU}/remove", **{".id": entry[".id"]})
+    except RouterError as exc:
         return _router_error(exc)
     if not found:
-        return f"`{ip}` is not blocked at the router; nothing changed."
-    return f'Unblocked `{ip}`. Undo with router_block_address(address="{ip}").'
+        return f"`{address}` is not blocked at the router; nothing changed."
+    return f'Unblocked `{address}`. Undo with router_block_address(address="{address}").'
 
 
 # --- The tailnet: Tailscale API v2 with an OAuth client ---
@@ -461,22 +519,22 @@ async def tailnet_devices() -> str:
 
 
 def _protected_devices() -> set[str]:
-    """``TAILNET_PROTECTED`` and the device the agent runs on, lowercased."""
-    names = {n.strip().lower() for n in settings.tailnet_protected.split(",") if n.strip()}
-    return names | {socket.gethostname().split(".")[0].lower()}
+    """``TAILNET_PROTECTED`` and the host the agent runs on, compared by ``_label``."""
+    names = {_label(n) for n in re.split(r"[\s,]+", settings.tailnet_protected) if n.strip()}
+    return names | {_label(socket.gethostname())}
 
 
 async def _set_authorized(device: str, authorized: bool) -> str:
     verb, undo = ("Authorized", "tailnet_deauthorize_device") if authorized else ("Deauthorized", "tailnet_authorize_device")
     protected = _protected_devices()
-    if device.strip().lower() in protected:
+    if _label(device) in protected:
         return f"(refused: `{device}` is protected, in TAILNET_PROTECTED or the device the agent runs on)"
     try:
         found = [d for d in await _devices() if device in (_short(d), d.get("hostname"))]
         if len(found) != 1:
             return f"({'no' if not found else 'more than one'} device named exactly '{device}'; use a name from tailnet_devices)"
         d = found[0]
-        if {_short(d).lower(), (d.get("hostname") or "").lower()} & protected:
+        if {_label(_short(d)), _label(d.get("hostname") or "")} & protected:
             return f"(refused: `{device}` is protected, in TAILNET_PROTECTED or the device the agent runs on)"
         if bool(d.get("authorized")) == authorized:
             return f"`{device}` is already {verb.lower()}; nothing changed."
@@ -508,6 +566,8 @@ def _rank(value: str, levels: tuple[str, ...]) -> int:
 
 def _router_at(level: str) -> bool:
     has_login = all((settings.router_host, settings.router_user, settings.router_password))
+    if level == "write" and _protected_networks(settings.router_host, settings.protected_addresses) is None:
+        return False  # fail closed: a protected entry that does not parse protects nothing
     return has_login and _rank(settings.router_access, ROUTER_LEVELS) >= ROUTER_LEVELS.index(level)
 
 
