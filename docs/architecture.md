@@ -128,8 +128,14 @@ command, the web chat, an API call), then a `background` one (the heartbeat,
 digests, incidents, agent follow-ups, delegated runs and their answers),
 oldest first within each. A person's message waits for a free slot but never
 behind background work that came earlier. A thread takes at most
-`MAX_QUEUED` (5) waiting runs; past that `submit()` raises `Busy`, so one
-channel cannot fill the queue.
+`MAX_QUEUED` (5) waiting runs, and at most `MAX_RUNS_PER_THREAD_PER_HOUR`
+(default 20) runs started with a new message in the last hour, counted from its
+`runs` rows. Past either one `submit()` raises `Busy`, so one channel cannot
+fill the queue or use up the hourly model-call cap that the heartbeat,
+incidents and digests share. An approval decision and a startup resume carry on
+a run that was already let in, so neither limit applies to them. The tick logs
+a refused incident run and goes on to the next incident; its alert is already
+out.
 
 With `interrupt` the new run goes to the front of its thread's queue and the
 run in flight there is cancelled. It keeps its last checkpoint, and the new
@@ -141,6 +147,9 @@ Stop and after a halt. Cancelling the future (a caller that stops waiting, as
 `investigate()` does when its own task is cancelled) cancels the run. When
 a halt, the web's Stop or another client's interrupt stops the run,
 `investigate()` returns the halt sentence or a line saying the run was stopped.
+The supervisor records which one when it cancels the run, and passes it as the
+future's cancel message, so a halt lifted before the run has finished stopping
+still reads as a halt.
 
 A run that raises is retried once, then marked failed. If the first attempt
 wrote a checkpoint, the retry goes on from the last one; if not, it sends the
@@ -160,13 +169,17 @@ parent run, and the question it started with. The rows stay after the run ends.
 Everything a run streams goes to `run_events`: `token` (answer text, gathered
 for a quarter of a second per row rather than a row per token), `tool_call`,
 `tool_result`, `approval_required`, `error`, and a last `done` with the run's
-status. A cancelled run also gets an `error` saying why (stopped, or halted).
+status. A cancelled run also gets an `error` saying why (stopped, or halted, as recorded at the cancel).
 Event data goes through `scrub()` before it is stored, as the audit and the
 transcripts do. Rows older than a day are deleted. The stream belongs to the thread, not to an
 HTTP response: a web client that disconnects ends its response and the run goes
 on. `GET /threads/{thread_id}/stream` replays a thread's events and follows new
 ones, so the same tab after a reload, or another device, sees the run in flight
-from its start. `DELETE /threads/{thread_id}/run` (the web's Stop) cancels it.
+from its start (`Supervisor.follow()`). That rejoin follows the run in flight
+only, until its `done`: a run dropped from the queue meanwhile does not show
+up in it as an error. A run that is only queued is not in flight, so
+`GET /threads/{thread_id}` does not call the thread `running` and there is
+nothing to rejoin yet. `DELETE /threads/{thread_id}/run` (the web's Stop) cancels it.
 
 ### Traces
 
@@ -231,7 +244,10 @@ to do and no interrupt is resumed from that checkpoint, for the same actor on
 the same surface. That includes a resume that was still queued when the process
 stopped again. A queued question is asked again, after the resumed run on its
 thread. A thread paused for the operator's approval stays paused until the web
-sends the decision. A run a person stopped is not resumed.
+sends the decision. A run a person stopped is not resumed. If a halt lands
+while the supervisor is resuming, it stops there and marks the rows it has not
+resumed `cancelled`, like the runs the halt cancelled, so a later start does
+not resume them.
 
 ### Delivery
 
@@ -251,7 +267,9 @@ or the clients following its thread.
 ### Delegated runs
 
 `delegate(task)` is a tool on the same agent. It starts a background run on
-the thread `bg:<parent>:<n>` with `task` as its question and returns that
+the thread `bg:<parent>:<n>` (a parent id over 90 characters is cut and given a
+hash, so the child's id still fits the 100 the API and the web accept) with
+`task` as its question and returns that
 thread id at once; the conversation does not wait. When the child ends, the
 supervisor queues a background run on the parent thread whose message carries
 the child's answer. That run has the parent run's kind, actor and surface, so a

@@ -148,7 +148,7 @@ async def delegate(config: RunnableConfig, task: str) -> str:
     since it starts with nothing else. Its answer comes back to this conversation as a new message when it
     finishes. Returns the background run's conversation id.
     """
-    from agent.memory import thread_config
+    from agent.memory import THREAD_ID_MAX, short_thread_id, thread_config
     from agent.policy import halted
     from agent.runtime import Busy, Halted, _db, supervisor  # here: the runtime imports the tools
 
@@ -160,7 +160,7 @@ async def delegate(config: RunnableConfig, task: str) -> str:
         return "A delegated run cannot delegate again. Do the work here."
     if not task.strip():
         return "Say in `task` what the background run should look into."
-    prefix = f"bg:{parent}:"
+    prefix = f"bg:{short_thread_id(parent, THREAD_ID_MAX - 10)}:"  # room for the number: the web can open it
     with _db() as db:
         (n,) = db.execute("SELECT COUNT(DISTINCT thread_id) FROM runs WHERE substr(thread_id, 1, ?) = ?",
                           (len(prefix), prefix)).fetchone()

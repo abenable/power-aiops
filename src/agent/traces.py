@@ -24,6 +24,7 @@ from langchain_core.messages import AIMessage
 from langgraph.config import get_config
 
 from agent.config.settings import DB_PATH, settings
+from agent.memory import short_thread_id
 from agent.scrub import scrub
 
 # The eval's grader, one stdlib-only file; the image copies it beside src/.
@@ -158,7 +159,7 @@ def incident_outcome(target: str, text: str) -> None:
             row = db.execute(
                 "SELECT id FROM runs WHERE thread_id = ? AND at >= datetime('now', ?) "
                 "ORDER BY at DESC, rowid DESC LIMIT 1",
-                (f"incident:{target}", RECENT),
+                (short_thread_id(f"incident:{target}"), RECENT),
             ).fetchone()
         if row:
             outcome(row[0], text)

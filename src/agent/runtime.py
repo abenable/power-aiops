@@ -27,7 +27,7 @@ from agent.agent import get_agent
 from agent.bot import digest, fallback, monitor
 from agent.bot.digest import _downtime
 from agent.config.settings import DB_PATH, SERVICE, settings
-from agent.memory import checkpointer, close_memory, thread_config
+from agent.memory import checkpointer, close_memory, short_thread_id, thread_config
 from agent.policy import HALTED, audit_log, halted, set_halt
 from agent.scrub import scrub
 from agent.tools import schedule
@@ -84,6 +84,8 @@ class Run:
     done: asyncio.Future
     task: asyncio.Task | None = None
     started: str = ""  # when it started, as the audit writes times
+    # Why it ended if it is cancelled. Set when it is cancelled, so a halt lifted meanwhile does not change it.
+    stopped: str = STOPPED
 
     @property
     def id(self) -> str:
@@ -137,6 +139,19 @@ def _message(payload) -> str | None:
     return None
 
 
+def _asked_this_hour(thread_id: str) -> int:
+    """Runs started with a new message on ``thread_id`` in the last hour: what its submit rate counts.
+    An approval decision or a resume goes on a run already counted."""
+    with _db() as db:
+        # A row dated after now is from before the clock stepped back (no RTC on the Pis); it would block the thread.
+        (count,) = db.execute(
+            "SELECT COUNT(*) FROM runs WHERE thread_id = ? AND message IS NOT NULL AND status != 'restarted' "
+            "AND at > datetime('now', '-1 hours') AND at <= datetime('now')",
+            (thread_id,),
+        ).fetchone()
+    return count
+
+
 def _answer_cut_off(state, payload):
     """A new message on a thread whose last run stopped mid-call (an interrupt, a stop, a halt) first answers
     those calls, so the model never sees a tool call with no result. A call that ran is not undone."""
@@ -158,7 +173,7 @@ class Supervisor:
         self.stopping = False
         self.ticker: asyncio.Task | None = None
 
-    def submit(self, payload, config, *, priority="interactive", interrupt=False, parent=None) -> asyncio.Future:
+    def submit(self, payload, config, *, priority="interactive", interrupt=False, parent=None, limit=True) -> asyncio.Future:
         """Queue one run of the agent on ``config``'s thread and return a future that settles when it ends.
 
         ``payload`` is a new message, a ``Command(resume=...)`` for a paused run, or ``None`` to
@@ -166,13 +181,19 @@ class Supervisor:
         ``interactive`` before ``background``. With ``interrupt`` the thread's run in flight is
         cancelled and this one goes next. Cancelling the future cancels the run. Who and where the run
         is for (actor, surface, agent id and environment) come from ``config`` and go on its row.
-        Raises ``Halted`` while the agent is halted and ``Busy`` when ``MAX_QUEUED`` runs already wait on the thread.
+        Raises ``Halted`` while the agent is halted, and ``Busy`` when ``MAX_QUEUED`` runs already wait on the
+        thread or, for a new message, when ``MAX_RUNS_PER_THREAD_PER_HOUR`` runs started with one there in the
+        last hour. ``limit=False`` (the startup resume) skips both: those runs were let in before.
         """
         if halted():
             raise Halted(HALTED)
         thread = config["configurable"]["thread_id"]
-        if sum(r.thread_id == thread for r in self.queue) >= MAX_QUEUED:
+        if limit and sum(r.thread_id == thread for r in self.queue) >= MAX_QUEUED:
             raise Busy(f"{MAX_QUEUED} messages are already waiting on this conversation. Try again once they are answered.")
+        cap = settings.max_runs_per_thread_per_hour  # read at every submit, as the model-call cap is at every call
+        if limit and _message(payload) is not None and (count := _asked_this_hour(thread)) >= cap:
+            raise Busy(f"This conversation has had {count} runs in the last hour, its limit "
+                       f"(MAX_RUNS_PER_THREAD_PER_HOUR = {cap}). Try again once the oldest is an hour old.")
         config["configurable"]["run_id"] = str(uuid4())
         if parent:
             config["configurable"]["parent"] = parent
@@ -212,7 +233,7 @@ class Supervisor:
         for run in runs:
             self.queue.remove(run)
             self._finish(run, status)
-            run.done.cancel()
+            run.done.cancel(run.stopped)
 
     def _dispatch(self) -> None:
         """Start what can start: interactive first, then oldest first, one per thread, up to the cap."""
@@ -256,7 +277,7 @@ class Supervisor:
         self._finish(run, status)
         if not run.done.done():
             if task.cancelled():
-                run.done.cancel()
+                run.done.cancel(run.stopped)  # a caller waiting on it reads why (``investigate()``)
             elif task.exception():
                 run.done.set_exception(task.exception())
             else:
@@ -266,7 +287,7 @@ class Supervisor:
     def _finish(self, run: Run, status: str) -> None:
         """The run's row and its last events: why it stopped, if it was stopped, then ``done``."""
         if status == "cancelled":
-            _append(run, "error", {"message": HALTED if halted() else STOPPED})
+            _append(run, "error", {"message": run.stopped})
         _append(run, "done", {"thread_id": run.thread_id, "run_id": run.id, "status": status})
         with _db() as db:
             if status not in ("queued", "running"):  # those stay, for the next start
@@ -358,7 +379,10 @@ class Supervisor:
                     continue
                 payload = None
             logger.info("%s the run cut off on thread %s", "requeuing" if status == "queued" else "resuming", thread_id)
-            self.submit(payload, config, priority=priority, parent=parent)
+            try:
+                self.submit(payload, config, priority=priority, parent=parent, limit=False)
+            except Halted:  # a halt landed while resuming: the rest stay cancelled, like the runs it cancelled
+                break
             restarted.add(run_id)
             if thread_id not in resumed:
                 resumed.append(thread_id)
@@ -376,6 +400,8 @@ class Supervisor:
         until ``set_halt(False)`` lifts it.
         """
         state = set_halt(True, by)
+        for run in [*self.queue, *self.active.values()]:
+            run.stopped = HALTED
         self._drop(list(self.queue), "cancelled")
         tasks = list(self.runs)
         for task in tasks:
@@ -407,13 +433,12 @@ class Supervisor:
                 return
             await asyncio.sleep(TAIL_SECONDS)  # ponytail: polls agent.db; an asyncio.Condition if many clients follow at once
 
-    def last_done(self, thread_id: str) -> int:
-        """The id of the thread's last ``done`` event: following from there replays the run in flight from its start."""
-        with _db() as db:
-            (row_id,) = db.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM run_events WHERE thread_id = ? AND event = 'done'", (thread_id,)
-            ).fetchone()
-        return row_id
+    def follow(self, thread_id: str):
+        """For a client that opens the thread now: ``tail`` of the run in flight there, from its start, or None
+        when no run is in flight. Only that run's events, so a run dropped from the queue meanwhile does not
+        show its error in this one's stream."""
+        run = self.active.get(thread_id)
+        return self.tail(thread_id, run_id=run.id) if run else None
 
     async def start(self) -> None:
         """Resume cut-off runs, seed the schedules, and start the tick."""
@@ -698,8 +723,9 @@ def open_incidents(downs: list[tuple[str, str]], now: datetime | None = None) ->
     for name, alert in downs:
         if not settings.discord_incident_channel_id or halted():
             return
-        if supervisor.busy(f"incident:{name}"):
-            logger.info("incident:%s already has a run, not another", name)
+        thread = short_thread_id(f"incident:{name}")  # a long name still gives an id the API and the web take
+        if supervisor.busy(thread):
+            logger.info("%s already has a run, not another", thread)
             continue
         if not monitor.incident_due(name, now):
             logger.info("incident:%s had a run less than %d s ago, not again", name, monitor.INCIDENT_COOLDOWN_SECONDS)
@@ -707,8 +733,11 @@ def open_incidents(downs: list[tuple[str, str]], now: datetime | None = None) ->
         message = (f"This alert was just posted:\n\n{alert}\n\nDecide whether it needs an investigation. If it "
                    "does, check the affected services' logs and metrics and give a short likely cause and next "
                    "steps. If not, say why in one line.")
-        supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(f"incident:{name}", "incident"),
-                          priority="background")
+        try:
+            supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread, "incident"),
+                              priority="background")
+        except Busy as exc:  # the thread's submit rate: the alert is out, and the other incidents still open
+            logger.info("no run on %s: %s", thread, exc)
 
 
 async def _polled(*polls) -> list[tuple[str, str]]:
