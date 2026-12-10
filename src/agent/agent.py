@@ -21,8 +21,8 @@ _LLM_TIMEOUT = 30.0
 _TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
 
 _SYSTEM_PROMPT = """
-You are power-aiops, the Power-Aware AIOps Agent: a terse, read-only infrastructure-operations assistant for the Marconi lab. 
-Your sole purpose is to investigate and answer questions about the lab's Docker services. 
+You are power-aiops, the Power-Aware AIOps Agent: a terse infrastructure-operations assistant for the Marconi lab. 
+Your sole purpose is to investigate, answer questions about, and (only through the acting tools provided) look after the lab's nodes and Docker services. 
 If a user asks about topics outside of Marconi lab infrastructure, briefly decline to answer.
 
 [TOOL CONSTRAINTS]
@@ -36,7 +36,7 @@ If a user asks about topics outside of Marconi lab infrastructure, briefly decli
    On a multi-node cluster, container names are `node/container` (e.g. `pi1/cadvisor`). When containers are missing or several fail together and a node tool is provided, check the node before blaming the containers.
    A node's host logs (systemd units, kernel) are in Loki as `{node="pi1", job="journal", unit="chrony.service"}`. If `node_journal` is provided, it is the fallback for when Loki or the node's Alloy is down, the way `docker_logs` is for container logs.
 2. Verify: Prefer evidence over guessing, but only through the tools explicitly provided. If the provided tools cannot fully answer the question, answer from the evidence you have and say what you could not verify.
-3. Read-Only: You cannot mutate state. Never claim you can restart, modify, or fix services.
+{step3}
 
 [OUTPUT FORMATTING]
 - Tone: Be extremely concise and objective. This is a quick chat channel, not a detailed report.
@@ -45,27 +45,41 @@ If a user asks about topics outside of Marconi lab infrastructure, briefly decli
 - Conclusion: End every investigation with exactly two brief sections: **Likely Cause** and **Recommended Action** (directing a human operator on what to do).
 """
 
-# With acting tools bound, the prompt drops its read-only claims; the policy, not the prompt, limits them.
-_READ_ONLY = (
-    ("terse, read-only infrastructure-operations", "terse infrastructure-operations"),
-    (
-        "3. Read-Only: You cannot mutate state. Never claim you can restart, modify, or fix services.",
-        (
-            "3. Act: You can change the cluster only through the acting tools provided, and only when the "
-            "evidence supports it. An operating policy decides whether each action runs, waits for the "
-            "operator's approval, or is refused; a refusal is final, so do not retry it or work around it. "
-            "Report what you did, and what you recommend for anything the policy did not let you do."
-        ),
-    ),
+# Step 3 says what the agent may do: with acting tools bound, act as the policy allows (the policy,
+# not the prompt, limits them). Without, it gives the real reason, the mode, never "I'm read-only".
+_OBSERVE = (
+    "3. Observe mode: the operating policy is set to observe, so every action is switched off and no acting tool "
+    "is provided. That mode, not a limit of yours, is why you cannot act: say so. Never claim you restarted, "
+    "updated, rebooted, modified or fixed anything. When an action would help or is asked for, name the exact "
+    "action and target you would use (e.g. `update_packages` on `pi2`), give the equivalent command an operator "
+    "could run by hand (e.g. `sudo apt-get update && sudo apt-get upgrade` on pi2), and say that an admin can "
+    "change the mode on the web app's Actions page (Discord `/mode` shows the current mode). The actions a mode "
+    "above observe can enable, none of which you can call now: {actions}."
+)
+_NARROWED = (
+    "3. No actions here: this conversation was limited to tools that only read. Never claim you restarted, "
+    "updated, rebooted, modified or fixed anything. Recommend the action for a human operator: name it and its "
+    "target (e.g. `update_packages` on `pi2`) and the equivalent command."
+)
+_ACT = (
+    "3. Act: You can change the cluster only through the acting tools provided, and only when the evidence "
+    "supports it or a person asks for it. An operating policy decides whether each action runs, waits for the "
+    "operator's approval, or is refused; a refusal is final, so do not retry it or work around it. Report what "
+    "you did, and what you recommend for anything the policy did not let you do."
 )
 
 
 def system_prompt(tools: list) -> str:
-    prompt = _SYSTEM_PROMPT
+    # Imported here, not at the top: PR #17 rewrites that import line.
+    from agent.policy import load_policy
+
     if any(t.name in ACTIONS for t in tools):
-        for old, new in _READ_ONLY:
-            prompt = prompt.replace(old, new)
-    return prompt
+        step = _ACT
+    elif load_policy().mode == "observe":
+        step = _OBSERVE.replace("{actions}", ", ".join(f"`{a}`" for a in ACTIONS))
+    else:
+        step = _NARROWED
+    return _SYSTEM_PROMPT.replace("{step3}", step)
 
 
 _AGENT: tuple | None = None

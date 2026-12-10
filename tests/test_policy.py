@@ -249,12 +249,28 @@ def _audit(thread_id):
     return [r["event"] for r in policy.audit_log(thread_id)]
 
 
-def test_observe_gives_the_agent_no_actions_and_keeps_the_read_only_prompt():
+def test_observe_gives_the_agent_no_actions_and_says_why_it_cannot_act():
     assert not {t.name for t in configured_tools()} & set(ACTIONS)
+    observing = agent_mod.system_prompt(configured_tools())
+    for text in (
+        "3. Observe mode: the operating policy is set to observe, so every action is switched off",
+        "That mode, not a limit of yours, is why you cannot act",
+        "name the exact action and target you would use (e.g. `update_packages` on `pi2`)",
+        "the equivalent command an operator could run by hand",
+        "an admin can change the mode on the web app's Actions page (Discord `/mode` shows the current mode)",
+        "none of which you can call now: `restart_container`,",
+        "`update_packages`, `exclude_node`, `include_node`, `reboot_node`.",
+    ):
+        assert text in observing, text
+    assert "read-only" not in observing and "{" + "step3}" not in observing and "{actions}" not in observing
     _set_policy('mode = "recommend"')
     # Every action, except those whose access level is not configured (tools/network.py) and node actions without NODES.
     assert {a for a in ACTIONS if network.bound(a) and a not in actions.NODE_ACTIONS} <= {t.name for t in configured_tools()}
-    assert "read-only" not in agent_mod.system_prompt(configured_tools())
+    assert "3. Act:" in agent_mod.system_prompt(configured_tools())
+    # Above observe but narrowed to reads, it does not blame the mode.
+    narrowed = agent_mod.system_prompt([t for t in configured_tools() if t.name not in ACTIONS])
+    assert "3. No actions here: this conversation was limited to tools that only read" in narrowed
+    assert "observe" not in narrowed
 
 
 def test_self_heal_runs_a_named_action_and_logs_it(monkeypatch):
