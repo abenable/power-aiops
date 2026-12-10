@@ -1,0 +1,11 @@
+# Installed as /etc/systemd/system/power-aiops-deploy.timer: checks for a new commit
+# 2 minutes after the last check finished, so a long build never overlaps the next check.
+[Unit]
+Description=Check GitHub for a new power-aiops commit every 2 minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+# Installed on the deploy host (ctl) as /etc/systemd/system/power-aiops-deploy.service.
+# User and paths are ctl's: edit them for another host. See docs/deployment.md (Automatic deploys).
+[Unit]
+Description=Deploy power-aiops when main has a new commit that passed CI
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=admin
+WorkingDirectory=/home/admin/agent
+ExecStart=/home/admin/agent/deploy/ctl-deploy.sh
+StateDirectory=power-aiops-deploy
+TimeoutStartSec=45min

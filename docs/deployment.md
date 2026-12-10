@@ -145,3 +145,52 @@ docker compose up -d
 ```
 
 `data/` is untouched, so the watch list and conversation history carry over.
+
+## Automatic deploys
+
+GitHub Actions runs the Python tests and the web app's type check and tests on
+every push to `main` and on every pull request (`.github/workflows/ci.yml`).
+The deploy host polls GitHub and deploys a new commit on `main` once all of its
+checks have passed. The host never needs to be reachable from the internet.
+
+`deploy/ctl-deploy.sh` runs from a systemd timer, 2 minutes after the previous
+check finished. When `origin/main` has moved, it:
+
+1. waits for the commit's GitHub checks, and gives up on the commit if any failed;
+2. fast-forwards the checkout and runs `docker compose up -d --build`;
+3. waits for `/health`, then checks that no service has exited or is restarting;
+4. prunes this project's dangling images if all is well, or resets to the last
+   good commit and rebuilds that if not.
+
+A commit that failed is not retried; the next push is. With `DISCORD_BOT_TOKEN`
+and `DISCORD_ALERT_CHANNEL_ID` in `.env`, the script posts each outcome to the
+alert channel; it always logs to the journal.
+
+Changes made by hand on the host, such as lowering `mode` in `policy.toml`,
+survive a deploy unless the incoming commit changes the same file. Then the
+fast-forward fails and the script reports it instead of overwriting them.
+
+GitHub allows 60 unauthenticated API calls an hour per address. The script
+calls the API only while a new commit waits for CI, but if the host shares an
+address with heavy GitHub users, add `Environment=GITHUB_TOKEN=...` to the
+service.
+
+To set it up on a host whose checkout is a clone of the repo with `.env` in
+place:
+
+```bash
+sudo cp deploy/power-aiops-deploy.service deploy/power-aiops-deploy.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now power-aiops-deploy.timer
+```
+
+The service runs as `admin` from `/home/admin/agent` (ctl's layout); edit
+`User=`, `WorkingDirectory=` and `ExecStart=` for another host. That user must
+be in the `docker` group.
+
+| Task | Command |
+|---|---|
+| See the next check | `systemctl list-timers power-aiops-deploy.timer` |
+| Read the log | `journalctl -u power-aiops-deploy` |
+| Deploy now | `sudo systemctl start power-aiops-deploy` |
+| Pause deploys | `sudo systemctl stop power-aiops-deploy.timer` |
