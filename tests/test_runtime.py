@@ -574,19 +574,61 @@ def test_a_run_that_ends_is_scored_with_the_graders_lab_free_checks(monkeypatch,
     assert _checks("chat") == [(1, 0, 1, 0)]
 
 
-def test_a_rejection_is_the_outcome_of_the_run_that_carried_it_and_a_paused_run_is_not_scored(monkeypatch):
+def test_a_rejection_is_the_outcome_of_the_run_that_carried_it_which_is_scored_over_the_whole_turn(monkeypatch):
+    """The paused run is not scored; the run that resumes it is, with the calls made before the pause, as the
+    offline grader counts the turn."""
     policy.POLICY_PATH.write_text('mode = "recommend"\n')  # every action waits for a person
-    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[RESTART]), AIMessage(content="Left it alone.")]))
+
+    @tool
+    async def docker_status(container: str) -> str:
+        """Return the state of a Docker container (read-only)."""
+        return "exited"
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", docker_status)
+    held = {**RESTART, "id": "call-2"}
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL]), AIMessage(content="", tool_calls=[held]),
+                                  AIMessage(content="Left it alone.")]))
 
     async def scenario():
         await supervisor.submit(_ask("restart the api"), thread_config("held", **ABLE))
-        decided = investigate.stream_investigation(None, "held", decisions={"call-1": False}, by="able@example.com", **ABLE)
+        decided = investigate.stream_investigation(None, "held", decisions={"call-2": False}, by="able@example.com", **ABLE)
         return [event async for event, _ in decided]
 
     assert asyncio.run(scenario())[-1] == "done"
     with runtime._db() as db:
-        rows = db.execute("SELECT message, outcome, errored FROM runs WHERE thread_id = 'held' ORDER BY at, rowid").fetchall()
-    assert rows == [("restart the api", None, None), (None, "rejected `restart_container` on `api` by able@example.com", 0)]
+        rows = db.execute("SELECT message, outcome, errored, tool_calls FROM runs WHERE thread_id = 'held' "
+                          "ORDER BY at, rowid").fetchall()
+    assert rows == [("restart the api", None, None, None),
+                    (None, "rejected `restart_container` on `api` by able@example.com", 0, 2)]
+
+
+def test_a_resumed_run_does_not_run_an_action_again_that_may_have_landed(monkeypatch):
+    """The process stopped while an action ran, so its result never reached the checkpoint: the resume
+    tells the model it may have taken effect instead of running it a second time."""
+    policy.POLICY_PATH.write_text('mode = "self-heal"\n[[rule]]\naction = "restart_container"\nmode = "self-heal"\n')
+    ran = []
+
+    @tool
+    async def restart_container(container: str) -> str:
+        """Restart a container."""
+        ran.append(container)
+        await asyncio.sleep(3600 if len(ran) == 1 else 0)  # the first one is still running when the process stops
+        return "Restarted."
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "restart_container", restart_container)
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[RESTART]), AIMessage(content="It is running.")]))
+
+    async def scenario():
+        supervisor.submit(_ask("restart the api"), thread_config("t"))
+        await asyncio.sleep(0.2)
+        await _cut_off(monkeypatch, "t")
+        assert await supervisor.resume() == ["t"]
+        await _settle()
+
+    asyncio.run(scenario())
+    assert ran == ["api"]
+    assert _transcript("t")[-2:] == [("tool", policy.RAN_BEFORE), ("ai", "It is running.")]
+    assert [r["event"] for r in policy.audit_log("t")] == ["started", "failed"]  # the cut-off, logged once
 
 
 def test_a_retry_asks_the_new_question_instead_of_resuming_the_run_it_replaced(monkeypatch):
@@ -745,6 +787,14 @@ def test_stored_stream_events_are_scrubbed():
     with runtime._db() as db:
         (data,) = db.execute("SELECT data FROM run_events").fetchone()
     assert key not in data and "[redacted]" in data
+
+
+def test_a_runs_question_is_stored_scrubbed(monkeypatch):
+    """``runs.message`` is kept for good and exported as an eval task, so it is scrubbed like the audit."""
+    _model(monkeypatch, FlatLLM("ok"))
+    asyncio.run(investigate.investigate("why can't able@example.com reach loki?", "t"))
+    with runtime._db() as db:
+        assert db.execute("SELECT message FROM runs").fetchall() == [("why can't [email] reach loki?",)]
 
 
 def test_a_stream_that_cannot_start_says_why(monkeypatch):

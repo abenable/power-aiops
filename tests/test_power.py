@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 from agent import api, memory, policy, traces
+from agent.watchlist import repository as repo
 from agent.bot import fallback
 from agent.config.settings import settings
 from agent.memory import thread_config
@@ -559,10 +560,14 @@ def test_an_undo_is_the_outcome_of_the_incident_run_on_each_target_it_put_back(o
     sim.counter.used_wh = 32  # 24%: the shed and the Jetson cap
     for _ in range(3):
         _check(sim, seconds=20)
-    with traces._db() as db:  # the runs the shed and the cap opened, which failed with the model unreachable
+    for name in ("pi1/batch", "pi2/render"):  # the monitor sees the shed containers paused
+        repo.record_event(name, "container", "down")
+    repo.record_event("jetson", "node", "down")  # an outage of the Jetson's own, over before the undo
+    with traces._db() as db:  # the runs those opened, which failed with the model unreachable
         db.executemany("INSERT INTO runs (id, thread_id, priority, status) VALUES (?, ?, 'background', 'failed')",
                        [("batch", "incident:pi1/batch"), ("render", "incident:pi2/render"), ("jetson", "incident:jetson"),
                         ("other", "incident:pi1/web")])
+    repo.record_event("jetson", "node", "up")
     sim.supply_on = True
     cluster.down.add("pi2")  # the first restore resumes pi1/batch only
     _check(sim, seconds=10)
@@ -573,7 +578,8 @@ def test_an_undo_is_the_outcome_of_the_incident_run_on_each_target_it_put_back(o
         outcomes = dict(db.execute("SELECT id, outcome FROM runs"))
     assert outcomes["batch"] == "undone by the outage fallback: resumed pi1/batch"
     assert outcomes["render"] == "undone by the outage fallback: resumed pi2/render"
-    assert outcomes["jetson"].startswith("undone by the outage fallback: jetson set to full") and outcomes["other"] is None
+    # The cap's undo is not that outage's outcome, and a run with no outage gets nothing.
+    assert outcomes["jetson"] is None and outcomes["other"] is None
 
 
 def test_a_restart_mid_outage_neither_runs_a_step_again_nor_loses_its_undo(outage):

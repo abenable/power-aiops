@@ -46,7 +46,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 |---|---|---|
 | `MAX_TOOL_STEPS` | `20` | Tool calls allowed per run. The call that would exceed it is not executed and the run ends. Counts **tool calls**, not model turns. |
 | `MAX_CONCURRENT_RUNS` | `2` | Runs of the agent in flight at once, across conversations. Further runs queue; when a slot frees, a person's question starts before scheduled, incident and delegated work. Each conversation has one run at a time whatever this says. Raise it if the model server can take more parallel requests. |
-| `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached. `0` allows none. Calls by the summarizer are not counted; a retry counts once it has happened. |
+| `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached, logged in the audit as event `ended`, action `spend`. `0` allows none. Calls by the summarizer are not counted; a retry counts once it has happened. |
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
 | `AGENT_ENV` | `production` | Stored on every run as `agent_env`, so runs from a lab or a test database can be told apart from the real ones. Any string. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
@@ -145,7 +145,8 @@ the API process. Its state (the steps fired and the undos owed) is a checkpoint 
 `fallback` in `data/memory.db`. A check that has nothing to do (mains up with nothing owed, or an
 outage still inside `ride_through_sec`, or observe mode) runs no graph and writes no checkpoint.
 An undo that works is added to the outcome of the recent incident run on each container or node
-it put back.
+it put back, if that target is still down and the run started after it went down. A paused container
+counts as down; a capped node does not, so a cap's undo is noted on no run.
 
 ## Scheduled digests and status
 

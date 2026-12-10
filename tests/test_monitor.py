@@ -103,21 +103,29 @@ def test_poll_containers_recovery_alert_to_status_channel(monkeypatch):
     assert "lab-agent-api" in body and "was exited" in body
 
 
-def test_a_recovery_is_the_outcome_of_the_latest_recent_incident_run_once(monkeypatch):
+def test_a_recovery_is_the_outcome_of_the_incident_run_its_outage_opened_once(monkeypatch):
     _use_settings(monkeypatch, docker_monitor=True, docker_name_filter="lab-", discord_alert_channel_id=1)
     monkeypatch.setattr(monitor, "list_watched_containers", list)
-    with traces._db() as db:
-        db.executemany(
-            "INSERT INTO runs (id, at, thread_id, priority, status) VALUES (?, datetime('now', ?), ?, 'background', 'done')",
-            [("older", "-3 hours", "incident:lab-api"), ("latest", "-1 hours", "incident:lab-api"),
-             ("stale", "-2 days", "incident:lab-db")],
-        )
-    for state in ("running", "exited", "running", "exited", "running"):  # a baseline, then it flaps twice
+
+    def runs(*rows):
+        with traces._db() as db:
+            db.executemany("INSERT INTO runs (id, at, thread_id, priority, status) "
+                           "VALUES (?, datetime('now', ?), ?, 'background', 'done')", rows)
+
+    def poll(state):
         _containers(monkeypatch, ("lab-api", state), ("lab-db", state))
         asyncio.run(monitor._poll_containers())
+
+    # Runs about earlier outages, from before these.
+    runs(("older", "-1 hours", "incident:lab-api"), ("earlier", "-1 hours", "incident:lab-db"), ("stale", "-2 days", "incident:lab-db"))
+    poll("running")  # a baseline
+    poll("exited")
+    runs(("opened", "-0 seconds", "incident:lab-api"))  # lab-api's down opened a run; lab-db's none (say, its cooldown)
+    for state in ("running", "exited", "running"):  # then it flaps
+        poll(state)
     with traces._db() as db:
         outcomes = dict(db.execute("SELECT id, outcome FROM runs"))
-    assert outcomes == {"older": None, "latest": "recovered: the container `lab-api` is up again", "stale": None}
+    assert outcomes == {"older": None, "opened": "recovered: the container `lab-api` is up again", "earlier": None, "stale": None}
 
 
 def test_poll_containers_tracks_filtered_and_watched(monkeypatch):

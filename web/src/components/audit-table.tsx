@@ -8,7 +8,7 @@ import { formatDate } from '@/lib/format'
 import type { AuditEntry } from '@/lib/policy'
 import { CONTROL_EVENTS, MODE_INFO } from '@/lib/policy'
 
-const BAD = new Set(['refused', 'failed', 'rejected'])
+const BAD = new Set(['refused', 'failed', 'rejected', 'ended'])
 
 // Newest first, as listAudit returns them. `thread` hides the transcript link (on the transcript itself).
 export function AuditTable({ entries, thread = true }: { entries: Array<AuditEntry>; thread?: boolean }) {

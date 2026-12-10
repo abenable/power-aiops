@@ -124,7 +124,8 @@ slot ahead of them.
 
 When the target comes back, the up transition adds a recovery note to the
 outcome of the latest run on its incident thread from the last day, once, so a
-target that flaps does not repeat it. See
+target that flaps does not repeat it. Only a run that started at or after the
+down this up ends gets it, so a run about an earlier outage is left alone. See
 [Traces](architecture.md#traces).
 
 ## The watch list

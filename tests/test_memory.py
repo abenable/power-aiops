@@ -167,12 +167,13 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
 
     async def scenario():
         _model(monkeypatch, FlatLLM("Loki ran out of disk."))
+        repo.record_event("loki", "container", "down")  # the transition that opens the incident run
         await supervisor.submit({"messages": [HumanMessage(content="This alert was just posted: loki down")]},
                                 runtime._config("incident:loki", "incident"))
         await investigate.investigate("No: someone stopped loki by hand.", "incident:loki")  # a person's correction
         await investigate.investigate("Unrelated chat in a channel.", "4242")
-        repo.record_event("loki", "container", "down")
-        traces.incident_outcome("loki", "recovered: the container `loki` is up again")
+        repo.record_event("loki", "container", "up")
+        traces.incident_outcome("loki", "recovered: the container `loki` is up again", recovered=True)
         policy.record("incident:loki", {"id": "c-1", "name": "restart_container", "args": {"container": "loki"}},
                       "refused", "observe", "observe mode")
         outbox_before = outbox.pending()

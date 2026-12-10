@@ -372,6 +372,14 @@ def audit_log(thread_id: str | None = None) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+# What a resumed or retried run is told instead of running an action a second time.
+RAN_BEFORE = (
+    "Not run again: an earlier attempt at this same call started, but the run stopped before its result was "
+    "saved, so it may or may not have taken effect. Check the current state with the read tools, and call it "
+    "again only if that shows it is still needed."
+)
+
+
 def _refusal(call: dict, reason: str) -> ToolMessage:
     return ToolMessage(
         content=(
@@ -453,6 +461,11 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         if call["name"] not in ACTIONS:
             return await handler(request)
         thread, actor, policy = _thread(), _actor(), load_policy()
+        # The audit's `started` row is written before the action runs. A resume or a retry from a checkpoint
+        # that reaches the call again never saw its result, so it may have landed: never run it twice.
+        if _logged(thread, call, "started"):
+            step.update(rule="started before; its result was never saved", status="skipped")
+            return ToolMessage(content=RAN_BEFORE, name=call["name"], tool_call_id=call["id"], status="error")
         decision, mode, reason = decide(policy, call["name"], _target(call))
         if decision == "ask" and not _logged(thread, call, "approved"):
             decision, reason = "refuse", reason + ", and the operator has not approved it"
@@ -518,6 +531,16 @@ def set_halt(on: bool, by: str | None = None) -> dict | None:
     return halted()
 
 
+def _ended(conn, rule: str, reason: str) -> str:
+    """The brake ends the run: the call it stopped goes in ``run_steps`` with the rule, not counted, and the audit
+    gets an ``ended`` row (action ``halt`` or ``spend``) for the run, with the run's actor. Returns ``reason``."""
+    traces.step("model", settings.model_id, "refused", rule=rule, conn=conn)
+    c = get_config().get("configurable", {})
+    call = {"id": str(c.get("run_id") or uuid.uuid4().hex), "name": rule, "args": {}}
+    _insert(conn, str(c.get("thread_id", "")), call, "ended", "", reason, target="", actor=str(c.get("actor", "")))
+    return reason
+
+
 def _brake() -> str | None:
     """Why the next model call may not happen, or None once it is logged in ``run_steps``, where the cap counts it.
     A refused call is logged too, with the rule (``halt`` or ``spend``), and is not counted."""
@@ -526,20 +549,18 @@ def _brake() -> str | None:
     with _audit_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM halt").fetchone():
-            traces.step("model", settings.model_id, "refused", rule="halt", conn=conn)
-            return HALTED
+            return _ended(conn, "halt", HALTED)
         # A row dated after now is from before the clock stepped back (no RTC on the Pis); it would block the cap.
         (count,) = conn.execute(
             "SELECT COUNT(*) FROM run_steps WHERE kind = 'model' AND status != 'refused' AND at > ? AND at <= ?",
             ((now - timedelta(hours=1)).isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
         ).fetchone()
         if count >= limit:
-            traces.step("model", settings.model_id, "refused", rule="spend", conn=conn)
-            return (
+            return _ended(conn, "spend", (
                 f"Stopped: the agent has made {count} model calls in the last hour, its limit "
                 f"(MAX_MODEL_CALLS_PER_HOUR = {limit}), so this run ended before its next one. "
                 "It can answer again once the oldest of those calls is an hour old."
-            )
+            ))
         traces.step("model", settings.model_id, "started", conn=conn)  # ``traces.trace`` fills in how it went
     return None
 

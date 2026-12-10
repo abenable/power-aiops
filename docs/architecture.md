@@ -84,7 +84,7 @@ a second agent. Only the API process calls `get_agent()`.
 |---|---|
 | `ModelRetryMiddleware` | Retries a failed model call up to twice. A run that exhausts the retries ends with `Model call failed`. |
 | `ToolCallLimitMiddleware` | Caps a run at `MAX_TOOL_STEPS` **tool calls**. The call that would exceed it is not executed, nor are its siblings on the same message; the run ends with an explanation. |
-| `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it logs the call as a `model` row in `run_steps`, which is what the cap counts. A call it stops is logged too, with the rule `halt` or `spend`, and does not count. It runs before the summarizer, so a halt stops that call too. The summarizer's calls are not logged. `ModelRetryMiddleware`'s retries skip the check, but `trace` logs them, so they count from the next check on. |
+| `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it logs the call as a `model` row in `run_steps`, which is what the cap counts. A call it stops is logged too, with the rule `halt` or `spend`, and does not count, and the audit gets an `ended` row for the run with that rule as its action. It runs before the summarizer, so a halt stops that call too. The summarizer's calls are not logged. `ModelRetryMiddleware`'s retries skip the check, but `trace` logs them, so they count from the next check on. |
 | `bind_by_run` (`agent/agent.py`) | Before each model call, narrows the tool list from the run's config. `stay_quiet` stays only on a heartbeat run or a run of the agent's own schedule (the runtime puts that kind in the config). On the `discord-channel` surface it also takes out every action and every network tool. See [Who a run is for](#who-a-run-is-for). |
 | `trace` (`agent/traces.py`) | Wraps each model call, inside the retries and inside `bind_by_run`, and fills in the brake's row: the tools the call was offered, the token counts the response reports, the latency, and the error if the call raised. A retry gets a row of its own. See [Traces](#traces). |
 | `ToolRetryMiddleware` | Retries a raising tool once before the error is handed on. Covers the transient case — a backend that refuses one connection and answers the next. |
@@ -147,15 +147,21 @@ wrote a checkpoint, the retry goes on from the last one; if not, it sends the
 run's message again, so it never resumes a cut-off run that the message
 replaced. The middleware has already retried the model call and the read tools
 inside the run, so this catches what escapes them, such as a database error.
-A retry from a checkpoint can run a tool call again whose result was never
-saved, as a resume after a crash can.
+A retry from a checkpoint can run a read again whose result was never saved,
+as a resume after a crash can, but never an action. The audit's `started` row
+for an action is written before it runs, so when a resumed or retried run
+reaches a call that already has one, `PolicyMiddleware` does not run it again.
+The model gets a tool result saying the earlier attempt may or may not have
+taken effect and that it should check the state before calling it again.
 
 ### Runs and their events
 
 Each run has a row in `runs` in `agent.db`: thread, priority, status
 (`queued`, `running`, `done`, `failed`, `cancelled`, or `restarted` when a
 later start picked it up), actor, surface, `agent_id`, `agent_env`, kind,
-parent run, and the question it started with. The rows stay after the run ends.
+parent run, and the question it started with, scrubbed as the audit is (so a
+question asked again after a restart is the scrubbed text). The rows stay after
+the run ends.
 
 Everything a run streams goes to `run_events`: `token` (answer text, gathered
 for a quarter of a second per row rather than a row per token), `tool_call`,
@@ -180,7 +186,8 @@ and the thread it belongs to and the time. A model row comes from `brake` and
 tokens, latency in milliseconds, and a status of `done`, `error`,
 `cancelled`, or `refused` with the rule `halt` or `spend`. `PolicyMiddleware`
 writes a tool row for every call, read or action: the tool, its arguments,
-its status (`done`, `error`, `refused` or `cancelled`), and the first 2000
+its status (`done`, `error`, `refused`, `cancelled`, or `skipped` for an
+action a resumed run did not run a second time), and the first 2000
 characters of its result. For an action, `rule` is the reason `decide()`
 gave; for a tool the surface leaves out, the surface's reason. Arguments and
 results go through `scrub()` first. A call the operator rejected never runs,
@@ -189,24 +196,32 @@ so it has no tool row. The rejection is in the audit and on the run.
 A run's `outcome` is text added after the fact, each note once:
 
 - When the monitor sees a target come back, `recovered: ...` goes on the
-  latest run on `incident:<name>` from the last day.
+  latest run on `incident:<name>` from the last day that started at or after
+  the down transition this up ends. A run about an earlier outage gets nothing.
 - When the outage fallback undoes a step, `undone by the outage fallback: ...`
   goes on the same kind of run for each container or node the undo put back,
   as each one comes back (a restore that resumes only some containers notes
-  those, and the rest when a retry resumes them).
+  those, and the rest when a retry resumes them). The target must still be
+  down, and the run must have started at or after that down. A paused
+  container is down to the monitor, so a shed container's run gets the note.
+  A capped node is not, so its undo goes on no run.
 - When a run ends, each rejection the audit logged while it ran is copied
   onto it as `rejected ... by <who>`. That is the run that carried the
   decision, which resumed the one that asked.
 
 When a run ends on its own (`done` or `failed`), the supervisor scores it with
 the eval's grader, `eval/grade.py`, and stores the checks that need no lab on
-its row: `format`, `errored`, `valid_tools` and `tool_calls`. The tools it may
-call are the ones its model calls were offered, and its calls are its tool
-rows. Only an incident run has to end with **Likely Cause** and **Recommended
+its row: `format`, `errored`, `valid_tools` and `tool_calls`. It scores the
+whole turn, as the offline grader does: the calls are the tool calls since the
+last person's message in the thread (the grader's own `this_turn_calls`), and
+the tools it may call are the ones offered to the model calls of the turn's
+runs. The turn is the run and the runs before it on its thread back to the
+last one that started with a message, so a run that resumed another (after an
+approval or a restart) also counts the reads made before the pause. Only an incident run has to end with **Likely Cause** and **Recommended
 Action**. A failed run is `errored`. A run that called `stay_quiet` answered
 by posting nothing, so it is scored as answered whatever its last message
-says. A run that paused for approval is scored when the run that resumes it
-ends, and a cancelled run is not scored. The
+says. A run that paused for approval is scored, with its whole turn, when the
+run that resumes it ends, and a cancelled run is not scored. The
 image copies `eval/grade.py` beside `src/` for this. A scoring error is
 logged and leaves the run as it was. So is a trace write that fails: the call
 it records has already happened, and raising would make a retry run it again.
@@ -231,7 +246,8 @@ to do and no interrupt is resumed from that checkpoint, for the same actor on
 the same surface. That includes a resume that was still queued when the process
 stopped again. A queued question is asked again, after the resumed run on its
 thread. A thread paused for the operator's approval stays paused until the web
-sends the decision. A run a person stopped is not resumed.
+sends the decision. A run a person stopped is not resumed. A read the shutdown
+cut off runs again; an action does not (see [The queue](#the-queue)).
 
 ### Delivery
 
@@ -329,7 +345,8 @@ and observe mode is still the brake on actions: `PUT /policy/mode` to observe
 the agent answering, while the halt stops it answering and leaves the mode as
 it was. The outage fallback also keeps running unless the mode is observe, since
 it calls no model. `DELETE /halt` lifts the halt. Both are in the audit log,
-with who did it.
+with who did it, and so is each run the `brake` ended (event `ended`, action
+`halt` or `spend`, with the run's actor).
 
 ### The goal
 

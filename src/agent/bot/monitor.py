@@ -84,7 +84,7 @@ def _alert(target: str, kind: str, down: bool, text: str, title: str) -> list[tu
     if channel:
         outbox.put(channel, text, title=title, severity="critical" if down else "info")
     if not down:  # after the alert: a trace that fails must not hold it back
-        traces.incident_outcome(target, f"recovered: the {kind} `{target}` is up again")
+        traces.incident_outcome(target, f"recovered: the {kind} `{target}` is up again", recovered=True)
     return [(target, text)] if down else []
 
 
