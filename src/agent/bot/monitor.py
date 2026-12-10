@@ -8,6 +8,7 @@ import httpx2 as httpx
 from discord.ext import tasks
 
 from agent.alerting import discord as discord_alert
+from agent.bot.utils import ask
 from agent.config.settings import settings
 from agent.tools import docker, loki, nodes, prometheus, security
 from agent.watchlist.repository import list_watched_containers, record_event
@@ -303,8 +304,8 @@ async def _poll_log_rules(bot) -> None:
 def _spawn_incident(bot, name: str, promql: str) -> None:
     """Run the investigation off the poll loop.
 
-    Investigating takes up to a minute, and the loop must not miss a container
-    going down while it waits for the model to describe a different problem.
+    An investigation takes as long as the agent's run, and the loop must not miss a
+    container going down while it waits for the model to describe a different problem.
     """
     if not settings.discord_incident_channel_id:
         return
@@ -319,16 +320,18 @@ def _spawn_incident(bot, name: str, promql: str) -> None:
 
 
 async def _open_incident(bot, name: str, promql: str) -> None:
-    """Post an agent investigation of a firing rule to the incident channel."""
+    """Post an agent investigation of a firing rule to the incident channel.
+
+    Each rule keeps one thread, ``incident:{name}``, so the next firing continues what the agent found last time.
+    """
     channel_id = settings.discord_incident_channel_id
     if not channel_id:
         return
-    from agent.workflows import investigate as investigator
-
     try:
-        body = await investigator.investigate(
+        body = await ask(
             f"The alert rule `{name}` ({promql}) is firing. Check the affected "
-            "services' logs and metrics and give a short likely cause and next steps."
+            "services' logs and metrics and give a short likely cause and next steps.",
+            thread_id=f"incident:{name}",
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("incident investigation failed for %s: %s", name, exc)

@@ -140,7 +140,7 @@ kept in `data/fallback.json`, beside the database.
 |---|---|---|
 | `REPORT_HOUR_UTC` | `5` | Hour (UTC) the daily digest posts. `5` is 08:00 in EAT (UTC+3). |
 | `WEEKLY_REPORT_WEEKDAY` | `0` (Monday) | Weekday the weekly digest also posts. |
-| `DIGEST_LOOKBACK_DAYS` | `7` | Window the weekly digest summarizes. |
+| `DIGEST_LOOKBACK_DAYS` | `7` | Window the weekly digest covers, and the window of the downtime figure on the goal thread. |
 | `STATUS_INTERVAL_HOURS` | `2` | How often the status snapshot posts. Floored at 1h. |
 
 The digest hour is expressed in UTC, not local time, so a deployment in another
@@ -152,8 +152,8 @@ daily one, both at the same hour.
 | Variable | Default | Purpose |
 |---|---|---|
 | `API_HOST` | `127.0.0.1` | Interface `power-aiops api` binds. Without `API_KEY` it refuses to start on anything but loopback. |
-| `API_PORT` | `8000` | Port `power-aiops api` binds. |
-| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. |
+| `API_PORT` | `8000` | Port `power-aiops api` binds, and the port the bot calls on `127.0.0.1`. |
+| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. The bot sends it on every call. |
 
 ## The web app
 
@@ -174,7 +174,7 @@ into the container as `/app/data`).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. |
+| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. The checkpoints (`memory.db`) and the goal file (`goals/lab.md`) sit in the same folder. |
 
 Conversation checkpoints live in `memory.db` beside it, derived rather than
 configured separately, and opened only by `agent/memory.py`.

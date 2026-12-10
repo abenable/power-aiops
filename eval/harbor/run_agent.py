@@ -17,10 +17,13 @@ OUT = Path(os.environ.get("AGENT_OUT", "/logs/agent/power-aiops"))
 async def main() -> None:
     question = sys.stdin.read().strip()
     thread = os.environ.get("AGENT_THREAD", "harbor")
-    if timeout := os.environ.get("AGENT_TIMEOUT"):
-        workflow._INVESTIGATION_TIMEOUT = float(timeout)
+    # The deployed agent has no wall-clock cap; AGENT_TIMEOUT sets one for an ablation.
+    timeout = float(os.environ["AGENT_TIMEOUT"]) if os.environ.get("AGENT_TIMEOUT") else None
     try:
-        answer = await workflow.investigate(question, thread_id=thread)
+        try:
+            answer = await asyncio.wait_for(workflow.investigate(question, thread_id=thread), timeout)
+        except TimeoutError:
+            answer = f"Investigation timed out after {timeout:.0f}s."
         state = await (await get_agent()).aget_state(thread_config(thread))
         messages = messages_to_dict(state.values.get("messages", []))
         audit = policy.audit_log(thread)

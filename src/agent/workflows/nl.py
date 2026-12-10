@@ -1,12 +1,11 @@
-"""Natural-language questions: DMs and @mentions, routed through the same investigation loop as ``/investigate``."""
+"""Natural-language questions: DMs and @mentions, put to the agent through the API, like ``/investigate``."""
 
 import logging
 import re
 
 import discord
 
-from agent.bot.utils import split_discord_text
-from agent.workflows import investigate as investigator
+from agent.bot.utils import ask, split_discord_text
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +34,7 @@ async def handle_message(bot: discord.Client, message: discord.Message) -> None:
     )
     try:
         async with message.channel.typing():
-            answer = await investigator.investigate(question, thread_id=str(message.channel.id))
+            answer = await ask(question, thread_id=str(message.channel.id))
     except Exception as exc:
         logger.exception("natural-language handling failed")
         await message.reply(f"Something went wrong answering that: {exc}")

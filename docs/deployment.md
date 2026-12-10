@@ -141,10 +141,11 @@ curl -s "$PROMETHEUS_URL/-/healthy"      # metrics server, wherever it runs
 curl -s "$LOKI_URL/ready"                # log server
 ```
 
-In Discord, `/status` is the end-to-end check. It lists containers over the
-Docker socket, shows the configured endpoints, and summarizes both through the
-LLM, so one command exercises Docker access and the model together. Note that
-it reports the endpoints the monitor polls without probing them itself.
+In Discord, `/status` checks Docker access: it lists containers over the Docker
+socket and shows the configured endpoints, with no model call. It reports the
+endpoints the monitor polls without probing them itself. A mention or
+`/investigate` is the end-to-end check, since it goes from the bot through the
+API to the model.
 
 ## Upgrading
 

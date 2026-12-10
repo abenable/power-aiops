@@ -41,8 +41,10 @@ python eval/analyze.py jobs/marconi-llm
 The unit under test is the agent as deployed: `investigate()` in
 `src/agent/workflows/investigate.py`, which runs the one `create_agent`
 instance with its real system prompt, tool set, middleware (20 tool calls,
-retries, summarisation), SQLite memory, and the 60 s run ceiling. Nothing is
-mocked.
+retries, summarisation) and SQLite memory, submitted through the run
+supervisor (`src/agent/runtime.py`). Nothing is mocked. The deployed agent has
+no wall-clock ceiling: the tool cap and the 30 s timeout on each model call
+bound a run. Runs before the persistent runtime work had a 60 s ceiling.
 
 | Independent variable | How it is varied |
 |---|---|
@@ -264,7 +266,9 @@ named volume after every trial.
   are forwarded from the shell that runs `harbor run` (or `--ae KEY=value`), so
   credentials never enter the task files.
 - `--ak max_tool_steps=N` sets `MAX_TOOL_STEPS`; `--ak investigation_timeout=N`
-  replaces the 60 s ceiling for that run only.
+  puts a ceiling of N seconds on that run only (`run_agent.py` wraps
+  `investigate()` in `asyncio.wait_for`), and a run that hits it answers
+  `Investigation timed out after Ns.`
 - Memory lives in `/tmp/power-aiops/memory.db` with a fixed thread id, so step 2 of
   a multi-step task continues step 1's conversation.
 
@@ -522,12 +526,14 @@ PYTHONPATH=. harbor run -p eval/tasks -a eval.harbor.power_aiops_agent:AIOpsAgen
   -m openai/marconi-llm --ak max_tool_steps=10 -k 3 -n 3 --job-name marconi-llm-budget10
 ```
 
-**The 60 s ceiling will show up.** In a hand run against the lab,
+**A ceiling will show up.** The deployed agent had a 60 s ceiling when this
+was written; it has none now, so set `investigation_timeout` to reproduce it.
+In a hand run against the lab,
 `gemma-4-31b-it` found `Exited (137)` and the leaking cache in its first two
 calls, then kept confirming through Prometheus and hit 60 s; with a 180 s
 ceiling it answered correctly after 9 calls. Expect many `errored = 1` trials
-at the production ceiling for thinking models. That is a real finding about
-the deployed agent, which is why ablation 3 exists.
+at a 60 s ceiling for thinking models, which is why ablation 3 exists. Without
+a ceiling the primary run measures what the tool cap allows.
 
 **Image pulls.** Every `dind` starts empty and pulls the lab images (about
 600 MB) from Docker Hub. 117 trials would exceed Docker Hub's anonymous pull

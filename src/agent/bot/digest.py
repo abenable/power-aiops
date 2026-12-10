@@ -7,7 +7,7 @@ from discord.ext import tasks
 
 from agent.alerting import discord as discord_alert
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
-from agent.bot.summarize import clean
+from agent.bot.utils import ask
 from agent.config.settings import settings
 from agent.tools import docker
 from agent.watchlist.repository import events_since, list_watched_containers
@@ -85,16 +85,6 @@ def _transitions(events: list[dict]) -> list[str]:
     ]
 
 
-async def _with_summary(body: str) -> str:
-    summary = await clean(
-        body,
-        service="today's infrastructure",
-        action="write a 2-3 sentence natural-language summary of this report, "
-        "highlighting anything noteworthy",
-    )
-    return f"**Summary**\n{summary}\n\n**Details**\n{body}"
-
-
 async def build_daily(now: datetime | None = None) -> str:
     """The last 24 hours: current state plus every transition since."""
     now = now or datetime.now(UTC)
@@ -102,7 +92,7 @@ async def build_daily(now: datetime | None = None) -> str:
     events = events_since(cutoff)
     lines = [*await _snapshot(), "", f"**Since {cutoff:%Y-%m-%d %H:%M} UTC**"]
     lines.extend(_transitions(events) or ["- no changes"])
-    return await _with_summary("\n".join(lines))
+    return "\n".join(lines)
 
 
 async def build_weekly(now: datetime | None = None) -> str:
@@ -119,27 +109,32 @@ async def build_weekly(now: datetime | None = None) -> str:
             )
     else:
         lines.append("- no transitions recorded")
+    return "\n".join(lines)
 
+
+async def _explain(now: datetime) -> str:
+    """The agent's take on whatever flapped, as a ``**Why**`` section; empty when nothing did.
+
+    Only the posted weekly report asks, on the thread ``digest:weekly``, so the next week's
+    run sees what it found before. Rendering a digest on request stays model-free.
+    """
+    days = settings.digest_lookback_days
+    stats = _downtime(events_since(now - timedelta(days=days)))
     flapping = sorted(t for t, s in stats.items() if s["outages"] >= _FLAP_THRESHOLD)
-    if flapping:
-        lines.extend(["", "**Why**", await _explain(flapping, days)])
-    return await _with_summary("\n".join(lines))
-
-
-async def _explain(flapping: list[str], days: int) -> str:
-    """Let the agent investigate whatever flapped; a template cannot read logs."""
-    from agent.workflows import investigate as investigator
-
+    if not flapping:
+        return ""
     names = ", ".join(f"`{t}`" for t in flapping)
     try:
-        return await investigator.investigate(
+        why = await ask(
             f"These targets went down repeatedly in the last {days} days: {names}. "
             "Check their logs and metrics and give one short paragraph on the likely "
-            "cause and what an operator should do."
+            "cause and what an operator should do.",
+            thread_id="digest:weekly",
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("weekly narrative failed: %s", exc)
-        return f"(could not investigate {names}: {exc})"
+        why = f"(could not investigate {names}: {exc})"
+    return f"\n\n**Why**\n{why}"
 
 
 async def post(bot, kind: str = "daily", now: datetime | None = None) -> None:
@@ -150,7 +145,7 @@ async def post(bot, kind: str = "daily", now: datetime | None = None) -> None:
         return
     now = now or datetime.now(UTC)
     if kind == "weekly":
-        body = await build_weekly(now)
+        body = await build_weekly(now) + await _explain(now)
         title = f"Weekly report — week ending {now:%Y-%m-%d}"
     else:
         body = await build_daily(now)

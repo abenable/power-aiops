@@ -1,6 +1,29 @@
-"""Discord-specific helpers."""
+"""Discord-specific helpers, and the bot's calls to the API, where the agent runs."""
 
+import httpx2 as httpx
+
+from agent.config.settings import settings
 from agent.tools.docker import container_name
+
+
+async def api_request(method: str, path: str, *, timeout=10, by: str | None = None, **kwargs) -> httpx.Response:
+    """Call the API on this host; an error status raises. ``by`` is the audit log's who."""
+    headers = {"X-Operator": by} if by else {}
+    if settings.api_key:
+        headers["X-API-Key"] = settings.api_key
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        r = await client.request(method, f"http://127.0.0.1:{settings.api_port}{path}", headers=headers, **kwargs)
+    r.raise_for_status()
+    return r
+
+
+async def ask(question: str, thread_id: str | None = None) -> str:
+    """Put a question to the agent through the API and wait for the answer, however long the run takes."""
+    r = await api_request(
+        "POST", "/investigate", json={"question": question, "thread_id": thread_id},
+        timeout=httpx.Timeout(10, read=None),
+    )
+    return r.json()["answer"]
 
 
 def format_container_list(items: list[dict]) -> str:

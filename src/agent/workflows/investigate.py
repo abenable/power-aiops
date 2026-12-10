@@ -11,12 +11,11 @@ from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
+from agent.runtime import supervisor
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS
 
 logger = logging.getLogger(__name__)
-
-_INVESTIGATION_TIMEOUT = 60.0
 
 _DENIED = (
     "The person reviewing tool calls denied this one, so it did not run. It is not an error "
@@ -48,24 +47,17 @@ def _key(message) -> tuple | None:
 
 
 async def investigate(question: str, thread_id: str | None = None) -> str:
-    """Answer a free-form ops question."""
+    """Answer a free-form ops question: one run through the supervisor, waited for.
+
+    No wall-clock cap: each model call has its own timeout and the tool cap ends the run.
+    """
     started = time.monotonic()
     logger.info("investigating [thread=%s]: %s", thread_id or "-", question[:200])
     config = thread_config(thread_id)
     try:
-        agent = await get_agent()
-        final = await asyncio.wait_for(
-            agent.ainvoke({"messages": [HumanMessage(content=question)]}, config),
-            timeout=_INVESTIGATION_TIMEOUT,
-        )
-        waiting = _awaiting(await agent.aget_state(config))
-    except TimeoutError:
-        logger.warning(
-            "investigation timed out after %.0fs [thread=%s]",
-            _INVESTIGATION_TIMEOUT,
-            thread_id or "-",
-        )
-        return f"Investigation timed out after {_INVESTIGATION_TIMEOUT:.0f}s."
+        await supervisor.submit({"messages": [HumanMessage(content=question)]}, config)
+        state = await (await get_agent()).aget_state(config)
+        waiting = _awaiting(state)
     except Exception as exc:
         logger.exception("investigation failed")
         return f"Investigation failed: {exc}"
@@ -76,12 +68,13 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
             f"Waiting for the operator's approval: {held}. Approve or reject it in the web chat, "
             f"conversation `{config['configurable']['thread_id']}`."
         )
-    answer = _text(final["messages"][-1].content)
+    messages = state.values["messages"]
+    answer = _text(messages[-1].content)
     logger.info(
         "investigation done in %.1fs [thread=%s] tools=%s answer=%d chars",
         time.monotonic() - started,
         thread_id or "-",
-        _tools_used(final["messages"]),
+        _tools_used(messages),
         len(answer),
     )
     if not answer:
@@ -135,12 +128,11 @@ async def stream_investigation(
     config = thread_config(thread_id)
     thread = config["configurable"]["thread_id"]
     logger.info("streaming investigation [thread=%s]: %s", thread, (question or "resuming")[:200])
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _INVESTIGATION_TIMEOUT
     wrote_text = paused = False
-    stream = None
+    run = None
     try:
-        agent = await get_agent(tools, approval=approval)
+        # Reading state does not depend on the tool set, so the cached agent serves.
+        agent = await get_agent()
         state = await agent.aget_state(config)
         waiting = _awaiting(state)
         if decisions is not None and not waiting:
@@ -158,12 +150,10 @@ async def stream_investigation(
         )
         seen = {_key(m) for m in state.values.get("messages", [])} - {None}
         streamed: set[str] = set()
-        stream = agent.astream(payload, config, stream_mode=["messages", "updates"])
-        while True:
-            try:
-                mode, data = await asyncio.wait_for(anext(stream), deadline - loop.time())
-            except StopAsyncIteration:
-                break
+        queue: asyncio.Queue = asyncio.Queue()
+        run = supervisor.submit(payload, config, tools=tools, approval=approval, events=queue.put_nowait)
+        while (item := await queue.get()) is not None:
+            mode, data = item
             if mode == "messages":
                 chunk, meta = data
                 if (
@@ -203,6 +193,7 @@ async def stream_investigation(
                                 "name": call["name"],
                                 "args": call["args"],
                             }
+        await run  # raises what the run raised
         if paused:
             waiting = _awaiting(await agent.aget_state(config))
             yield "approval_required", {"tool_calls": [_held(c) for c in waiting]}
@@ -210,15 +201,11 @@ async def stream_investigation(
             yield "error", {"message": "The model returned an empty answer."}
     except _Refused as exc:
         yield "error", {"message": str(exc)}
-    except TimeoutError:
-        logger.warning(
-            "investigation timed out after %.0fs [thread=%s]", _INVESTIGATION_TIMEOUT, thread
-        )
-        yield "error", {"message": f"Investigation timed out after {_INVESTIGATION_TIMEOUT:.0f}s."}
     except Exception as exc:
         logger.exception("investigation failed")
         yield "error", {"message": f"Investigation failed: {exc}"}
     finally:
-        if stream is not None:
-            await stream.aclose()
+        # A client that leaves ends its run; the next message continues the thread.
+        if run is not None:
+            run.cancel()
     yield "done", {"thread_id": thread}

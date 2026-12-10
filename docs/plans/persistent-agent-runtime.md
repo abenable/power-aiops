@@ -4,7 +4,7 @@ overview: The API process becomes the only place the agent runs. Discord and the
 todos:
   - id: runtime
     content: Make the API process the only caller of get_agent(). Add a run supervisor that accepts thread and run submits, resumes a crashed checkpoint, and leaves an approval interrupt parked. Drop the 60-second cap in investigate(). Remove clean() so every model call goes through that graph. Store the lab goal and attach watched-service downtime from the events table to the goal thread.
-    status: pending
+    status: completed
   - id: kill-switch
     content: Add a persisted halt that cancels in-flight runs and refuses queued runs, checked again before each model call. Cap model calls per hour in the same middleware stack, counted from a model_calls table the hook writes. Schedules and delegate check the same flag when they land. Transition alerts still post while halted. Leave observe mode as the brake on actions.
     status: pending
