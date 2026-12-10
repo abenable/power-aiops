@@ -15,6 +15,7 @@ from agent import outbox
 from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
+from agent.memory import THREAD_ID_MAX
 from agent.normalize import AmbiguousName
 from agent.policy import MODES, audit_log, halted, load_policy, set_halt, set_mode
 from agent.runtime import Busy, Halted, supervisor
@@ -85,7 +86,7 @@ Surface = Literal["discord-dm", "discord-channel", "web", "api"]
 
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
-    thread_id: str | None = Field(default=None, max_length=100)
+    thread_id: str | None = Field(default=None, max_length=THREAD_ID_MAX)
     # False: queue the run and return; its reply goes to the Discord channel the thread belongs to.
     wait: bool = True
     # Stop the run already on the thread; this question goes next. Otherwise it waits its turn.
@@ -106,7 +107,7 @@ class StreamRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question: str | None = Field(default=None, min_length=1, max_length=2000)
-    thread_id: str | None = Field(default=None, max_length=100)
+    thread_id: str | None = Field(default=None, max_length=THREAD_ID_MAX)
     decisions: dict[str, bool] | None = None
     report: str | None = Field(default=None, min_length=1, max_length=200)
     interrupt: bool = False
@@ -250,7 +251,8 @@ async def run_investigation(body: Question) -> Answer | Submitted:
     """Put a free-form ops question to the agent, and wait for the answer.
 
     With ``wait: false`` the run is queued and this returns at once: 409 while halted, 429 when
-    the thread already has too many waiting. The reply goes to the thread's Discord channel.
+    the thread already has too many waiting or has reached ``MAX_RUNS_PER_THREAD_PER_HOUR``. The
+    reply goes to the thread's Discord channel.
     """
     who = {"actor": body.actor, "surface": body.surface}
     if body.wait:
@@ -422,7 +424,8 @@ async def thread(thread_id: str, include_dm: bool = IncludeDM) -> dict:
         "thread_id": thread_id,
         "messages": messages,
         "awaiting_approval": await awaiting_approval(thread_id),
-        "running": supervisor.busy(thread_id),
+        # In flight, not only waiting: a queued run's question is not in the transcript yet (the web trims after it).
+        "running": thread_id in supervisor.active,
     }
 
 
@@ -431,18 +434,17 @@ async def thread_stream(thread_id: str, after: int | None = Query(None, ge=0), i
     """Replay the thread's stream events after ``after`` (each frame's ``id``), then follow new ones until
     no run is in flight or waiting on the thread. The events are those of ``/investigate/stream``.
 
-    Without ``after`` it starts at the run in flight, or answers 204 when there is none.
+    Without ``after`` it follows the run in flight from its start until it ends, or answers 204 when there is none.
     A Discord DM is a 404 without ``include_dm``, as for the transcript.
     """
     if not include_dm and admin_only([thread_id]):
         raise HTTPException(status_code=404, detail=f"no conversation '{thread_id}'")
-    if after is None:
-        if not supervisor.busy(thread_id):
-            return Response(status_code=204)
-        after = supervisor.last_done(thread_id)
+    followed = supervisor.tail(thread_id, after) if after is not None else supervisor.follow(thread_id)
+    if followed is None:
+        return Response(status_code=204)
 
     async def events():
-        async for row_id, event, data in supervisor.tail(thread_id, after):
+        async for row_id, event, data in followed:
             yield f"id: {row_id}\nevent: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
     return StreamingResponse(

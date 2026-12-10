@@ -213,7 +213,7 @@ TanStack Start with file-based routes in `web/src/routes/`:
   chat renders with AI Elements (message, tool, confirmation, shimmer,
   prompt input) on shadcn/ui. The run belongs to the thread, not the request:
   when the browser goes away the response ends and the run goes on. A chat page
-  that opens while its thread has a run going shows the transcript up to that
+  that opens while its thread has a run in flight shows the transcript up to that
   run's question and rejoins it through `GET /api/chat/{thread}/stream`
   (`useChat`'s `resume`), which relays the API's
   `GET /threads/{thread}/stream`. Stop calls `DELETE /threads/{thread}/run`
