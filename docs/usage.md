@@ -19,7 +19,9 @@ An empty mention gets a prompt rather than an investigation. If the question
 cannot be queued (the agent is halted, the API is down, five questions are
 already waiting in that channel, or the channel has had
 `MAX_RUNS_PER_THREAD_PER_HOUR` runs in the last hour, 20 by default), the bot
-replies with the reason.
+replies with the reason. If an admin halts the agent while your question is
+running or waiting, the bot posts the halt sentence in the channel once, so you
+are not left waiting for an answer.
 
 A shared channel is not one person, so there the agent only looks: it has no
 tool that acts on a container and no network tool, whatever the mode. A
@@ -34,7 +36,7 @@ app's History for admins only.
 
 | Command | What it does |
 |---|---|
-| `/investigate <question>` | Free-form investigation, same as mentioning it. Keyed to the channel, so it joins the conversation. |
+| `/investigate <question>` | Free-form investigation, same as mentioning it. Keyed to the channel, so it joins the conversation. Discord takes a command's reply for 15 minutes only; an answer that takes longer is posted in the channel instead, with a mention of you. The same goes for `/report`. |
 | `/status` | The in-scope containers and the monitored endpoints, from the API's `GET /status`, with unreachable endpoints marked. No model call. |
 | `/report <service>` | Structured incident report for one service: summary, what happened, evidence, likely cause, next steps. It runs on the service's own thread (`report:<service>`), so it does not join the channel conversation, and the next report on that service sees this one. |
 | `/digest [daily\|weekly] [post_to_reports]` | Render the scheduled report's lists now, with no model call. Previews in place by default; `post_to_reports:true` sends the lists to the reports channel. The scheduled report adds the agent's summary, and for the weekly, why anything flapped. |

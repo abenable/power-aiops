@@ -138,7 +138,7 @@ def test_api_key_gates_every_route_except_health(monkeypatch, client):
         ("post", "/watchlist"), ("delete", "/watchlist/loki"),
         ("get", "/threads"), ("get", "/threads/any"), ("get", "/tools"),
         ("get", "/policy"), ("put", "/policy/mode"), ("get", "/audit"),
-        ("get", "/outbox"), ("post", "/outbox/1/delivered"),
+        ("get", "/outbox"), ("post", "/outbox"), ("post", "/outbox/1/delivered"),
     ]
     for method, path in guarded:
         kwargs = {"json": {}} if method in ("post", "put") else {}

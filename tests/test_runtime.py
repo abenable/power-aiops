@@ -168,6 +168,7 @@ def test_a_halt_cancels_the_runs_in_flight_and_refuses_new_ones_until_lifted(mon
         assert await asked == policy.HALTED
         assert await streamed == ("error", {"message": policy.HALTED})
         assert await investigate.investigate("status now?", "t") == policy.HALTED
+        assert _posted() == []  # none of these was a Discord message's run
         # A restart stays halted: the flag is in agent.db, not on this supervisor.
         with pytest.raises(runtime.Halted):
             runtime.Supervisor().submit(_ask("status?"), thread_config("t"))
@@ -332,6 +333,21 @@ def test_schedule_run_moves_and_deletes_only_this_conversations_rows():
     assert [r["id"] for r in schedule.due(later)] == [2]
     assert call("web-1", schedule_id=1, delete=True) == "Deleted schedule #1."
     assert [r["id"] for r in schedule.due(later + timedelta(days=1))] == [2]
+
+
+def test_one_conversation_holds_at_most_the_set_number_of_follow_ups(monkeypatch):
+    def call(thread, **args):
+        return asyncio.run(schedule.schedule_run.ainvoke(args, config={"configurable": {"thread_id": thread}}))
+
+    monkeypatch.setattr(schedule.settings, "max_follow_ups_per_thread", 2)
+    assert call("4242", message="check loki", in_minutes=10).startswith("Schedule #1:")
+    assert call("4242", message="check grafana", in_minutes=20).startswith("Schedule #2:")
+    full = call("4242", message="check prometheus", in_minutes=30)
+    assert full.startswith("This conversation already has 2 follow-up(s) waiting") and "#1 at" in full and ": check grafana" in full
+    assert call("other", message="check prometheus", in_minutes=30).startswith("Schedule #3:")  # another thread's own
+    assert call("4242", schedule_id=1, in_minutes=40).startswith("Schedule #1:")  # moving one is not a new one
+    assert call("4242", schedule_id=1, delete=True) == "Deleted schedule #1."
+    assert call("4242", message="check prometheus", in_minutes=30).startswith("Schedule #4:")
 
 
 def test_while_halted_the_tick_posts_alerts_and_status_and_starts_no_run(monkeypatch, channels):
