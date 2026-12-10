@@ -34,6 +34,7 @@ def plain_settings(monkeypatch):
     for name, value in {
         "node_ssh_key": "",
         "known_key_fingerprints": OPERATOR_FP,
+        "agent_source_addresses": "127.0.0.1 192.168.88.10 192.168.88.20",
         "expected_containers": "",
         "loki_url": "http://loki:3100",
         "loki_max_limit": 500,
@@ -207,10 +208,15 @@ def _fake_loki(monkeypatch, payload, own_logins=0):
 
 def test_ssh_logins_counts_the_agent_flags_strange_keys_and_hides_injected_names(monkeypatch, tmp_path):
     monkeypatch.setattr(security, "agent_fingerprint", lambda: AGENT_FP)
-    queries = _fake_loki(monkeypatch, _streams(("pi1", SSHD_LINES[1:])), own_logins=57)
+    stolen = f"Accepted publickey for admin from 10.9.9.9 port 777 ssh2: ED25519 {AGENT_FP}"
+    queries = _fake_loki(monkeypatch, _streams(("pi1", [*SSHD_LINES, stolen])), own_logins=57)
     out = asyncio.run(security.ssh_logins.ainvoke({"node": "pi1", "minutes": 30}))
-    assert f'!= "{AGENT_FP}"' in queries[0] and 'node="pi1"' in queries[0]
-    assert f"The agent's own key ({AGENT_FP}): 57 logins" in out
+    own = re.compile(security.own_logins(AGENT_FP))
+    assert f"!~ `{own.pattern}`" in queries[0] and 'node="pi1"' in queries[0]
+    assert own.search(SSHD_LINES[0]) and not own.search(stolen)
+    assert "from the agent's addresses (127.0.0.1, 192.168.88.10, 192.168.88.20): 57 logins" in out
+    assert "192.168.88.10" not in out.split("not listed.")[1]  # the agent's own login is counted, not listed
+    assert "admin from 10.9.9.9 by publickey ED25519" in out and "[THE AGENT'S KEY FROM ANOTHER ADDRESS]" in out
     assert "192.168.88.5 by publickey ED25519" in out and "[UNKNOWN KEY]" in out
     assert "192.168.88.6 by password" in out and "[LOGIN WITHOUT A KEY]" in out
     assert "203.0.113.9: 3 connections" in out and "10.0.0.9: 1 connections" in out
@@ -240,7 +246,7 @@ def test_the_agents_fingerprint_is_read_from_its_private_key(tmp_path, monkeypat
     assert security.agent_fingerprint() == expected
     (tmp_path / "id_ed25519.pub").unlink()  # data/ssh on ctl holds only the private key
     assert security.agent_fingerprint() == expected
-    assert security.known_fingerprints() == {expected, OPERATOR_FP}
+    assert security.known_fingerprints() == {OPERATOR_FP}
 
 
 # --- privilege events ---
@@ -348,10 +354,13 @@ def test_unexpected_containers_refuses_an_unknown_node(monkeypatch):
 
 # --- the LogQL alert rules ---
 
-def test_the_rules_leave_out_known_keys():
+def test_the_rules_leave_out_known_keys(monkeypatch):
     rules = security.log_rules()
     assert set(rules) == {"ssh_failed_logins_burst", "ssh_login_unknown_key", "user_or_admin_group_change"}
     assert rules["ssh_login_unknown_key"].endswith(f'|~ `^Accepted ` != "{OPERATOR_FP}"')
+    monkeypatch.setattr(security, "agent_fingerprint", lambda: AGENT_FP)
+    # the agent's key is left out only from the agent's own addresses
+    assert security.log_rules()["ssh_login_unknown_key"].endswith(f" !~ `{security.own_logins(AGENT_FP)}`")
     assert rules["ssh_failed_logins_burst"].startswith("count by (node, addr) (") and rules["ssh_failed_logins_burst"].endswith("> 20")
 
 

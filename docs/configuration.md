@@ -58,6 +58,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `NODE_SSH_KEY` | blank | Private key for those SSH connections. `known_hosts` is kept beside it, and new hosts are accepted on first contact. Blank uses ssh's own defaults (`~/.ssh`). Its fingerprint is read from it (or from the `.pub` beside it) so that `ssh_logins` counts the agent's own logins instead of listing them. |
 | `EXPECTED_CONTAINERS` | blank | Containers each node should run, for `unexpected_containers`: `node=name,name` groups separated by `;`, with `*` for every node and shell-style patterns allowed. For the testbed: `*=node-exporter,cadvisor,alloy;ctl=prometheus,loki,grafana,bot,api,web`. Blank lists every container as not expected. |
 | `KNOWN_KEY_FINGERPRINTS` | blank | `SHA256:...` fingerprints of the operators' SSH keys (`ssh-keygen -lf key.pub`), any separator. A login by any other key, except the agent's, is flagged by `ssh_logins` and fires the `ssh_login_unknown_key` rule. |
+| `AGENT_SOURCE_ADDRESSES` | `127.0.0.1 192.168.88.10 192.168.88.20` | Where the agent's own SSH logins come from: `ctl` over loopback, cable and wifi. A login with the agent's key (`NODE_SSH_KEY`) from these addresses is counted, not listed; from any other address it is listed, flagged, and fires `ssh_login_unknown_key`, since someone else has a copy of the key. |
 
 ## Monitoring
 

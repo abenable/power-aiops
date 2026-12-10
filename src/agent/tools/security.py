@@ -10,6 +10,7 @@ import asyncio
 import base64
 import fnmatch
 import hashlib
+import ipaddress
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -128,8 +129,30 @@ def agent_fingerprint() -> str | None:
 
 
 def known_fingerprints() -> set[str]:
-    """The agent's key and KNOWN_KEY_FINGERPRINTS (any separator; anything not shaped like a fingerprint is ignored)."""
-    return set(_FINGERPRINT.findall(settings.known_key_fingerprints)) | ({agent_fingerprint()} - {None})
+    """The operators' keys, KNOWN_KEY_FINGERPRINTS (any separator; anything not shaped like a fingerprint is ignored)."""
+    return set(_FINGERPRINT.findall(settings.known_key_fingerprints))
+
+
+def agent_addresses() -> set[str]:
+    """AGENT_SOURCE_ADDRESSES: where the agent's own logins come from. Anything that is not an IP address is ignored."""
+    out = set()
+    for word in re.split(r"[\s,]+", settings.agent_source_addresses.strip()):
+        try:
+            out.add(str(ipaddress.ip_address(word)))
+        except ValueError:
+            continue
+    return out
+
+
+def own_logins(own: str | None) -> str | None:
+    """A regex for sshd's line when the agent's key logs in from one of the agent's addresses; None if neither is known.
+
+    The key from any other address is not the agent's login: someone has a copy of it.
+    """
+    addresses = "|".join(sorted(re.escape(a) for a in agent_addresses()))
+    if not (own and addresses):
+        return None
+    return rf"^Accepted publickey for \S+ from ({addresses}) port [0-9]+ ssh2: [A-Z0-9-]+ {re.escape(own)}$"
 
 
 def _journal(node: str = "", *matchers: str) -> str:
@@ -140,6 +163,8 @@ def log_rules() -> dict[str, str]:
     """The security alert rules, ``name -> LogQL``. Each fires when its query returns anything over the last 5 minutes."""
     sshd = _journal("", SSHD)
     known = "".join(f' != "{fp}"' for fp in sorted(known_fingerprints()))
+    if own := own_logins(agent_fingerprint()):
+        known += f" !~ `{own}`"
     # Connections, not lines: each attempt logs two or three lines, all with the same source port.
     per_connection = r"| regexp `^.* (?P<addr>[0-9A-Fa-f.:]+) port (?P<port>[0-9]+)( ssh2.*| \[preauth\])?$`"
     return {
@@ -181,19 +206,20 @@ def _where(node: str, minutes: int) -> str:
 
 @tool
 async def ssh_logins(node: str = "", minutes: int = 60) -> str:
-    """SSH logins on one node (a name from list_nodes), or on every node if `node` is empty, over the last `minutes`: accepted logins by user, source address and key fingerprint, flagging keys that are not known and logins without a key; failed logins grouped by source address. The agent's own logins are counted, not listed. Usernames sshd calls invalid come back as unknown#<hash>, never as written."""
+    """SSH logins on one node (a name from list_nodes), or on every node if `node` is empty, over the last `minutes`: accepted logins by user, source address and key fingerprint, flagging keys that are not known and logins without a key; failed logins grouped by source address. The agent's own logins from its own addresses are counted, not listed; its key from any other address is flagged. Usernames sshd calls invalid come back as unknown#<hash>, never as written."""
     if error := _bad_node(node):
         return error
     minutes, limit = _minutes(minutes), settings.loki_max_limit
-    own, known = agent_fingerprint(), known_fingerprints()
+    own, known, here = agent_fingerprint(), known_fingerprints(), agent_addresses()
+    own_re = own_logins(own)
     sshd = _journal(node, SSHD)
-    payload = await loki.query_range(f"{sshd} {SSH_LINES}" + (f' != "{own}"' if own else ""), minutes, limit)
+    payload = await loki.query_range(f"{sshd} {SSH_LINES}" + (f" !~ `{own_re}`" if own_re else ""), minutes, limit)
     accepted: dict[tuple, list] = {}
     failed: dict[tuple, dict] = {}
     read = 0
     for where, ts, line in _lines(payload):
         read += 1
-        if (e := parse_sshd(line)) is None:
+        if (e := parse_sshd(line)) is None or (e["fp"] == own and e["addr"] in here):  # counted below instead
             continue
         if e["accepted"]:
             seen = accepted.setdefault((where, e["user"], e["addr"], e["method"], e["key"], e["fp"]), [0, ts])
@@ -205,13 +231,19 @@ async def ssh_logins(node: str = "", minutes: int = 60) -> str:
             seen["last"] = max(seen["last"], ts)
 
     out = [f"SSH logins {_where(node, minutes)}:"]
-    if own:
-        counted = await loki.instant(f'sum(count_over_time({sshd} |~ "^Accepted " |= "{own}" [{minutes}m]))')
+    if own_re:
+        counted = await loki.instant(f"sum(count_over_time({sshd} |~ `{own_re}` [{minutes}m]))")
         result = (counted.get("data") or {}).get("result") or []
-        out.append(f"The agent's own key ({own}): {int(float(result[0]['value'][1])) if result else 0} logins, not listed.")
+        total = int(float(result[0]["value"][1])) if result else 0
+        out.append(f"The agent's key ({own}) from the agent's addresses ({', '.join(sorted(here))}): {total} logins, not listed.")
     out.append("Accepted:" if accepted else "Accepted: none besides the agent's.")
     for (where, user, addr, method, key, fp), (count, last) in sorted(accepted.items(), key=lambda kv: kv[1][1], reverse=True):
-        flag = " [LOGIN WITHOUT A KEY]" if method != "publickey" else "" if fp in known else " [UNKNOWN KEY]"
+        if method != "publickey":
+            flag = " [LOGIN WITHOUT A KEY]"
+        elif fp == own:
+            flag = " [THE AGENT'S KEY FROM ANOTHER ADDRESS]"
+        else:
+            flag = "" if fp in known else " [UNKNOWN KEY]"
         out.append(f"- {where}: {user} from {addr} by {method}{' ' + key if key else ''}: {count}, last {_at(last)}{flag}")
     out.append("Failed, by source:" if failed else "Failed: none.")
     for (where, addr), seen in sorted(failed.items(), key=lambda kv: len(kv[1]["ports"]), reverse=True):
