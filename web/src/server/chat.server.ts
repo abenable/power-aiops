@@ -83,6 +83,11 @@ async function runAgent(
   signal: AbortSignal,
 ) {
   await requireApprovalSupport()
+  // A tab opened before the mode was lowered still asks for the acting tools; drop what the API no longer offers.
+  if (body.tools) {
+    const offered = new Set((await agentJson<{ tools: Array<{ name: string }> }>('/tools')).tools.map((t) => t.name))
+    body = { ...body, tools: body.tools.filter((t) => offered.has(t)) }
+  }
   const decided = new Set(Object.keys(body.decisions ?? {}))
   const denied = new Set(Object.entries(body.decisions ?? {}).flatMap(([id, ok]) => (ok ? [] : [id])))
   const response = await agentFetch('/investigate/stream', {
@@ -123,7 +128,8 @@ async function runAgent(
     } else if (event === 'approval_required') {
       close()
       for (const call of data.tool_calls) {
-        writer.write({ type: 'tool-approval-request', approvalId: call.id, toolCallId: call.id })
+        // An action carries the policy's verdict; it rides along as the approval's descriptor.
+        writer.write({ type: 'tool-approval-request', approvalId: call.id, toolCallId: call.id, approvalDescriptor: call.policy })
       }
     } else if (event === 'error') {
       close()

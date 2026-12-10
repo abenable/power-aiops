@@ -10,6 +10,8 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as ActionsRouteImport } from './routes/actions'
+import { Route as ChatRouteImport } from './routes/chat'
 import { Route as ConversationsRouteImport } from './routes/conversations'
 import { Route as NodesRouteImport } from './routes/nodes'
 import { Route as ReportsRouteImport } from './routes/reports'
@@ -20,6 +22,16 @@ import { Route as TranscriptsThreadIdRouteImport } from './routes/transcripts/$t
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ActionsRoute = ActionsRouteImport.update({
+  id: '/actions',
+  path: '/actions',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ChatRoute = ChatRouteImport.update({
+  id: '/chat',
+  path: '/chat',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ConversationsRoute = ConversationsRouteImport.update({
@@ -55,6 +67,8 @@ const TranscriptsThreadIdRoute = TranscriptsThreadIdRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/actions': typeof ActionsRoute
+  '/chat': typeof ChatRoute
   '/conversations': typeof ConversationsRoute
   '/nodes': typeof NodesRoute
   '/reports': typeof ReportsRoute
@@ -64,6 +78,8 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/actions': typeof ActionsRoute
+  '/chat': typeof ChatRoute
   '/conversations': typeof ConversationsRoute
   '/nodes': typeof NodesRoute
   '/reports': typeof ReportsRoute
@@ -74,6 +90,8 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/actions': typeof ActionsRoute
+  '/chat': typeof ChatRoute
   '/conversations': typeof ConversationsRoute
   '/nodes': typeof NodesRoute
   '/reports': typeof ReportsRoute
@@ -85,6 +103,8 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/actions'
+    | '/chat'
     | '/conversations'
     | '/nodes'
     | '/reports'
@@ -94,6 +114,8 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/actions'
+    | '/chat'
     | '/conversations'
     | '/nodes'
     | '/reports'
@@ -103,6 +125,8 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/actions'
+    | '/chat'
     | '/conversations'
     | '/nodes'
     | '/reports'
@@ -113,6 +137,8 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  ActionsRoute: typeof ActionsRoute
+  ChatRoute: typeof ChatRoute
   ConversationsRoute: typeof ConversationsRoute
   NodesRoute: typeof NodesRoute
   ReportsRoute: typeof ReportsRoute
@@ -128,6 +154,20 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/actions': {
+      id: '/actions'
+      path: '/actions'
+      fullPath: '/actions'
+      preLoaderRoute: typeof ActionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/chat': {
+      id: '/chat'
+      path: '/chat'
+      fullPath: '/chat'
+      preLoaderRoute: typeof ChatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/conversations': {
@@ -177,6 +217,8 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  ActionsRoute: ActionsRoute,
+  ChatRoute: ChatRoute,
   ConversationsRoute: ConversationsRoute,
   NodesRoute: NodesRoute,
   ReportsRoute: ReportsRoute,

@@ -4,7 +4,7 @@ import { AppSidebar } from '@/components/app-sidebar'
 import { ErrorState, NotFoundState } from '@/components/states'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { listThreads, sidebarOpen } from '@/server/functions'
+import { getPolicy, listThreads, sidebarOpen } from '@/server/functions'
 import appCss from '../styles/app.css?url'
 
 export const Route = createRootRoute({
@@ -13,7 +13,7 @@ export const Route = createRootRoute({
       { charSet: 'utf-8' },
       { name: 'viewport', content: 'width=device-width, initial-scale=1' },
       { name: 'color-scheme', content: 'dark' },
-      { title: 'power-aiops · Marconi Lab' },
+      { title: 'Power-Aware AIOps Agent · Marconi Lab' },
     ],
     links: [
       { rel: 'stylesheet', href: appCss },
@@ -21,9 +21,11 @@ export const Route = createRootRoute({
     ],
   }),
   // Streamed: the page shell renders first and the sidebar's recent list fills in when it settles.
-  loader: () => ({
+  // The policy is a file read, so it is awaited; null when the API is down or too old to serve it.
+  loader: async () => ({
     sidebarOpen: sidebarOpen(),
     recent: listThreads({ data: { source: 'web', perPage: 20 } }).catch(() => null),
+    policy: await getPolicy().catch(() => null),
   }),
   staleTime: 5 * 60_000,
   shellComponent: RootDocument,

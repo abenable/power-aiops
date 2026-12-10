@@ -1,8 +1,8 @@
 import { useChat } from '@ai-sdk/react'
-import { Link, rootRouteId, useNavigate, useRouter } from '@tanstack/react-router'
+import { Link, getRouteApi, rootRouteId, useNavigate, useRouter } from '@tanstack/react-router'
 import type { DynamicToolUIPart, UIMessage } from 'ai'
 import { DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses } from 'ai'
-import { BotIcon, CheckIcon, FileTextIcon, RotateCwIcon, SparklesIcon, UserIcon, WrenchIcon, XIcon } from 'lucide-react'
+import { BotIcon, CheckIcon, FileTextIcon, RotateCwIcon, ShieldXIcon, SparklesIcon, UserIcon, WrenchIcon, XIcon } from 'lucide-react'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import {
   Confirmation,
@@ -27,7 +27,7 @@ import {
   usePromptInputController,
 } from '@/components/ai-elements/prompt-input'
 import { Shimmer } from '@/components/ai-elements/shimmer'
-import { Suggestion, Suggestions } from '@/components/ai-elements/suggestion'
+import { Suggestion } from '@/components/ai-elements/suggestion'
 import { Tool, ToolContent, ToolHeader, ToolInput, ToolOutput } from '@/components/ai-elements/tool'
 import type { AgentNode } from '@/components/node-table'
 import { NodeTable } from '@/components/node-table'
@@ -44,6 +44,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Command, CommandGroup, CommandItem, CommandList } from '@/components/ui/command'
 import {
@@ -60,16 +61,25 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTi
 import { Kbd } from '@/components/ui/kbd'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { COMMANDS, parseCommand } from '@/lib/commands'
+import { MODE_INFO } from '@/lib/policy'
 import type { AgentTool } from '@/lib/transcript'
 import { cn } from '@/lib/utils'
 
-const SUGGESTIONS = ['What is down right now?', 'Why did a container restart recently?', '/status', '/containers']
+const root = getRouteApi('__root__')
 
-type Container = { name: string; node?: string | null; state: string; status: string; image?: string }
+const SUGGESTIONS = [
+  'What is down right now?',
+  'Why did a container restart recently?',
+  'Is any node throttling or under-voltage?',
+  '/status',
+]
+
+type Container = { name: string; node?: string | null; state: string; status: string; image?: string; criticality?: string | null }
 
 function ContainerTable({ containers }: { containers: Array<Container> }) {
   // On a cluster the agent names containers node/name; the Node column carries the prefix instead.
   const byNode = containers.some((c) => c.node)
+  const labelled = containers.some((c) => c.criticality)
   return (
     <Table>
       <caption className="sr-only">Containers and their state</caption>
@@ -79,6 +89,7 @@ function ContainerTable({ containers }: { containers: Array<Container> }) {
           <TableHead scope="col">Container</TableHead>
           <TableHead scope="col">State</TableHead>
           <TableHead scope="col">Status</TableHead>
+          {labelled && <TableHead scope="col">Criticality</TableHead>}
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -88,6 +99,7 @@ function ContainerTable({ containers }: { containers: Array<Container> }) {
             <TableCell className="font-mono">{c.node ? c.name.slice(c.node.length + 1) : c.name}</TableCell>
             <TableCell className={c.state === 'running' ? undefined : 'text-destructive'}>{c.state}</TableCell>
             <TableCell className="text-muted-foreground">{c.status}</TableCell>
+            {labelled && <TableCell>{c.criticality && <Badge variant="outline">{c.criticality}</Badge>}</TableCell>}
           </TableRow>
         ))}
       </TableBody>
@@ -118,26 +130,90 @@ export const threadTitle = (messages: Array<UIMessage>) =>
 
 const hasContent = (m: UIMessage) => m.parts.some((p) => (p.type === 'text' && p.text) || p.type === 'dynamic-tool')
 
-function ask(part: DynamicToolUIPart) {
-  const container = <code className="font-mono">{(part.input as { container?: string } | undefined)?.container}</code>
+// What a tool does, as far as the API says; undefined for a tool it doesn't list.
+type Kind = (toolName: string) => 'read' | 'action' | undefined
+
+function ask(part: DynamicToolUIPart, kind: Kind) {
+  const input = part.input as { container?: string; cpus?: number | string } | undefined
+  const container = <code className="font-mono">{input?.container}</code>
   if (part.toolName === 'watch') return <>Pin {container} into monitoring? Status updates will include it.</>
   if (part.toolName === 'unwatch') return <>Stop watching {container}? It drops out of status updates.</>
   if (part.toolName === 'status') return <>Check the health of every node, container and endpoint?</>
   if (part.toolName === 'containers') return <>List every container and its state?</>
   if (part.toolName === 'nodes') return <>Check the health of every node?</>
+  if (part.toolName === 'restart_container') return <>Restart {container}? This can't be undone: work in progress inside it is lost.</>
+  if (part.toolName === 'pause_container') return <>Pause {container}? You can resume it later.</>
+  if (part.toolName === 'unpause_container') return <>Resume {container}? You can pause it again later.</>
+  if (part.toolName === 'stop_container') return <>Stop {container}? This can't be undone: work in progress inside it is lost.</>
+  if (part.toolName === 'start_container') return <>Start {container}? You can stop it again later.</>
+  if (part.toolName === 'set_cpu_limit') {
+    const cpus = Number(input?.cpus)
+    return cpus > 0 ? (
+      <>Cap {container} at {cpus} CPUs? You can change or lift the cap later.</>
+    ) : (
+      <>Lift the CPU cap on {container}? You can set it again later.</>
+    )
+  }
   return (
     <>
-      Run <code className="font-mono">{part.toolName}</code>? It only reads.
+      Run <code className="font-mono">{part.toolName}</code>?{kind(part.toolName) === 'read' && ' It only reads.'}
     </>
   )
 }
 
-function ToolPart({ part, onApprove }: { part: DynamicToolUIPart; onApprove: Approve }) {
+// The API writes names in backticks, e.g. "`restart_container` on `pi1/web` is in observe mode".
+const withCode = (text: string) =>
+  text.split('`').map((s, i) => (i % 2 ? <code key={i} className="font-mono">{s}</code> : s))
+
+// The policy's verdict on an action, sent with its approval request. Reads, and threads reloaded from history, have none.
+function PolicyNote({ part }: { part: DynamicToolUIPart }) {
+  const policy = part.approval?.descriptor as { verdict?: string; reason?: unknown } | undefined
+  if (typeof policy?.reason !== 'string') return null
+  const refuse = policy.verdict === 'refuse'
+  return (
+    <p className={cn('text-xs', refuse ? 'text-destructive' : 'text-muted-foreground')}>
+      Policy: {withCode(policy.reason)}.{refuse && ' The policy will refuse it even if you approve.'}
+    </p>
+  )
+}
+
+const REFUSED = 'Refused by the operating policy: '
+
+// The policy's reason when it refused a call, from the tool error the agent records.
+const refusalOf = (part: DynamicToolUIPart) =>
+  part.state === 'output-error' && part.errorText.startsWith(REFUSED)
+    ? part.errorText.slice(REFUSED.length).split('. The action did not run')[0]
+    : null
+
+function Outcome({ part, kind }: { part: DynamicToolUIPart; kind: Kind }) {
+  const refused = refusalOf(part)
+  if (refused != null) {
+    return (
+      <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+        <Badge variant="destructive">
+          <ShieldXIcon /> Refused by the policy
+        </Badge>
+        <span>{withCode(refused)}.</span>
+      </p>
+    )
+  }
+  if (part.state === 'output-available' && kind(part.toolName) === 'action') {
+    return (
+      <Badge variant="secondary">
+        <CheckIcon /> Ran
+      </Badge>
+    )
+  }
+  return null
+}
+
+function ToolPart({ part, onApprove, kind }: { part: DynamicToolUIPart; onApprove: Approve; kind: Kind }) {
   return (
     <>
       <Confirmation approval={part.approval} state={part.state}>
-        <ConfirmationTitle>{ask(part)}</ConfirmationTitle>
+        <ConfirmationTitle>{ask(part, kind)}</ConfirmationTitle>
         <ConfirmationRequest>
+          <PolicyNote part={part} />
           <ConfirmationActions>
             <ConfirmationAction variant="outline" onClick={() => onApprove({ id: part.approval!.id, approved: false })}>
               Deny
@@ -158,8 +234,10 @@ function ToolPart({ part, onApprove }: { part: DynamicToolUIPart; onApprove: App
           </span>
         </ConfirmationRejected>
       </Confirmation>
+      <Outcome part={part} kind={kind} />
       {part.state !== 'approval-requested' && part.state !== 'output-denied' && (
-        <Tool defaultOpen={part.state === 'output-error'}>
+        // A refusal's reason is shown above, so only other errors open the details.
+        <Tool defaultOpen={part.state === 'output-error' && refusalOf(part) == null}>
           <ToolHeader type="dynamic-tool" toolName={part.toolName} state={part.state} />
           <ToolContent>
             {part.input != null && Object.keys(part.input).length > 0 ? <ToolInput input={part.input} /> : null}
@@ -179,13 +257,23 @@ function RoleAvatar({ role }: { role: UIMessage['role'] }) {
   )
 }
 
-function ChatMessage({ message, animating, onApprove }: { message: UIMessage; animating: boolean; onApprove: Approve }) {
+function ChatMessage({
+  message,
+  animating,
+  onApprove,
+  kind,
+}: {
+  message: UIMessage
+  animating: boolean
+  onApprove: Approve
+  kind: Kind
+}) {
   return (
     <div className={cn('flex items-start gap-3', message.role === 'user' && 'flex-row-reverse')}>
       <RoleAvatar role={message.role} />
       <Message from={message.role} className="min-w-0">
       <MessageContent>
-        <span className="sr-only">{message.role === 'user' ? 'You said:' : 'power-aiops said:'}</span>
+        <span className="sr-only">{message.role === 'user' ? 'You said:' : 'Power-Aware AIOps Agent said:'}</span>
         {message.parts.map((part, i) => {
           if (part.type === 'text') {
             return message.role === 'user' ? (
@@ -198,7 +286,7 @@ function ChatMessage({ message, animating, onApprove }: { message: UIMessage; an
               </MessageResponse>
             )
           }
-          if (part.type === 'dynamic-tool') return <ToolPart key={part.toolCallId} part={part} onApprove={onApprove} />
+          if (part.type === 'dynamic-tool') return <ToolPart key={part.toolCallId} part={part} onApprove={onApprove} kind={kind} />
           return null
         })}
       </MessageContent>
@@ -241,7 +329,7 @@ function MessageInput({ pending }: { pending: boolean }) {
   const { textInput } = usePromptInputController()
   return (
     <PromptInputTextarea
-      aria-label="Message power-aiops"
+      aria-label="Message the Power-Aware AIOps Agent"
       placeholder={pending ? 'Approve or deny the pending tool calls first' : 'Ask about a container, or type / for commands'}
       maxLength={2000}
       onKeyDown={(e) => {
@@ -258,7 +346,7 @@ function MessageInput({ pending }: { pending: boolean }) {
   )
 }
 
-function Intro({ onPick }: { onPick: (text: string) => void }) {
+function Intro({ onPick, mode }: { onPick: (text: string) => void; mode?: { label: string; description: string } }) {
   return (
     <Empty className="min-h-[60dvh]">
       <EmptyHeader>
@@ -266,24 +354,23 @@ function Intro({ onPick }: { onPick: (text: string) => void }) {
           <SparklesIcon />
         </EmptyMedia>
         <EmptyTitle className="font-heading text-3xl tracking-tight">
-          <h2>Ask power-aiops about the lab</h2>
+          <h2>Ask the Power-Aware AIOps Agent about the lab</h2>
         </EmptyTitle>
         <EmptyDescription>
-          It reads Docker, Prometheus, and Loki to answer, and never changes anything. Type <Kbd>/</Kbd> for commands.
+          It reads Docker, Prometheus and Loki.{mode && ` Mode:\u00a0${mode.label}. ${mode.description}`} Type <Kbd>/</Kbd> for
+          commands.
         </EmptyDescription>
       </EmptyHeader>
-      <EmptyContent>
-        <Suggestions>
-          {SUGGESTIONS.map((s) => (
-            <Suggestion key={s} suggestion={s} onClick={onPick} />
-          ))}
-        </Suggestions>
+      <EmptyContent className="max-w-xl flex-row flex-wrap justify-center gap-2">
+        {SUGGESTIONS.map((s) => (
+          <Suggestion key={s} suggestion={s} onClick={onPick} />
+        ))}
       </EmptyContent>
     </Empty>
   )
 }
 
-function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPart>; onApprove: Approve }) {
+function ApprovalDialog({ pending, onApprove, kind }: { pending: Array<DynamicToolUIPart>; onApprove: Approve; kind: Kind }) {
   const key = pending.map((p) => p.toolCallId).join()
   const [dismissed, setDismissed] = useState('')
   const decide = (approved: boolean) => pending.forEach((p) => onApprove({ id: p.approval!.id, approved }))
@@ -292,7 +379,7 @@ function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPa
       <AlertDialogContent className="sm:max-w-lg">
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Allow power-aiops to run {pending.length === 1 ? 'this tool' : `these ${pending.length} tools`}?
+            Allow the Power-Aware AIOps Agent to run {pending.length === 1 ? 'this tool' : `these ${pending.length} tools`}?
           </AlertDialogTitle>
           <AlertDialogDescription>Nothing runs until you decide. You can also answer from the chat.</AlertDialogDescription>
         </AlertDialogHeader>
@@ -300,8 +387,8 @@ function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPa
           {pending.map((part) => (
             <div key={part.toolCallId} className="flex flex-col gap-2 rounded-lg border bg-muted/40 p-3">
               <div className="flex items-center gap-2">
-                <WrenchIcon className="size-4 text-muted-foreground" />
-                <span className="text-sm">{ask(part)}</span>
+                <WrenchIcon className="size-4 shrink-0 text-muted-foreground" />
+                <span className="text-sm">{ask(part, kind)}</span>
                 <div className="ml-auto flex shrink-0 gap-2">
                   <Button size="sm" variant="outline" onClick={() => onApprove({ id: part.approval!.id, approved: false })}>
                     Deny
@@ -311,6 +398,7 @@ function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPa
                   </Button>
                 </div>
               </div>
+              <PolicyNote part={part} />
               {part.input != null && Object.keys(part.input).length > 0 ? (
                 <pre className="overflow-x-auto font-mono text-xs text-muted-foreground">{JSON.stringify(part.input, null, 2)}</pre>
               ) : null}
@@ -329,28 +417,23 @@ function ApprovalDialog({ pending, onApprove }: { pending: Array<DynamicToolUIPa
 }
 
 const BACKENDS = { docker: 'Docker', nodes: 'Nodes', prometheus: 'Prometheus', loki: 'Loki', actions: 'Actions' } as const
-const TOOLS_KEY = 'power-aiops.tools'
+// The tools turned off, not on: a tool the API offers later, like the actions when the mode is raised, starts on.
+const TOOLS_OFF_KEY = 'power-aiops.tools-off'
 
-function initialTools(tools: Array<AgentTool>) {
+function savedOff() {
   try {
-    const saved = JSON.parse(localStorage.getItem(TOOLS_KEY) ?? 'null')
-    if (Array.isArray(saved)) return new Set(tools.map((t) => t.name).filter((n) => saved.includes(n)))
+    const saved = JSON.parse(localStorage.getItem(TOOLS_OFF_KEY) ?? '[]')
+    if (Array.isArray(saved)) return new Set<string>(saved)
   } catch {}
-  return new Set(tools.map((t) => t.name))
+  return new Set<string>()
 }
 
 function ToolsMenu({ tools, enabled, onChange }: { tools: Array<AgentTool>; enabled: Set<string>; onChange: (next: Set<string>) => void }) {
-  const set = (next: Set<string>) => {
-    onChange(next)
-    try {
-      localStorage.setItem(TOOLS_KEY, JSON.stringify([...next]))
-    } catch {}
-  }
   const toggle = (name: string, on: boolean) => {
     const next = new Set(enabled)
     if (on) next.add(name)
     else next.delete(name)
-    set(next)
+    onChange(next)
   }
   const backends = (Object.keys(BACKENDS) as Array<keyof typeof BACKENDS>).filter((b) => tools.some((t) => t.backend === b))
   return (
@@ -392,7 +475,7 @@ function ToolsMenu({ tools, enabled, onChange }: { tools: Array<AgentTool>; enab
           <DropdownMenuItem
             onSelect={(e) => {
               e.preventDefault()
-              set(new Set(tools.map((t) => t.name)))
+              onChange(new Set(tools.map((t) => t.name)))
             }}
           >
             Enable all
@@ -400,7 +483,7 @@ function ToolsMenu({ tools, enabled, onChange }: { tools: Array<AgentTool>; enab
           <DropdownMenuItem
             onSelect={(e) => {
               e.preventDefault()
-              set(new Set())
+              onChange(new Set())
             }}
           >
             Disable all
@@ -424,7 +507,24 @@ export function Chat({
 }) {
   const router = useRouter()
   const navigate = useNavigate()
-  const [enabled, setEnabled] = useState(() => initialTools(tools ?? []))
+  const { policy } = root.useLoaderData()
+  const mode = policy ? MODE_INFO[policy.mode] : undefined
+  const kind: Kind = (name) => {
+    const tool = tools?.find((t) => t.name === name)
+    if (policy?.actions?.[name] != null || tool?.backend === 'actions' || tool?.reversible != null) return 'action'
+    return tool ? 'read' : undefined
+  }
+  // Follows the tool list the API offers now, so a change of mode adds or drops the actions.
+  const [off, setOff] = useState(savedOff)
+  const names = (tools ?? []).map((t) => t.name)
+  const enabled = new Set(names.filter((n) => !off.has(n)))
+  const setEnabled = (next: Set<string>) => {
+    const nextOff = new Set([...off, ...names].filter((n) => !next.has(n)))
+    setOff(nextOff)
+    try {
+      localStorage.setItem(TOOLS_OFF_KEY, JSON.stringify([...nextOff]))
+    } catch {}
+  }
   const enabledRef = useRef(enabled)
   enabledRef.current = enabled
   const [transport] = useState(
@@ -466,7 +566,7 @@ export function Chat({
 
   return (
     <div className="flex h-dvh flex-col">
-      <PageHeader crumbs={[{ label: 'Chat', link: { to: '/' } }, { label: title ?? 'New conversation' }]}>
+      <PageHeader crumbs={[{ label: 'Chat', link: { to: '/chat' } }, { label: title ?? 'New conversation' }]}>
         {messages.length > 0 && (
           <Button asChild variant="ghost" size="sm">
             <Link to="/transcripts/$threadId" params={{ threadId }}>
@@ -481,7 +581,7 @@ export function Chat({
       <Conversation aria-busy={status === 'submitted' || status === 'streaming'}>
         <ConversationContent className="mx-auto w-full max-w-3xl">
           {messages.length === 0 ? (
-            <Intro onPick={(text) => tools && send(text)} />
+            <Intro onPick={(text) => tools && send(text)} mode={mode} />
           ) : (
             shown.map((message) => (
               <ChatMessage
@@ -489,6 +589,7 @@ export function Chat({
                 message={message}
                 animating={status === 'streaming' && message === last}
                 onApprove={addToolApprovalResponse}
+                kind={kind}
               />
             ))
           )}
@@ -513,7 +614,7 @@ export function Chat({
         </ConversationContent>
         <ConversationScrollButton />
       </Conversation>
-      <ApprovalDialog pending={pending} onApprove={addToolApprovalResponse} />
+      <ApprovalDialog pending={pending} onApprove={addToolApprovalResponse} kind={kind} />
       <div className="mx-auto w-full max-w-3xl px-4 pb-4">
         {!tools && (
           <Alert variant="destructive" className="mb-3">
@@ -537,7 +638,9 @@ export function Chat({
             <PromptInputFooter>
               <PromptInputTools>
                 {tools && tools.length > 0 && <ToolsMenu tools={tools} enabled={enabled} onChange={setEnabled} />}
-                <span className="px-2 text-xs text-muted-foreground">Every tool call asks first</span>
+                <span className="truncate px-2 text-xs text-muted-foreground">
+                  {mode ? `Mode: ${mode.label} · every tool call asks first` : 'Every tool call asks first'}
+                </span>
               </PromptInputTools>
               <PromptInputSubmit status={status} onStop={stop} disabled={!tools || pending.length > 0} />
             </PromptInputFooter>

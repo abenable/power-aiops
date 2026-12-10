@@ -2,6 +2,7 @@ import { createFileRoute, useRouter } from '@tanstack/react-router'
 import { RotateCwIcon, ServerIcon } from 'lucide-react'
 import { NodeTable } from '@/components/node-table'
 import { PageHeader } from '@/components/page-header'
+import { PowerCard } from '@/components/power-card'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
@@ -9,7 +10,7 @@ import { listNodes } from '@/server/functions'
 
 export const Route = createFileRoute('/nodes')({
   loader: () => listNodes(),
-  head: () => ({ meta: [{ title: 'Nodes · power-aiops' }] }),
+  head: () => ({ meta: [{ title: 'Nodes · Power-Aware AIOps Agent' }] }),
   component: Nodes,
 })
 
@@ -54,6 +55,7 @@ function Nodes() {
             </EmptyHeader>
           </Empty>
         )}
+        <PowerCard nodes={nodes} />
       </div>
     </div>
   )
