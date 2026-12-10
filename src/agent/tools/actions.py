@@ -17,6 +17,8 @@ ACTIONS = {
     "pause_container": True,
     "unpause_container": True,
     "set_cpu_limit": True,
+    "stop_container": False,  # work in progress inside the container is lost
+    "start_container": True,
 }
 
 
@@ -36,6 +38,8 @@ async def _call(c: dict, method: str, path: str, **kw) -> dict | None:
         r = await client.request(method, f"/v1.40{path}", timeout=60, **kw)
     if r.is_error:
         raise RuntimeError(f"Docker refused it ({r.status_code}): {r.text.strip()}")
+    if r.status_code == 304:  # Docker's answer to stop or start when the container is already so
+        return {"unchanged": True}
     return r.json() if r.content else None
 
 
@@ -85,5 +89,35 @@ async def set_cpu_limit(container: str, cpus: float) -> str:
     )
 
 
-ACTION_TOOLS = [restart_container, pause_container, unpause_container, set_cpu_limit]
+@tool
+async def stop_container(container: str) -> str:
+    """Stop a container (it gets 10 s to exit, then is killed), to shed work that can wait during a power outage or overload. Work in progress inside it is lost, so this cannot be undone; bring it back with start_container when power or load allows. Give the exact name from list_services."""
+    if (c := await _exact(container)) is None:
+        return _unknown(container)
+    if (await _call(c, "POST", f"/containers/{c['Id']}/stop", params={"t": 10}) or {}).get("unchanged"):
+        return f"`{container}` was already stopped; nothing changed."
+    return (
+        f"Stopped `{container}`. Work in progress inside it is lost, so this cannot be undone; "
+        f'bring it back with start_container(container="{container}").'
+    )
+
+
+@tool
+async def start_container(container: str) -> str:
+    """Start a stopped container, e.g. one shed with stop_container once power or load allows. Undo with stop_container. Give the exact name from list_services."""
+    if (c := await _exact(container)) is None:
+        return _unknown(container)
+    if (await _call(c, "POST", f"/containers/{c['Id']}/start") or {}).get("unchanged"):
+        return f"`{container}` was already running; nothing changed."
+    return f'Started `{container}`. Undo with stop_container(container="{container}").'
+
+
+ACTION_TOOLS = [
+    restart_container,
+    pause_container,
+    unpause_container,
+    set_cpu_limit,
+    stop_container,
+    start_container,
+]
 assert {t.name for t in ACTION_TOOLS} == set(ACTIONS)

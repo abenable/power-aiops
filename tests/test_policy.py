@@ -2,6 +2,7 @@
 and the agent runs, holds or refuses each action accordingly, logging every step."""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -11,9 +12,24 @@ from langchain_core.tools import tool
 
 from agent import agent as agent_mod
 from agent import policy
-from agent.policy import MODES, OBSERVE, Policy, Rule, decide, load_policy, parse_policy
+from agent.policy import (
+    MODES,
+    OBSERVE,
+    Policy,
+    Rule,
+    decide,
+    load_policy,
+    parse_policy,
+    set_mode,
+)
 from agent.tools import actions, configured_tools
-from agent.tools.actions import ACTIONS, restart_container, set_cpu_limit
+from agent.tools.actions import (
+    ACTIONS,
+    restart_container,
+    set_cpu_limit,
+    start_container,
+    stop_container,
+)
 from agent.workflows import investigate
 from tests.conftest import QueueLLM, use_fake_llm
 
@@ -106,6 +122,40 @@ def test_a_missing_or_broken_policy_file_means_observe(tmp_path):
     assert load_policy(tmp_path / "dir.toml") == OBSERVE
 
 
+SHIPPED = (Path(__file__).parents[1] / "policy.toml").read_text()
+
+
+def test_setting_the_mode_rewrites_only_its_line_in_place_and_logs_it():
+    policy.POLICY_PATH.write_text(SHIPPED)
+    inode = policy.POLICY_PATH.stat().st_ino  # a rename would detach a Docker bind mount
+    assert set_mode("confirm") == replace(parse_policy(SHIPPED), mode="confirm")
+    assert policy.POLICY_PATH.read_text() == SHIPPED.replace('\nmode = "observe"\n', '\nmode = "confirm"\n', 1)
+    assert policy.POLICY_PATH.stat().st_ino == inode
+    set_mode("confirm")  # unchanged: not written or logged again
+    [entry] = policy.audit_log("web")
+    assert (entry["event"], entry["action"], entry["target"], entry["mode"], entry["detail"]) == (
+        "mode", "set_mode", "policy", "confirm", "observe → confirm",
+    )
+
+
+def test_setting_the_mode_adds_the_line_and_the_file_when_missing():
+    set_mode("recommend")
+    assert policy.POLICY_PATH.read_text() == 'mode = "recommend"\n'
+    policy.POLICY_PATH.write_text('max_actions_per_incident = 2\n[[rule]]\ntarget = "bot"\nmode = "observe"\n')
+    set_mode("self-heal")
+    assert load_policy() == Policy("self-heal", 2, (Rule("*", "bot", "observe"),))
+
+
+@pytest.mark.parametrize("text", ['mode = "self-heal"\nmod = "x"', 'mode = "observe"\nmode = "confirm"'])
+def test_setting_the_mode_refuses_a_file_that_does_not_parse(text):
+    policy.POLICY_PATH.write_text(text)
+    with pytest.raises(ValueError):
+        set_mode("recommend")
+    with pytest.raises(ValueError):
+        set_mode("yolo")
+    assert policy.POLICY_PATH.read_text() == text and policy.audit_log() == []
+
+
 # --- Through the agent: a scripted model asks for actions; the policy decides. ---
 
 def _call(container="pi1/lab-api", call_id="call-r"):
@@ -177,6 +227,17 @@ def test_recommend_holds_the_action_until_the_operator_approves(monkeypatch):
     assert _audit("rec") == ["asked", "approved", "started", "done"]
 
 
+def test_a_held_action_carries_the_policys_verdict(monkeypatch):
+    _set_policy('mode = "recommend"')
+    _agent_asks_for(monkeypatch, _call())
+    held = dict(_events("lab-api is down", "why"))["approval_required"]["tool_calls"]
+    assert held[0]["policy"] == {
+        "verdict": "ask",
+        "mode": "recommend",
+        "reason": "`restart_container` on `pi1/lab-api` is in recommend mode and cannot be undone",
+    }
+
+
 def test_a_rejected_action_never_runs(monkeypatch):
     _set_policy('mode = "recommend"')
     ran = _agent_asks_for(monkeypatch, _call())
@@ -229,6 +290,19 @@ def test_a_held_action_is_reported_where_no_one_can_approve_it(monkeypatch):
     assert "restart_container" in answer and "discord-1" in answer
 
 
+def test_a_change_of_mode_reaches_the_cached_agent_without_a_restart(monkeypatch):
+    # The Discord bot and /investigate share the cached default agent.
+    _set_policy(SELF_HEAL.replace("self-heal", "observe", 1))
+    ran = _agent_asks_for(monkeypatch, _call())
+    observing = asyncio.run(agent_mod.get_agent())
+    set_mode("self-heal")
+    asyncio.run(investigate.investigate("lab-api is down", thread_id="discord-2"))
+    assert ran == ["pi1/lab-api"]
+    set_mode("observe")
+    assert asyncio.run(agent_mod.get_agent()) is not observing
+    assert not set(agent_mod._AGENT[0]) & set(ACTIONS)  # rebuilt without the acting tools
+
+
 # --- The acting tools themselves ---
 
 LAB_API = {"Id": "abc", "Names": ["/lab-api"], "Node": "pi1", "State": "running"}
@@ -261,3 +335,16 @@ def test_lifting_a_cpu_cap_allows_every_cpu_on_the_node():
         out = asyncio.run(set_cpu_limit.ainvoke({"container": "pi1/lab-api", "cpus": 0}))
     assert calls.call_args.kwargs["json"] == {"NanoCpus": 4_000_000_000}
     assert "to 4.0 (was 0.5)" in out
+
+
+def test_stopping_says_how_to_undo_it_and_starting_a_running_container_changes_nothing():
+    calls = AsyncMock(side_effect=[None, {"unchanged": True}])
+    with patch("agent.tools.docker.list_containers", new=AsyncMock(return_value=[LAB_API])), \
+            patch.object(actions, "_call", new=calls):
+        stopped = asyncio.run(stop_container.ainvoke({"container": "pi1/lab-api"}))
+        started = asyncio.run(start_container.ainvoke({"container": "pi1/lab-api"}))
+    assert [c.args[1:3] for c in calls.call_args_list] == [
+        ("POST", "/containers/abc/stop"), ("POST", "/containers/abc/start"),
+    ]
+    assert "cannot be undone" in stopped and 'start_container(container="pi1/lab-api")' in stopped
+    assert "already running" in started

@@ -17,13 +17,16 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 |---|---|---|
 | `GET` | `/health` | Liveness. The only route that never needs a key. |
 | `GET` | `/services` | Container names and monitored endpoints — the names the agent resolves against. |
-| `GET` | `/containers` | Every in-scope container with state, status text, and image. |
+| `GET` | `/containers` | Every in-scope container with state, status text, image, and `criticality` (the Docker label `power-aiops.criticality`: critical, deferrable or sheddable; null when unset). |
 | `GET` | `/status` | Current health of nodes, containers and endpoints, with `nodes_down` / `containers_down` / `endpoints_down` called out. `nodes` is empty unless `NODES` is set. |
 | `GET` | `/nodes` | Every node with its health: `down`, `docker_reachable`, container counts, and the latest CPU, memory, temperature, Pi undervoltage/throttling and Jetson power readings (null where unknown). |
 | `GET` | `/events?hours=24` | Recorded up/down transitions. `hours` is 1–2160 (the event log keeps 90 days). |
 | `POST` | `/investigate` | `{"question": "...", "thread_id": "..."}` → the agent's answer. |
-| `POST` | `/investigate/stream` | Same body, answered as server-sent events: `token`, `tool_call`, `tool_result`, `error`, then `done`. Optional `tools` (names from `/tools`) narrows the agent; `approval: true` pauses before every tool call with an `approval_required` event, and the run resumes when you send `{"thread_id": ..., "decisions": {"<tool call id>": true or false}, "approval": true}`. Send `report` (a service name) instead of `question` to ask the `/report` incident-report question. |
-| `GET` | `/tools` | The tools the agent can use here, with a one-line description and backend each. |
+| `POST` | `/investigate/stream` | Same body, answered as server-sent events: `token`, `tool_call`, `tool_result`, `error`, then `done`. Optional `tools` (names from `/tools`) narrows the agent; `approval: true` pauses before every tool call with an `approval_required` event (an acting tool's entry also carries `policy`: the policy's `verdict`, `mode` and `reason` for it), and the run resumes when you send `{"thread_id": ..., "decisions": {"<tool call id>": true or false}, "approval": true}`. Send `report` (a service name) instead of `question` to ask the `/report` incident-report question. |
+| `GET` | `/tools` | The tools the agent can use here, with a one-line description and backend each. Acting tools also say whether they are `reversible`. |
+| `GET` | `/policy` | The operating policy in force: `mode`, `max_actions_per_incident`, `rules`, and `actions` (each action and whether it can be undone). An invalid or missing `policy.toml` reads as observe. |
+| `PUT` | `/policy/mode` | `{"mode": "observe" \| "recommend" \| "confirm" \| "self-heal"}` sets the operator's mode in `policy.toml`. Only the top-level `mode` line changes, written in place (a rename would break a Docker bind mount), and the change goes to the audit log as event `mode`. It applies from the agent's next step without a restart: raising it from observe gives the agent its acting tools, lowering it to observe takes them away. Returns the policy, as `GET /policy` does. |
+| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
 | `POST` | `/report` | `{"service": "..."}` → a structured incident report. |
 | `GET` | `/digest/{daily\|weekly}` | Render a digest without waiting for its scheduled hour. |
 | `GET` | `/watchlist` | Containers pinned into monitoring scope. |
@@ -53,12 +56,12 @@ only reachable over the lab's mesh network. That assumption is the whole
 security model, so it stops holding the moment the port is exposed more widely —
 set a key before that happens, not after.
 
-## What it cannot do
+## What it changes
 
-The API is read-only in the same sense the agent is: it calls the same tool
-layer, and no tool in that layer mutates anything. The one exception is the
-watch list, which is the agent's own configuration rather than infrastructure —
-pinning a container changes what gets monitored, never the container.
+The API itself changes only the agent's own configuration: the watch list
+(pinning a container changes what gets monitored, never the container) and the
+autonomy mode in `policy.toml`. Containers change only through the agent's
+acting tools, and only as the operating policy allows; at `observe` it has none.
 
 ## Status codes
 
@@ -66,7 +69,8 @@ pinning a container changes what gets monitored, never the container.
 |---|---|
 | `401` | `API_KEY` is set and the header is missing or wrong. |
 | `404` | Unpinning a container that is not on the watch list, or reading a thread that does not exist. |
-| `422` | A malformed body, an unknown digest kind, or `hours` out of range. |
+| `409` | Changing the mode while `policy.toml` does not parse or cannot be written. The file is left as it was. |
+| `422` | A malformed body, an unknown digest kind or mode, or `hours` or `limit` out of range. |
 | `503` | Docker is unreachable. A dependency being down is not a bug in the API, so it is not a `500`. |
 
 ## Running it alongside the bot

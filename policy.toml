@@ -10,8 +10,8 @@
 #              if a rule below names that action (not a pattern)
 #
 # `mode` is the operator's setting. It applies to any action no rule covers, and no
-# rule can go above it. Lowering it takes effect at the next action. Raising it from
-# observe needs a restart, because the acting tools are given to the agent at start-up.
+# rule can go above it. A change takes effect at the agent's next step, with no restart.
+# The web app's Actions page can also change it; it rewrites only this line.
 mode = "observe"
 
 # The most actions the agent may start in one incident (one conversation thread).
@@ -21,8 +21,8 @@ max_actions_per_incident = 3
 # patterns and default to "*". A target is a container's full name as list_services
 # gives it: `node/container` on a multi-node cluster.
 #
-# Actions: restart_container (irreversible), pause_container, unpause_container and
-# set_cpu_limit (reversible).
+# Actions: restart_container and stop_container (irreversible); pause_container,
+# unpause_container, set_cpu_limit and start_container (reversible).
 
 # Never act on the agent itself (its containers bot, api and web, bare on one node and
 # node/name on a cluster) or on the monitoring it depends on.

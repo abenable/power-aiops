@@ -65,8 +65,8 @@ weekly summaries.
 
 ## Read-only unless the policy says otherwise
 
-The agent has four actions: restart, pause or resume a container, and cap its
-CPU. `policy.toml` decides, for each action and container, whether it runs,
+The agent has six actions: restart, stop or start, pause or resume a container,
+and cap its CPU. `policy.toml` decides, for each action and container, whether it runs,
 waits for an operator's approval in the web chat, or is refused, and
 `agent/policy.py` enforces that in code before any action runs. The shipped
 policy is `observe`, so out of the box every tool is a read and the agent only

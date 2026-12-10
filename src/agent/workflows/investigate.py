@@ -7,9 +7,11 @@ import time
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.types import Command
 
+from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
+from agent.tools.actions import ACTIONS
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +90,15 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
 
 class _Refused(Exception):
     """The thread is (or is not) paused on tool calls, so this request cannot run."""
+
+
+def _held(call: dict) -> dict:
+    """A held tool call for the client; an action also gets the policy's verdict on it."""
+    held = {"id": call["id"], "name": call["name"], "args": call["args"]}
+    if call["name"] in ACTIONS:
+        verdict, mode, reason = policy.verdict(call)
+        held["policy"] = {"verdict": verdict, "mode": mode, "reason": reason}
+    return held
 
 
 def _awaiting(state) -> list[dict]:
@@ -189,9 +200,7 @@ async def stream_investigation(
                             }
         if paused:
             waiting = _awaiting(await agent.aget_state(config))
-            yield "approval_required", {
-                "tool_calls": [{"id": c["id"], "name": c["name"], "args": c["args"]} for c in waiting]
-            }
+            yield "approval_required", {"tool_calls": [_held(c) for c in waiting]}
         elif not wrote_text:
             yield "error", {"message": "The model returned an empty answer."}
     except _Refused as exc:

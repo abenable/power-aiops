@@ -9,10 +9,12 @@ step to the audit log. A missing or invalid policy file means observe-only.
 import fnmatch
 import json
 import logging
+import re
 import sqlite3
 import tomllib
+import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -89,7 +91,7 @@ def parse_policy(text: str) -> Policy:
 
 
 def load_policy(path: Path | None = None) -> Policy:
-    """The policy on disk, read at every check so that lowering the mode takes effect at once."""
+    """The policy on disk, read at every check so that a change of mode takes effect at once."""
     path = path or POLICY_PATH
     try:
         return parse_policy(path.read_text())
@@ -98,6 +100,41 @@ def load_policy(path: Path | None = None) -> Policy:
     except (OSError, ValueError) as exc:
         logger.error("policy %s is invalid, so no action may run: %s", path, exc)
         return OBSERVE
+
+
+# The operator's `mode = "..."`; TOML puts every top-level key before the first table, here a [[rule]].
+_MODE_LINE = re.compile(r"""^([ \t]*mode[ \t]*=[ \t]*)("[^"\n]*"|'[^'\n]*')""", re.MULTILINE)
+_FIRST_TABLE = re.compile(r"^[ \t]*\[", re.MULTILINE)
+
+
+def set_mode(new: str, path: Path | None = None) -> Policy:
+    """Set the operator's mode in the policy file, change nothing else, and log the change.
+
+    Only the top-level ``mode`` line is rewritten (added at the top if there is none; the
+    file is created if missing). A file that does not parse is refused, not guessed at. It
+    is written in place, not replaced by a rename: on ``ctl`` it is a Docker bind mount,
+    which a rename would leave pointing at the old file.
+    """
+    path = path or POLICY_PATH
+    _mode(new)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        text = ""
+    old = parse_policy(text)
+    if old.mode == new:
+        return old
+    split = m.start() if (m := _FIRST_TABLE.search(text)) else len(text)
+    head, found = _MODE_LINE.subn(lambda g: f'{g[1]}"{new}"', text[:split], count=1)
+    text = head + text[split:] if found else f'mode = "{new}"\n{text}'
+    policy = parse_policy(text)
+    if policy != replace(old, mode=new):
+        raise ValueError("could not change the mode line alone, so the file was left as it was")
+    path.write_text(text)
+    with _audit_db() as conn:
+        call = {"id": uuid.uuid4().hex, "name": "set_mode", "args": {"mode": new}}
+        _insert(conn, "web", call, "mode", new, f"{old.mode} → {new}", target="policy")
+    return policy
 
 
 def decide(policy: Policy, action: str, target: str) -> tuple[str, str, str]:
@@ -160,7 +197,7 @@ def _thread() -> str:
     return str(get_config().get("configurable", {}).get("thread_id", ""))
 
 
-def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str) -> None:
+def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None) -> None:
     # OR IGNORE: a resumed run replays the step that asked, which must not log twice.
     conn.execute(
         "INSERT OR IGNORE INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -170,7 +207,7 @@ def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str) -
             call["id"],
             event,
             call["name"],
-            _target(call),
+            _target(call) if target is None else target,
             json.dumps(call["args"], sort_keys=True),
             mode,
             detail[:2000],
@@ -248,7 +285,10 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
             # run resumes, even if the policy changed meanwhile; the gate re-checks it anyway.
             return _logged(_thread(), call, "asked") or verdict(call)[0] == "ask"
 
-        super().__init__({t.name: {"allowed_decisions": ["approve", "reject"], "when": when} for t in tools})
+        # Every action, bound or not: a call held before the mode was lowered to observe (which
+        # unbinds the actions) must still take the operator's decision when its run resumes.
+        names = {t.name for t in tools} | set(ACTIONS)
+        super().__init__({n: {"allowed_decisions": ["approve", "reject"], "when": when} for n in names})
 
     def _create_action_and_config(self, tool_call, config, state, runtime):
         if tool_call["name"] in ACTIONS:

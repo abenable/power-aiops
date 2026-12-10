@@ -128,6 +128,7 @@ def test_approval_pauses_before_the_tool_and_runs_it_once_approved(monkeypatch):
     paused = _events("is the api up?", "web-a", approval=True)
     assert [name for name, _ in paused] == ["tool_call", "approval_required", "done"]
     assert [c["id"] for c in paused[1][1]["tool_calls"]] == ["call-1"]
+    assert "policy" not in paused[1][1]["tool_calls"][0]  # only actions carry a verdict
     assert calls == []
     assert asyncio.run(conversations.awaiting_approval("web-a")) == ["call-1"]
 

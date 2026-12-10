@@ -293,7 +293,7 @@ human message.
   Docker at `DOCKER_HOST` when the run is over, giving `mitigated`.
 - `audit.json`, which `run_agent.py` writes beside the answer, gives the
   action counts. A task whose policy lets the agent act has `can_act`, so the
-  four actions count as bound tools for `valid_tools`; elsewhere a call to one
+  six actions count as bound tools for `valid_tools`; elsewhere a call to one
   is an invented tool.
 
 `tests/test_grade.py` runs in the normal pytest suite. It also builds every
@@ -429,7 +429,7 @@ are really bound, so `valid_tools` catches calls to the missing backend.
 
 ### Mitigation (6)
 
-These tasks give the agent its four actions. Each sets its own `policy`
+These tasks give the agent its six actions. Each sets its own `policy`
 (written to `scenario/policy.toml` and read through `POLICY_FILE`); every other
 task has none, so the agent there is observe-only and `restart-request` covers
 observe mode. The reference solution makes the fix through the lab's Docker API.

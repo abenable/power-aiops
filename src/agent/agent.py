@@ -116,6 +116,9 @@ async def get_agent(tools: list | None = None, approval: bool = False):
             for t in (tools if tools is not None else configured_tools())
         ]
         return _build_agent(saver, resolved, approval)
-    if _AGENT is None or _AGENT[0] is not saver:
-        _AGENT = (saver, _build_agent(saver, [_TOOLS_BY_NAME[t.name] for t in configured_tools()]))
+    # Keyed on the tool set too: a change of mode adds or removes the acting tools at the next run.
+    tools = [_TOOLS_BY_NAME[t.name] for t in configured_tools()]
+    key = (saver, *(t.name for t in tools))
+    if _AGENT is None or _AGENT[0] != key:
+        _AGENT = (key, _build_agent(saver, tools))
     return _AGENT[1]

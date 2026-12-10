@@ -48,11 +48,11 @@ host containers.
 
 `:ro` on that mount makes the socket *file* read only. It does not restrict the
 Engine API behind it, and socket access is root-equivalent on the host. What
-the agent may change is set by `policy.toml`, which Compose mounts read only
-into both containers, and enforced by `agent/policy.py`. It does not come from
-the flag. Lowering the mode in `policy.toml` takes effect at the next action.
-Raising it from `observe` needs `docker compose restart bot api`, because the
-acting tools are given to the agent when it starts.
+the agent may change is set by `policy.toml` and enforced by `agent/policy.py`.
+It does not come from the flag. Compose mounts `policy.toml` read only into
+`bot` and writable into `api`, so the web app can change the mode. A change of
+mode, from the web or in the file, takes effect at the agent's next step in both
+containers, with no restart.
 
 ### Other nodes
 

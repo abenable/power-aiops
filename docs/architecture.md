@@ -111,7 +111,7 @@ read or delete a stored thread.
 
 ## Tools
 
-Ten read tools, plus two node tools on a multi-node cluster, grouped by backend, and four actions that run only as the policy allows (below). Each carries a description telling
+Ten read tools, plus two node tools on a multi-node cluster, grouped by backend, and six actions that run only as the policy allows (below). Each carries a description telling
 the model when to reach for it and which discovery call to make first.
 
 | Backend | Tools |
@@ -149,9 +149,9 @@ Range queries and log limits are clamped to `RANGE_MAX_HOURS` and
 
 ### Actions and the operating policy
 
-The agent has four actions in `tools/actions.py`: `restart_container`, which
-cannot be undone, and `pause_container`, `unpause_container` and
-`set_cpu_limit`, which can. `ACTIONS` records which is which, and a reversible
+The agent has six actions in `tools/actions.py`: `restart_container` and
+`stop_container`, which cannot be undone, and `pause_container`,
+`unpause_container`, `set_cpu_limit` and `start_container`, which can. `ACTIONS` records which is which, and a reversible
 action's result says how to undo it. Actions take a container's exact name, as
 `list_services` gives it, because the policy matches its rules on that name.
 
@@ -173,7 +173,10 @@ agent database as `asked`, `approved`, `rejected`, `refused`, `started`, `done`
 or `failed`. Actions are never retried, because a retry could run one twice.
 
 At observe the acting tools are not offered and the system prompt is the
-read-only one. `docker.sock` is mounted `:ro` in Compose, but that only makes
+read-only one. The cached default agent is keyed on its tool set, so a change of
+mode reaches the bot's and the API's next run without a restart. The web app
+changes the mode through `PUT /policy/mode` (`set_mode`), which rewrites only the
+`mode` line, in place, and logs a `mode` event. `docker.sock` is mounted `:ro` in Compose, but that only makes
 the socket *file* read only. The Engine API behind it is writable and
 root-equivalent on the host, so the policy is the only limit on what the agent
 can change.
