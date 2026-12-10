@@ -24,8 +24,8 @@ max_actions_per_incident = 3
 # `class:<criticality>`; for a tailnet device, `tailnet:<name>`; for an address,
 # `address:<ip>`. A call that names no target is always refused.
 #
-# Actions: restart_container and stop_container (irreversible); pause_container,
-# unpause_container, set_cpu_limit and start_container (reversible); set_node_power_cap
+# Actions: restart_container, stop_container and start_container (irreversible);
+# pause_container, unpause_container and set_cpu_limit (reversible); set_node_power_cap
 # (target node:<name>), shed_load and restore_load (target class:<criticality>), all reversible.
 # Network actions, offered only at their access level, always ask a person whatever the
 # rules say: router_block_address and router_unblock_address (target `address:<ip>`),
@@ -80,19 +80,19 @@ mode = "observe"
 
 # Each node's metrics and log shippers: stopping one would blind the agent to that node.
 [[rule]]
-target = "*/node-exporter"
+target = "*node-exporter"
 mode = "observe"
 
 [[rule]]
-target = "*/cadvisor"
+target = "*cadvisor"
 mode = "observe"
 
 [[rule]]
-target = "*/alloy"
+target = "*alloy"
 mode = "observe"
 
 [[rule]]
-target = "*/blackbox"
+target = "*blackbox"
 mode = "observe"
 
 # ctl's host runs the agent, Prometheus and Loki: no action on the node itself.

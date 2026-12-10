@@ -182,8 +182,8 @@ the host's `.env` before the commit that needs it reaches `main`: without it
 
 The mode in `policy.toml`, whether set from the web or by hand, survives every
 deploy: the script puts the shipped file back, fast-forwards, and sets the mode
-again. When git has replaced `policy.toml`, every container is recreated, since
-a bind mount keeps showing the old file. Any other change made by hand on the
+again. Git writes a new `policy.toml`, but a bind mount keeps showing the old
+file, so the script copies the result back into the file the containers have. Any other change made by hand on the
 host survives a deploy unless the incoming commit changes the same file. Then
 the fast-forward fails and the script reports it instead of overwriting it.
 

@@ -51,23 +51,30 @@ healthy() {  # the API answers within 2 minutes and no service has exited or is 
   return 1
 }
 
-# The mode, set from the web or by hand, is the one local change to policy.toml a deploy
-# carries over: put the shipped file back, run git, then set the mode again, in place.
-# Any other local change is left, so git refuses and the deploy reports it.
+# Compose bind-mounts policy.toml into bot and api, which keep the file they started with
+# when git replaces it. So git's result is copied back into that same file, and the
+# containers see the new rules, and any mode set from the web stays in it, even mid-deploy.
+# The mode is the one local change carried over: put the shipped file back (in place), run
+# git, then set the mode again. Any other local change is left, so git refuses and the
+# deploy reports it.
 mode_of() { sed -n '0,/^\[/{s/^mode *= *"\([a-z-]*\)".*/\1/p}'; }  # the top-level mode: before any table
 with_mode() { sed '0,/^\[/{s/^mode *= *"[a-z-]*"/mode = "'"$1"'"/}'; }
-keeping_mode() {  # keeping_mode <commit git moves to> <git command...>
-  local to=$1 mode status=0; shift
-  mode=$(mode_of <policy.toml)
-  if [ -n "$mode" ] && ! git diff --quiet HEAD "$to" -- policy.toml && [ "$(git show HEAD:policy.toml | with_mode "$mode")" = "$(cat policy.toml)" ]; then
-    git checkout -q -- policy.toml
-  else
-    mode=""
+on_policy() {  # on_policy <commit git moves to> <git command...>
+  local to=$1 mode="" status=0 live=.git/policy.toml.live text; shift
+  ln -f policy.toml "$live"  # a second name for the file the containers have
+  if ! git diff --quiet HEAD "$to" -- policy.toml; then
+    mode=$(mode_of <policy.toml)
+    if [ -n "$mode" ] && [ "$(git show HEAD:policy.toml | with_mode "$mode")" = "$(cat policy.toml)" ]; then
+      git show HEAD:policy.toml >policy.toml
+    else
+      mode=""
+    fi
   fi
+  git update-index -q --refresh >/dev/null || true  # same content, other inode: not a local change
   "$@" || status=$?
-  if [ -n "$mode" ]; then
-    local text; text=$(with_mode "$mode" <policy.toml) && printf '%s\n' "$text" >policy.toml  # in place, same inode
-  fi
+  [ policy.toml -ef "$live" ] || { cat policy.toml >"$live" && ln -f "$live" policy.toml; }
+  if [ -n "$mode" ]; then text=$(with_mode "$mode" <policy.toml) && printf '%s\n' "$text" >policy.toml; fi
+  rm -f "$live"
   return $status
 }
 
@@ -88,23 +95,20 @@ case $ci in
   *) echo "CI on $short is $ci; checking again on the next run."; exit 0 ;;
 esac
 
-inode=$(stat -c %i policy.toml)
-if ! keeping_mode "$target" git merge --ff-only -q "$target"; then
+if ! on_policy "$target" git merge --ff-only -q "$target"; then
   echo "$target" >"$STATE/failed"
   notify "Deploy: $(hostname) cannot fast-forward to \`$short\`. Local changes in $PWD? See \`git status\` there."
   exit 1
 fi
 
-# Compose bind-mounts policy.toml: when git has replaced the file, only new containers see it.
-fresh=(); [ "$(stat -c %i policy.toml)" = "$inode" ] || fresh=(--force-recreate)
-if docker compose up -d --build "${fresh[@]}" && healthy; then
+if docker compose up -d --build && healthy; then
   echo "$target" >"$STATE/deployed"
   rm -f "$STATE/failed"
   docker image prune -f --filter "label=com.docker.compose.project=$(basename "$PWD")" >/dev/null
   notify "Deploy: \`$short\` is live on $(hostname): $(git log -1 --format=%s "$target")"
 else
   echo "$target" >"$STATE/failed"
-  keeping_mode "$deployed" git reset -q --keep "$deployed" && docker compose up -d --build --force-recreate || true
+  on_policy "$deployed" git reset -q --keep "$deployed" && docker compose up -d --build || true
   notify "Deploy: \`$short\` did not come up on $(hostname), rolled back to \`${deployed:0:7}\`. Log: \`journalctl -u power-aiops-deploy\`."
   exit 1
 fi
