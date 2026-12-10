@@ -10,6 +10,7 @@ export default defineConfig({
     tailwindcss(),
     tanstackStart(),
     nitro({
+      plugins: ['./src/server/startup.ts'],
       routeRules: {
         // No framing: a hidden iframe could otherwise trick a click onto Approve.
         '/**': {

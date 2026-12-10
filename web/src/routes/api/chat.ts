@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { operator, signedInUser } from '@/server/auth.server'
 import { ChatRequest, chatResponse } from '@/server/chat.server'
 
 export const Route = createFileRoute('/api/chat')({
@@ -9,9 +10,12 @@ export const Route = createFileRoute('/api/chat')({
         if (!request.headers.get('content-type')?.startsWith('application/json')) {
           return new Response('Expected application/json', { status: 415 })
         }
+        // Any role may chat and decide on held actions; the request middleware already let only signed-in users here.
+        const user = await signedInUser(request.headers)
+        if (!user) return Response.json({ error: 'Sign in first.' }, { status: 401 })
         const parsed = ChatRequest.safeParse(await request.json().catch(() => null))
         if (!parsed.success) return Response.json({ error: parsed.error.issues }, { status: 400 })
-        return chatResponse(parsed.data, request.signal)
+        return chatResponse(parsed.data, request.signal, operator(user))
       },
     },
   },

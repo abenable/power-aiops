@@ -155,8 +155,8 @@ _MODE_LINE = re.compile(r"""^([ \t]*mode[ \t]*=[ \t]*)("[^"\n]*"|'[^'\n]*')""", 
 _FIRST_TABLE = re.compile(r"^[ \t]*\[", re.MULTILINE)
 
 
-def set_mode(new: str, path: Path | None = None) -> Policy:
-    """Set the operator's mode in the policy file, change nothing else, and log the change.
+def set_mode(new: str, path: Path | None = None, by: str | None = None) -> Policy:
+    """Set the operator's mode in the policy file, change nothing else, and log the change (and ``by`` whom).
 
     Only the top-level ``mode`` line is rewritten (added at the top if there is none; the
     file is created if missing). A file that does not parse is refused, not guessed at. It
@@ -181,7 +181,7 @@ def set_mode(new: str, path: Path | None = None) -> Policy:
     path.write_text(text)
     with _audit_db() as conn:
         call = {"id": uuid.uuid4().hex, "name": "set_mode", "args": {"mode": new}}
-        _insert(conn, "web", call, "mode", new, f"{old.mode} → {new}", target="policy")
+        _insert(conn, "web", call, "mode", new, f"{old.mode} → {new}" + (f" by {by}" if by else ""), target="policy")
     return policy
 
 
@@ -372,7 +372,9 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
     def _process_decision(self, decision, tool_call, config):
         if tool_call["name"] in ACTIONS:
             event = "approved" if decision["type"] == "approve" else "rejected"
-            record(_thread(), tool_call, event, detail=decision.get("message") or "")
+            # `by` names the person, when the client said who decided.
+            by = decision.get("by") and f"by {decision['by']}"
+            record(_thread(), tool_call, event, detail=": ".join(filter(None, [by, decision.get("message")])))
         return HumanInTheLoopMiddleware._process_decision(decision, tool_call, config)
 
     async def awrap_tool_call(self, request, handler):

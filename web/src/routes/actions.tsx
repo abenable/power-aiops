@@ -41,6 +41,8 @@ function unasked(mode: Mode, actions: Record<string, boolean>) {
 
 function ModeControl({ policy }: { policy: Policy }) {
   const router = useRouter()
+  // The server refuses anyone else too; this only says so up front.
+  const admin = root.useLoaderData().user?.role === 'admin'
   const [raiseTo, setRaiseTo] = useState<Mode | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -69,9 +71,15 @@ function ModeControl({ policy }: { policy: Policy }) {
         <CardDescription>Autonomy mode</CardDescription>
         <CardTitle className="text-2xl">{MODE_INFO[policy.mode].label}</CardTitle>
         <CardDescription>
-          Up to {policy.max_actions_per_incident} actions per incident (one conversation). Pick a mode to change it. It is
-          saved to <code className="font-mono">policy.toml</code> and applies from the agent's next step, here and on
-          Discord.
+          Up to {policy.max_actions_per_incident} actions per incident (one conversation).{' '}
+          {admin ? (
+            <>
+              Pick a mode to change it. It is saved to <code className="font-mono">policy.toml</code> and applies from
+              the agent's next step, here and on Discord.
+            </>
+          ) : (
+            'Only an admin can change the mode.'
+          )}
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -80,7 +88,7 @@ function ModeControl({ policy }: { policy: Policy }) {
           variant="outline"
           value={policy.mode}
           onValueChange={pick}
-          disabled={saving}
+          disabled={saving || !admin}
           aria-label="Autonomy mode"
           className="grid w-full sm:grid-cols-2 lg:grid-cols-4"
         >

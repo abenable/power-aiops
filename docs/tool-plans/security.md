@@ -15,7 +15,7 @@ The threats that matter here:
 - The agent itself. Its key in `~/agent/data/ssh/` on `ctl` logs in to every node as `admin`, who is in the `docker` group (root-equivalent), likely has sudo, and has a shell. Anyone holding `ctl`'s SD card has that key and every secret in `.env`.
 - Text an outsider controls. An SSH username is free text that sshd writes to the journal ("Invalid user ..."), which the model reads through Loki. It can carry instructions (prompt injection) or a password typed into the username prompt.
 - Forged evidence. Loki accepts pushes without authentication on every interface of `ctl`, so anyone on the LAN or campus wifi can write lines labelled `node="pi1"`.
-- An open approval path. The web chat has no login and can approve held actions. AGENTS.md records `WEB_HOST=0.0.0.0` in `ctl`'s `.env`, which binds it on `wlan0` and `tailscale0` too, unless a firewall drops it. Check with `ss -tlnp | grep 3000` on `ctl`.
+- The web approval path. The web app needs a sign-in, with admin and operator roles ([web.md](../web.md#signing-in-and-roles)), but it serves plain HTTP, so on the LAN or the router's wifi a captured session cookie can approve held actions. AGENTS.md records `WEB_HOST=0.0.0.0` in `ctl`'s `.env`, which binds it on `wlan0` and `tailscale0` too, unless a firewall drops it. Check with `ss -tlnp | grep 3000` on `ctl`.
 
 The router (RouterOS 6.42.3, a 2018 release, admin password over SSH with legacy algorithms) is also a target, but its configuration belongs to the network plan and Able. This plan only reads from it.
 
@@ -65,7 +65,7 @@ Interfaces:
 
 - The API stays on 127.0.0.1. `API_KEY` must be set before any wider bind; `/audit` and `/policy` would then show the protect list and every security action.
 - The web chat binds to `192.168.88.10` on `ctl`, not 0.0.0.0, or to loopback with `tailscale serve` on Able's own tailnet once `ctl` moves there. It must never answer on `wlan0` or the Marconi headscale.
-- An approval in the audit log records no person, because the web has no login. Until it has one, access-cutting actions should be approvable only from Discord by Able's user ID (open question 5).
+- An approval from the web app records the signed-in person in the audit log, as `by <email> (<role>)`. Whether access-cutting actions should also need the admin role, or come only from Able's Discord user ID, is open question 5.
 - On `ctl`, an nftables input rule accepting 3100, 9090, 3001, 8080, 9100 and 12345 only from 192.168.88.0/24 shuts out campus wifi and the tailnets. That is a host change, so the node plan may own the rollout; this plan needs it because Loki is the evidence.
 
 The credential check from proposal 3.6 is one `scrub()` function applied in three places: to every tool result in `PolicyMiddleware.awrap_tool_call` (which already sees every tool call, not just actions), to `args` and `detail` before `_insert` writes an audit row, and to exported transcripts and reports. It replaces private key blocks, `Authorization: Bearer` values, `password=`/`token=`/`secret=` pairs, Discord, OpenAI-style and Google API key shapes, JWTs and email addresses, plus the exact values of the agent's own secrets read from settings. It hashes the name in "Invalid user X" lines, which covers raw `query_loki` output as well (proposal 3.10).
@@ -96,7 +96,7 @@ Never, in any mode, enforced in code and again by the wrapper:
    - Expected containers are a setting, `EXPECTED_CONTAINERS`, until `protect.conf` exists. `unexpected_containers` lists what is not expected, with its risks (privileged, host PID, a mount of `/`, or of the Docker socket or the directory holding it), and expected containers that are absent. It is a Docker tool, offered without `NODES` too, when it checks the local Docker host.
 2. Next, still read-only: the `power-aiops` user, wrapper, sudoers line and `protect.conf` on every node; `node_access_inventory`; the agent switches to the forced-command key.
 3. Then the responses at recommend: `block_address`, `remove_authorized_key`, `lock_account`, `kill_session` and their rollbacks, each tested on the spare node first (proposal 3.9).
-4. Later: `isolate_node`, `lan_devices`, the Docker API filter, and a web login.
+4. Later: `isolate_node`, `lan_devices` and the Docker API filter.
 
 ## 7. Tests
 
@@ -123,7 +123,7 @@ On the spare node (proposal 3.9), without locking anyone out:
 2. Can the laptop have a fixed lease on the testbed LAN, so the protect list can name its address? Whose other keys and devices belong on the list (Patrick's, Peter's)?
 3. May `WEB_HOST` on `ctl` change from 0.0.0.0 to 192.168.88.10 now? Who else has the "Marconi" SSID password?
 4. Does `admin` have passwordless sudo, and is password SSH login on? The inventory will answer this; the plan assumes the worst until then.
-5. Should access-cutting approvals come only from your Discord user ID until the web has a login?
+5. The web now has a login with admin and operator roles. Should access-cutting approvals need the admin role, or come only from your Discord user ID?
 6. Should security actions share `max_actions_per_incident` (3), or have their own budget? Blocking several sources in one incident would use it up.
 7. Is a Docker API filter worth building for the project, or is "the policy and the wrapper limit the model, not a compromised `ctl`" acceptable as a stated limitation?
 8. Do security tasks belong in the benchmark? The proposal's catalogue covers faults and power events only, so adding them would mean a Chapter 3 change agreed with the supervisors.

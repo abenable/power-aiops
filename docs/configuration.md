@@ -151,9 +151,24 @@ daily one, both at the same hour.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `API_HOST` | `0.0.0.0` | Interface `power-aiops api` binds. Compose overrides the default to `127.0.0.1`. |
+| `API_HOST` | `127.0.0.1` | Interface `power-aiops api` binds. Without `API_KEY` it refuses to start on anything but loopback. |
 | `API_PORT` | `8000` | Port `power-aiops api` binds. |
 | `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. |
+
+## The web app
+
+Compose passes these to `web` and nothing else from `.env` except `API_KEY` and
+`API_PORT`. See [web.md](web.md) for signing in and the two roles.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WEB_HOST` / `WEB_PORT` | `127.0.0.1` / `3000` | Where the web server listens. |
+| `BETTER_AUTH_SECRET` | unset | Signs the session cookies. Required: the production server refuses to start without it, or with one shorter than 32 characters. Make one with `openssl rand -base64 32`. Changing it signs everyone out. |
+| `BETTER_AUTH_URL` | unset | The address people usually open, for example `http://192.168.88.10:3000`. With an `http://` address the cookies work without HTTPS. Unset, each request's own address is used and accepted, which suits development. |
+| `BETTER_AUTH_TRUSTED_ORIGINS` | unset | Every other address the app is opened at, comma separated, for example `http://ctl:3000,http://100.69.79.54:3000`. With `BETTER_AUTH_URL` set, signing in from an address that is in neither fails with "Invalid origin". |
+
+Users and sessions are kept in `data/web/auth.db` (Compose mounts `./data/web`
+into the container as `/app/data`).
 
 ## Storage
 

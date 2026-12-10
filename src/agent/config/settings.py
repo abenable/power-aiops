@@ -99,7 +99,7 @@ class Settings(BaseSettings):
     # Where the agent's own SSH logins come from (ctl: loopback, cable, wifi). Its key from anywhere else is flagged.
     agent_source_addresses: str = "127.0.0.1 192.168.88.10 192.168.88.20"
 
-    api_host: str = "0.0.0.0"
+    api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_key: str = Field(default="", validation_alias="API_KEY")
 

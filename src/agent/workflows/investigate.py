@@ -120,6 +120,7 @@ async def stream_investigation(
     tools: list[str] | None = None,
     approval: bool = False,
     decisions: dict[str, bool] | None = None,
+    by: str | None = None,
 ):
     """Answer like ``investigate``, yielding ``(event, data)`` pairs as the agent works.
 
@@ -129,6 +130,7 @@ async def stream_investigation(
 
     ``tools`` narrows the agent to those tool names. To resume a paused run, pass
     ``decisions`` (tool call id -> approved) instead of a question; a call left out is rejected.
+    ``by`` names who decided, for the audit log.
     """
     config = thread_config(thread_id)
     thread = config["configurable"]["thread_id"]
@@ -147,7 +149,8 @@ async def stream_investigation(
             raise _Refused("Approve or deny the pending tool calls first.")
         payload = (
             Command(resume={"decisions": [
-                {"type": "approve"} if decisions.get(c["id"]) else {"type": "reject", "message": _DENIED}
+                ({"type": "approve"} if decisions.get(c["id"]) else {"type": "reject", "message": _DENIED})
+                | ({"by": by} if by else {})
                 for c in waiting
             ]})
             if decisions is not None
