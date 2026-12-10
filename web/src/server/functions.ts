@@ -3,7 +3,7 @@ import { getCookie, getRequest, setResponseStatus } from '@tanstack/react-start/
 import { APIError } from 'better-auth/api'
 import { z } from 'zod'
 import type { AgentTool, Thread, TranscriptMessage } from '@/lib/transcript'
-import { sourceOf } from '@/lib/transcript'
+import { WEB_THREAD, sourceOf } from '@/lib/transcript'
 import type { AgentNode } from '@/components/node-table'
 import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
@@ -21,11 +21,14 @@ async function allowed(permissions: Parameters<typeof can>[1]) {
   throw new Error(user ? 'Only an admin can do that.' : 'Sign in first.')
 }
 
-// Discord DM transcripts are for admins only: there is no link from a Discord id to a web user.
-// The API omits them unless asked, and is asked only for an admin.
+// Discord DM transcripts, and the audit rows of DM runs, are for admins only: there is no link from a
+// Discord id to a web user. The API omits them unless asked, and is asked only for an admin.
+async function seesDMs() {
+  return (await signedInUser(getRequest().headers))?.role === 'admin'
+}
+
 async function dmQuery() {
-  const user = await signedInUser(getRequest().headers)
-  return user?.role === 'admin' ? '?include_dm=true' : ''
+  return (await seesDMs()) ? '?include_dm=true' : ''
 }
 
 // null on the sign-in page; the request middleware keeps everyone else out of the rest.
@@ -74,7 +77,7 @@ export const getThread = createServerFn()
 
 // The chat's Stop: closing the response leaves the run going, so this stops it (and anything queued behind it).
 export const stopRun = createServerFn({ method: 'POST' })
-  .validator(z.object({ threadId: z.string().regex(/^web-[\w-]{1,64}$/) }))
+  .validator(z.object({ threadId: z.string().regex(WEB_THREAD) }))
   .handler(async ({ data }) => {
     // Any role may chat, so any role may stop its own chat's run.
     if (!(await signedInUser(getRequest().headers))) {
@@ -151,6 +154,7 @@ export const listAudit = createServerFn()
   .handler(async ({ data }) => {
     const query = new URLSearchParams({ limit: String(data.limit) })
     if (data.threadId) query.set('thread_id', data.threadId)
+    if (await seesDMs()) query.set('include_dm', 'true')
     return (await agentJson<{ entries: Array<AuditEntry> }>(`/audit?${query}`)).entries
   })
 

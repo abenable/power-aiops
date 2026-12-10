@@ -213,3 +213,24 @@ def test_discord_dms_are_listed_and_read_only_for_an_admin(monkeypatch):
     # Its stored stream events too, which replay the run's tool calls and tokens.
     assert client.get("/threads/111/stream?after=0").status_code == 404
     assert client.get("/threads/111/stream?after=0&include_dm=true").status_code == 200
+
+
+def test_the_audit_rows_of_discord_dm_runs_are_for_an_admin_only(monkeypatch):
+    """The same rule as the transcripts: a DM run's actions and the notes it wrote to memory hold what was said there."""
+    from agent import policy
+
+    monkeypatch.setattr(api.settings, "api_key", "")
+    use_fake_llm(monkeypatch, FlatLLM("ok"))
+    for thread_id, surface in (("111", "discord-dm"), ("bg:111:1", "discord-dm"), ("222", "discord-channel"), ("web-9", "web")):
+        asyncio.run(investigate.investigate("hi", thread_id, actor="user:discord:42", surface=surface))
+        policy.record(thread_id, {"id": f"c-{thread_id}", "name": "write_memory", "args": {"scope": "user"}}, "memory",
+                      detail="pager: a private number")
+    client = TestClient(api.app)
+
+    def threads(query=""):
+        return [e["thread_id"] for e in client.get(f"/audit{query}").json()["entries"]]
+
+    assert threads() == ["web-9", "222"]
+    assert threads("?include_dm=true") == ["web-9", "222", "bg:111:1", "111"]
+    assert threads("?thread_id=111") == []
+    assert threads("?thread_id=111&include_dm=true") == ["111"]

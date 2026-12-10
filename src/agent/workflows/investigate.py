@@ -11,7 +11,7 @@ from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
-from agent.runtime import STOPPED, Busy, Halted, supervisor
+from agent.runtime import STOPPED, Busy, Halted, delegated_by, supervisor
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS
 
@@ -230,7 +230,9 @@ async def stream_investigation(
             if decisions is not None
             else {"messages": [HumanMessage(content=question)]}
         )
-        supervisor.submit(payload, config, interrupt=interrupt)
+        # A delegated run that a person's decision resumes still answers the conversation that delegated it.
+        parent = delegated_by(thread) if decisions is not None else None
+        supervisor.submit(payload, config, interrupt=interrupt, parent=parent)
         async for _, event, data in supervisor.tail(thread, run_id=config["configurable"]["run_id"]):
             yield event, data
         return

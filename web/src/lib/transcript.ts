@@ -29,14 +29,18 @@ export type TranscriptMessage = {
 export type AgentTool = {
   name: string
   description: string
-  backend: 'docker' | 'nodes' | 'prometheus' | 'loki' | 'actions' | 'power'
+  backend: 'docker' | 'nodes' | 'prometheus' | 'loki' | 'network' | 'actions' | 'power' | 'agent'
   reversible?: boolean
 }
 
 export type Source = 'web' | 'discord' | 'other'
 
+// A web chat, or a background run one of them delegated (`bg:web-…:n`): the web opens both as a chat,
+// so an action the background run holds can be approved there.
+export const WEB_THREAD = /^(?:web-[\w-]{1,64}|bg:web-[\w-]{1,64}:\d{1,4})$/
+
 export const sourceOf = (threadId: string): Source =>
-  threadId.startsWith('web-') ? 'web' : /^\d{15,20}$/.test(threadId) ? 'discord' : 'other'
+  WEB_THREAD.test(threadId) ? 'web' : /^\d{15,20}$/.test(threadId) ? 'discord' : 'other'
 
 export const newThreadId = () => `web-${crypto.randomUUID()}`
 

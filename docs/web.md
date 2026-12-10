@@ -37,21 +37,25 @@ above), `/digest [daily|weekly]`, `/help`, and `/watch` / `/unwatch <container>`
 it asks before each one.
 
 Web conversations use thread ids starting `web-`, so they never share memory
-with a Discord channel. Discord and API threads open read-only as transcripts;
-continuing them from the web would write into that channel's history. Command
+with a Discord channel. A background run that a web chat delegated
+(`bg:web-<id>:<n>`) opens as a chat too, so an action it holds can be approved
+there; the Overview's Review button goes to it. Discord and API threads open
+read-only as transcripts; continuing them from the web would write into that
+channel's history. Command
 results are not stored in agent memory, so a reloaded chat shows the
 investigations but not the command output.
 
-Discord DMs are for admins only. History lists them, and their transcripts
-open, only for an admin; for an operator the API leaves them out and answers
-`404`. There is no link from a Discord account to a web user, so "only the
+Discord DMs are for admins only. History lists them, their transcripts open,
+and the Actions page and a transcript's audit panel show their runs' audit rows
+(actions, and the notes written to memory) only for an admin; for an operator
+the API leaves them out and answers `404`. There is no link from a Discord account to a web user, so "only the
 person who wrote it" cannot be checked, and the rule is admins instead. A thread
 counts as a DM when any run on it came from one, a delegated run of a DM
 included. A Discord thread that no run has recorded as a shared channel, such as
 one from before runs carried a surface, counts as a DM too. Shared-channel,
 web, API and runtime threads stay open to every signed-in user. The web server
-sets the API's `include_dm` for an admin; anyone holding the API key can set it
-too.
+sets the API's `include_dm` (on `/threads`, `/threads/{id}` and `/audit`) for an
+admin; anyone holding the API key can set it too.
 
 ## Signing in and roles
 
@@ -148,6 +152,29 @@ npm run dev                     # http://localhost:3000
 
 `npm test` runs the transcript and command-parsing tests and the role checks
 (against an in-memory database), and `npm run typecheck` checks types.
+
+To look at a page without touching a running agent, its secrets or its users,
+run both halves on spare ports against scratch files. `PYTHON_DOTENV_DISABLED=1`
+and `env -i` keep the repository's `.env` out; the model address points
+nowhere, so no run can reach a model. From the repository root:
+
+```bash
+S=/tmp/scratch && mkdir -p $S/data && cp policy.toml $S/
+openssl rand -hex 16 > $S/key && openssl rand -hex 32 > $S/secret && openssl rand -hex 12 > $S/pw
+(cd $S && env -i HOME=$HOME PATH=$PATH PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///$S/data/agent.db \
+  POLICY_FILE=$S/policy.toml API_KEY=$(cat $S/key) LLM_PROVIDER=openai LLM_BASE_URL=http://127.0.0.1:9/v1 \
+  DOCKER_HOST=tcp://127.0.0.1:9 $OLDPWD/.venv/bin/python -m uvicorn agent.api:app --port 8765) &
+cd web
+WEB="env -i HOME=$HOME PATH=$PATH AUTH_DB=$S/auth.db BETTER_AUTH_SECRET=$(cat $S/secret) AGENT_API_URL=http://127.0.0.1:8765 API_KEY=$(cat $S/key)"
+$WEB node scripts/users.ts add admin@scratch.test "Scratch Admin" --role admin < $S/pw
+$WEB npx vite dev --port 3765 --strictPort --host 127.0.0.1
+```
+
+Sign in at `http://127.0.0.1:3765/login` with the password in `$S/pw`. For a
+screenshot, start `google-chrome --headless=new --remote-debugging-port=9333`
+and drive it over the DevTools protocol: post the sign-in to
+`/api/auth/sign-in/email` from the login page, open the page, then
+`Page.captureScreenshot`.
 
 ## Deploying it
 

@@ -25,6 +25,10 @@ test('commands parse with arguments and ignore unknown slashes', () => {
 
 test('sources come from the thread id', () => {
   assert.equal(sourceOf('web-1f2e'), 'web')
+  // A background run a web chat delegated opens as a chat too, so its held actions can be approved.
+  assert.equal(sourceOf('bg:web-1f2e:2'), 'web')
+  assert.equal(sourceOf('bg:1526921636857516062:1'), 'other')
+  assert.equal(sourceOf('bg:web-1f2e'), 'other')
   assert.equal(sourceOf('1526921636857516062'), 'discord')
   assert.equal(sourceOf('harbor'), 'other')
 })
