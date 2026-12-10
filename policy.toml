@@ -78,6 +78,23 @@ mode = "observe"
 target = "*grafana"
 mode = "observe"
 
+# Each node's metrics and log shippers: stopping one would blind the agent to that node.
+[[rule]]
+target = "*/node-exporter"
+mode = "observe"
+
+[[rule]]
+target = "*/cadvisor"
+mode = "observe"
+
+[[rule]]
+target = "*/alloy"
+mode = "observe"
+
+[[rule]]
+target = "*/blackbox"
+mode = "observe"
+
 # ctl's host runs the agent, Prometheus and Loki: no action on the node itself.
 [[rule]]
 target = "node:ctl"

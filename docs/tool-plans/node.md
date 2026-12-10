@@ -65,18 +65,18 @@ log warning refused; exit 2
 
 ## 4. Policy and safety
 
-Targets, matching `network.md`: a whole-node action targets the node's name from `NODES` (`pi1`), and a unit action targets `node/unit` (`pi1/chrony.service`). With `NODES` set, every container name has a `/` and every unit ends in `.service`, so the three kinds of name cannot collide, and the node tools are off without `NODES`. `_target()` reads `container`, else `node` (plus `/unit`), and `decide()` refuses an empty target so that it can never match a `*` rule. The network and power plans need the same change, so make it once. Each tool also refuses anything but an exact node from `NODES` and a unit from its fixed list, as `_exact()` does for containers, so a near-miss name cannot slip past a rule.
+Targets, matching `network.md`: a whole-node action targets `node:<name>` with the node's name from `NODES` (`node:pi1`), and a unit action targets `node:<name>/<unit>` (`node:pi1/chrony.service`). The `node:` prefix keeps a node from matching a container rule of the same name, and the node tools are off without `NODES`. `_target()` reads `container`, else `node` (plus `/unit`), only from the arguments the tool declares, and `decide()` refuses an empty target so that it can never match a `*` rule. The network and power plans need the same change, so make it once. Each tool also refuses anything but an exact node from `NODES` and a unit from its fixed list, as `_exact()` does for containers, so a near-miss name cannot slip past a rule.
 
 The shipped `policy.toml` adds:
 
 ```toml
 # ctl's host runs the agent, Prometheus and Loki: no node action on it, from any plan.
 [[rule]]
-target = "ctl"
+target = "node:ctl"
 mode = "observe"
 
 [[rule]]
-target = "ctl/*.service"
+target = "node:ctl/*"
 mode = "observe"
 
 [[rule]]

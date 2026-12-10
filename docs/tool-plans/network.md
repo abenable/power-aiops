@@ -50,12 +50,12 @@ On the boundaries: blocking hosts, firewall rules and unknown devices in the lea
 
 Read tools are not in `ACTIONS`, so the policy never sees them, as with today's read tools. They still take no free-form host or command: `path_check` targets come from a fixed list, so a log injection cannot steer the agent into probing arbitrary hosts.
 
-Network actions take `node` (and `link`), and their policy target is the node's name from `NODES`. `_target()` should read `container`, else `node`, and refuse an action that has neither, instead of letting an empty string match a `*` rule. The node and power plans need the same change, so make it once. The shipped `policy.toml` would add:
+Network actions take `node` (and `link`), and their policy target is `node:<name>`, with the node's name from `NODES`. `_target()` should read `container`, else `node`, and refuse an action that has neither, instead of letting an empty string match a `*` rule. The node and power plans need the same change, so make it once. The shipped `policy.toml` would add:
 
 ```toml
 [[rule]]
 action = "prefer_link"
-target = "ctl"
+target = "node:ctl"
 mode = "observe"
 
 [[rule]]

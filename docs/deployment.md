@@ -180,9 +180,12 @@ A new variable the web app needs, such as `BETTER_AUTH_SECRET`, has to be in
 the host's `.env` before the commit that needs it reaches `main`: without it
 `web` exits, the health check fails, and the deploy rolls back.
 
-Changes made by hand on the host, such as lowering `mode` in `policy.toml`,
-survive a deploy unless the incoming commit changes the same file. Then the
-fast-forward fails and the script reports it instead of overwriting them.
+The mode in `policy.toml`, whether set from the web or by hand, survives every
+deploy: the script puts the shipped file back, fast-forwards, and sets the mode
+again. When git has replaced `policy.toml`, every container is recreated, since
+a bind mount keeps showing the old file. Any other change made by hand on the
+host survives a deploy unless the incoming commit changes the same file. Then
+the fast-forward fails and the script reports it instead of overwriting it.
 
 GitHub allows 60 unauthenticated API calls an hour per address. The script
 calls the API only while a new commit waits for CI, but if the host shares an
