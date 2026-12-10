@@ -34,7 +34,7 @@ from agent.tools.actions import (
 )
 from agent.runtime import supervisor
 from agent.workflows import investigate
-from tests.conftest import QueueLLM, use_fake_llm
+from tests.conftest import QueueLLM, ToolsSeenLLM, use_fake_llm
 
 # (mode, reversible, a rule names the action) -> verdict
 EXPECTED = {
@@ -263,12 +263,44 @@ def test_observe_gives_the_agent_no_actions_and_keeps_the_read_only_prompt():
 def test_self_heal_runs_a_named_action_and_logs_it(monkeypatch):
     _set_policy(SELF_HEAL)
     ran = _agent_asks_for(monkeypatch, _call())
-    events = _events("lab-api is down", "heal")
+    events = _events("lab-api is down", "heal", actor="user:discord:42", surface="discord-dm")
     assert [name for name, _ in events] == ["tool_call", "tool_result", "token", "done"]
     assert ran == ["pi1/lab-api"]
     assert _audit("heal") == ["started", "done"]
     entry = policy.audit_log("heal")[-1]
     assert (entry["action"], entry["target"], entry["mode"]) == ("restart_container", "pi1/lab-api", "self-heal")
+    # The agent's key did it, tagged with the person the run was for.
+    assert {r["actor"] for r in policy.audit_log("heal")} == {"user:discord:42"}
+
+
+SHARED = set(ACTIONS) | {t.name for t in network.NETWORK_TOOLS}
+
+
+def test_a_shared_discord_channel_is_offered_no_action_and_no_network_tool(monkeypatch):
+    _set_policy('mode = "recommend"')
+    monkeypatch.setattr(network.settings, "prometheus_url", "http://prom")  # network_status is bound
+    seen: list[set] = []
+    use_fake_llm(monkeypatch, ToolsSeenLLM(seen))
+    for surface in ("discord-channel", "discord-dm", "web", "schedule", "api"):
+        asyncio.run(investigate.investigate("status?", f"t-{surface}", surface=surface))
+    channel, dm, *others = seen
+    assert {"restart_container", "network_status", "docker_status"} <= dm
+    assert channel == dm - SHARED and "docker_status" in channel
+    assert all(o == dm for o in others)  # the same tools as configured_tools() binds, and the policy decides
+
+
+def test_a_tool_a_shared_channel_lacks_is_refused_if_the_model_calls_it_anyway(monkeypatch):
+    """The graph would run any tool it holds, offered or not, so the gate refuses it, and never asks first."""
+    _set_policy('mode = "recommend"')  # anywhere else it would wait for a person's approval
+    probe = {"name": "network_status", "args": {}, "id": "n-1", "type": "tool_call"}
+    ran = _agent_asks_for(monkeypatch, _call(), probe)
+    events = _events("restart it", "chan", actor="user:discord:42", surface="discord-channel")
+    assert "approval_required" not in [name for name, _ in events]
+    results = [d for name, d in events if name == "tool_result"]
+    assert [r["status"] for r in results] == ["error", "error"] and ran == []
+    assert all("not available in a shared Discord channel" in r["content"] for r in results)
+    (row,) = policy.audit_log("chan")  # the action is logged; the network read just does not run
+    assert (row["event"], row["action"], row["actor"]) == ("refused", "restart_container", "user:discord:42")
 
 
 def test_recommend_holds_the_action_until_the_operator_approves(monkeypatch):

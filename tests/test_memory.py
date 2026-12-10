@@ -19,7 +19,12 @@ def test_thread_config_defaults_to_a_fresh_thread():
     a = memory.thread_config()["configurable"]["thread_id"]
     b = memory.thread_config()["configurable"]["thread_id"]
     assert a != b
-    assert memory.thread_config("chan-9") == {"configurable": {"thread_id": "chan-9"}}
+    assert memory.thread_config("chan-9") == {"configurable": {
+        "thread_id": "chan-9", "actor": "local", "surface": "api", "agent_id": "power-aiops",
+        "agent_env": memory.settings.agent_env,  # AGENT_ENV, `production` unless set
+    }}
+    dm = memory.thread_config("9", actor="user:discord:42", surface="discord-dm")["configurable"]
+    assert (dm["actor"], dm["surface"]) == ("user:discord:42", "discord-dm")
 
 
 def test_memory_persists_across_connections(monkeypatch, tmp_database):

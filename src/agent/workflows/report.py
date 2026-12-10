@@ -25,6 +25,6 @@ def report_question(service: str) -> str:
     return _REPORT_TEMPLATE.format_messages(service=service)[0].content
 
 
-async def report(service: str) -> str:
+async def report(service: str, *, actor: str = "local", surface: str = "api") -> str:
     """Generate a structured incident report for one service, on its own thread ``report:{service}``."""
-    return await investigate(report_question(service), thread_id=f"report:{service}")
+    return await investigate(report_question(service), thread_id=f"report:{service}", actor=actor, surface=surface)

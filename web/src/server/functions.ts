@@ -21,6 +21,13 @@ async function allowed(permissions: Parameters<typeof can>[1]) {
   throw new Error(user ? 'Only an admin can do that.' : 'Sign in first.')
 }
 
+// Discord DM transcripts are for admins only: there is no link from a Discord id to a web user.
+// The API omits them unless asked, and is asked only for an admin.
+async function dmQuery() {
+  const user = await signedInUser(getRequest().headers)
+  return user?.role === 'admin' ? '?include_dm=true' : ''
+}
+
 // null on the sign-in page; the request middleware keeps everyone else out of the rest.
 export const getUser = createServerFn().handler(async () => {
   const user = await signedInUser(getRequest().headers)
@@ -37,7 +44,7 @@ export const listThreads = createServerFn()
     }),
   )
   .handler(async ({ data }) => {
-    const { threads } = await agentJson<{ threads: Array<Thread> }>('/threads')
+    const { threads } = await agentJson<{ threads: Array<Thread> }>(`/threads${await dmQuery()}`)
     const q = data.q?.toLowerCase()
     const matching = threads.filter(
       (t) =>
@@ -57,7 +64,7 @@ export const getThread = createServerFn()
   .handler(async ({ data }) => {
     try {
       return await agentJson<{ messages: Array<TranscriptMessage>; awaiting_approval: Array<string>; running: boolean }>(
-        `/threads/${encodeURIComponent(data.threadId)}`,
+        `/threads/${encodeURIComponent(data.threadId)}${await dmQuery()}`,
       )
     } catch (error) {
       if (error instanceof AgentApiError && error.status === 404) return null

@@ -10,9 +10,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agent import outbox
 from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
+from agent.normalize import AmbiguousName
 from agent.policy import MODES, audit_log, halted, load_policy, set_halt, set_mode
 from agent.runtime import Busy, Halted, supervisor
 from agent.tools import (
@@ -37,7 +39,7 @@ from agent.watchlist.repository import (
     list_watched_containers,
     remove_watched_container,
 )
-from agent.workflows.conversations import awaiting_approval, list_threads, read_thread
+from agent.workflows.conversations import admin_only, awaiting_approval, list_threads, read_thread
 from agent.workflows.investigate import investigate, start, stream_investigation
 from agent.workflows.report import report, report_question
 
@@ -69,6 +71,13 @@ app = FastAPI(
 guarded = [Depends(require_key)]
 
 
+# Who a run is for and where it came from, as the client says: the bot (`user:discord:<id>`, a DM or a channel)
+# and the web server (`user:<email>` from the session, `web`). Trusted as far as the API key is, like X-Operator.
+# `local` is a caller that named no one; the service identity and the `schedule` surface are the tick's own.
+Actor = Field(default="local", pattern=r"^(local|user:\S{1,320})$")
+Surface = Literal["discord-dm", "discord-channel", "web", "api"]
+
+
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     thread_id: str | None = Field(default=None, max_length=100)
@@ -76,6 +85,8 @@ class Question(BaseModel):
     wait: bool = True
     # Stop the run already on the thread; this question goes next. Otherwise it waits its turn.
     interrupt: bool = False
+    actor: str = Actor
+    surface: Surface = "api"
 
     @model_validator(mode="after")
     def _thread_to_reply_on(self):
@@ -85,16 +96,17 @@ class Question(BaseModel):
 
 
 class StreamRequest(BaseModel):
-    # A client asking for approval must never be silently ignored, so unknown fields are an error.
+    # Unknown fields are an error, not ignored: an older client that still sends `approval` or `tools` is told
+    # that the policy alone decides what asks first, and that the tool list is no longer the client's to choose.
     model_config = ConfigDict(extra="forbid")
 
     question: str | None = Field(default=None, min_length=1, max_length=2000)
     thread_id: str | None = Field(default=None, max_length=100)
-    tools: list[str] | None = Field(default=None, max_length=50)
-    approval: bool = False
     decisions: dict[str, bool] | None = None
     report: str | None = Field(default=None, min_length=1, max_length=200)
     interrupt: bool = False
+    actor: str = Actor
+    surface: Surface = "api"
 
     @model_validator(mode="after")
     def _one_request(self):
@@ -107,6 +119,8 @@ class StreamRequest(BaseModel):
 
 class ServiceRequest(BaseModel):
     service: str = Field(min_length=1, max_length=200)
+    actor: str = Actor
+    surface: Surface = "api"
 
 
 class ModeRequest(BaseModel):
@@ -228,10 +242,11 @@ async def run_investigation(body: Question) -> Answer | Submitted:
     With ``wait: false`` the run is queued and this returns at once: 409 while halted, 429 when
     the thread already has too many waiting. The reply goes to the thread's Discord channel.
     """
+    who = {"actor": body.actor, "surface": body.surface}
     if body.wait:
-        return Answer(answer=await investigate(body.question, thread_id=body.thread_id, interrupt=body.interrupt))
+        return Answer(answer=await investigate(body.question, thread_id=body.thread_id, interrupt=body.interrupt, **who))
     try:
-        return Submitted(**start(body.question, body.thread_id, interrupt=body.interrupt))
+        return Submitted(**start(body.question, body.thread_id, interrupt=body.interrupt, **who))
     except Halted as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Busy as exc:
@@ -240,7 +255,8 @@ async def run_investigation(body: Question) -> Answer | Submitted:
 
 @app.get("/tools", dependencies=guarded, tags=["agent"])
 async def tools() -> dict:
-    """The tools the agent can use here, for narrowing a streamed investigation."""
+    """The tools the agent can use here, with what each reads or does. A run's own list is narrowed by where it
+    came from (a shared Discord channel gets no action and no network tool), not by the client."""
 
     def backend(tool) -> str:
         if tool in NODE_TOOLS:
@@ -277,25 +293,22 @@ Operator = Header(default=None, alias="X-Operator", max_length=320)
 async def stream_investigate(body: StreamRequest, operator: str | None = Operator) -> StreamingResponse:
     """The same investigation as ``/investigate``, streamed as server-sent events.
 
-    ``tools`` narrows the agent to those tools. With ``approval`` the run pauses before
-    every tool call (event ``approval_required``); resume it by sending ``decisions``.
-    ``report`` (a service name) asks the ``/report`` incident-report question instead.
-    The run waits behind one already on the thread, unless ``interrupt`` stops that one.
-    A client that disconnects ends this response only; ``GET /threads/{thread_id}/stream`` follows the run again.
+    The run pauses where the policy holds an action for approval (event ``approval_required``);
+    resume it by sending ``decisions``. ``report`` (a service name) asks the ``/report``
+    incident-report question instead. The run waits behind one already on the thread, unless
+    ``interrupt`` stops that one. A client that disconnects ends this response only;
+    ``GET /threads/{thread_id}/stream`` follows the run again.
     """
-    available = {t.name for t in configured_tools()}
-    if unknown := sorted(set(body.tools or []) - available):
-        raise HTTPException(status_code=422, detail=f"unknown or unconfigured tools: {', '.join(unknown)}")
 
     async def events():
         async for event, data in stream_investigation(
             report_question(body.report) if body.report else body.question,
             thread_id=body.thread_id,
-            tools=body.tools,
-            approval=body.approval,
             decisions=body.decisions,
             by=operator,
             interrupt=body.interrupt,
+            actor=body.actor,
+            surface=body.surface,
         ):
             yield f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -309,7 +322,7 @@ async def stream_investigate(body: StreamRequest, operator: str | None = Operato
 @app.post("/report", dependencies=guarded, response_model=Answer, tags=["agent"])
 async def run_report(body: ServiceRequest) -> Answer:
     """Generate a structured incident report for one service."""
-    return Answer(answer=await report(body.service))
+    return Answer(answer=await report(body.service, actor=body.actor, surface=body.surface))
 
 
 @app.get("/digest/{kind}", dependencies=guarded, tags=["agent"])
@@ -375,17 +388,24 @@ async def audit(thread_id: str | None = None, limit: int = Query(500, ge=1, le=1
     return {"entries": [{**e, "args": json.loads(e["args"])} for e in entries]}
 
 
+# Discord DMs are for an admin only; the web server, which knows the signed-in user's role, sets it for one.
+IncludeDM = Query(False, description="Include Discord DM threads (`list_threads`). The web server sets it for an admin.")
+
+
 @app.get("/threads", dependencies=guarded, tags=["conversations"])
-async def threads() -> dict:
-    """Every stored conversation (Discord channels, DMs, and API threads), most recent first."""
-    found = await list_threads()
+async def threads(include_dm: bool = IncludeDM) -> dict:
+    """Every stored conversation (Discord channels, web and API threads, and with ``include_dm`` DMs), most recent first."""
+    found = await list_threads(include_dm=include_dm)
     return {"count": len(found), "threads": found}
 
 
 @app.get("/threads/{thread_id}", dependencies=guarded, tags=["conversations"])
-async def thread(thread_id: str) -> dict:
-    """The full transcript of one conversation, and any tool calls still awaiting approval."""
-    messages = await read_thread(thread_id)
+async def thread(thread_id: str, include_dm: bool = IncludeDM) -> dict:
+    """The full transcript of one conversation, and any tool calls still awaiting approval.
+
+    A Discord DM is a 404 without ``include_dm``, as if it did not exist.
+    """
+    messages = None if not include_dm and admin_only([thread_id]) else await read_thread(thread_id)
     if messages is None:
         raise HTTPException(status_code=404, detail=f"no conversation '{thread_id}'")
     return {
@@ -434,14 +454,42 @@ async def get_watchlist() -> dict:
 
 @app.post("/watchlist", dependencies=guarded, status_code=201, tags=["watchlist"])
 async def add_to_watchlist(body: WatchRequest) -> dict:
-    """Pin a container into monitoring scope."""
-    return {"container": body.container, "added": add_watched_container(body.container)}
+    """Pin a container into monitoring scope, by its exact name (a partial or separator-variant name is resolved).
+
+    404 when no container matches, 409 when several do, 503 when Docker does not answer.
+    """
+    try:
+        exact = await docker.resolve_container_name(body.container)
+    except AmbiguousName as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"docker unavailable: {exc}") from exc
+    if exact is None:
+        raise HTTPException(status_code=404, detail=f"no container matching '{body.container}'")
+    return {"container": exact, "added": add_watched_container(exact)}
 
 
 @app.delete("/watchlist/{container}", dependencies=guarded, tags=["watchlist"])
 async def remove_from_watchlist(container: str) -> dict:
-    """Unpin a container, matching the stored name separator-agnostically."""
-    stored = find_watched_container(container)
+    """Unpin a container, matching the stored name separator-agnostically. 409 when several match."""
+    try:
+        stored = find_watched_container(container)
+    except AmbiguousName as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if stored is None:
         raise HTTPException(status_code=404, detail=f"'{container}' is not on the watch list")
     return {"container": stored, "removed": remove_watched_container(stored)}
+
+
+# The bot's side of the outbox: it holds no database of its own, so it reads and marks rows here.
+@app.get("/outbox", dependencies=guarded, tags=["discord"])
+async def get_outbox() -> dict:
+    """What the API has for Discord that is not posted yet, oldest first: alerts, status, digests, replies."""
+    return {"rows": outbox.pending()}
+
+
+@app.post("/outbox/{row_id}/delivered", dependencies=guarded, tags=["discord"])
+async def outbox_delivered(row_id: int) -> dict:
+    """Mark a row posted, or never postable (its channel is gone): it leaves ``GET /outbox``."""
+    outbox.delivered(row_id)
+    return {"id": row_id}

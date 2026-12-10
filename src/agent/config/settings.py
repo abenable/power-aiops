@@ -78,6 +78,8 @@ class Settings(BaseSettings):
     # Model calls allowed across every run in the last hour; the hook in agent/policy.py ends a run at the cap.
     max_model_calls_per_hour: int = 120
     max_context_tokens: int = 12000
+    # Stored on every run, so the runs of a lab and of production are told apart in one log.
+    agent_env: str = "production"
     loki_max_limit: int = 500
     range_max_hours: int = 6
 
@@ -157,6 +159,11 @@ if not DB_PATH.is_absolute():
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 MEMORY_DB_PATH = DB_PATH.with_name("memory.db")
+
+# The agent every run, audit row and memory file belongs to; one agent writes this database.
+AGENT_ID = "power-aiops"
+# Who the runs and actions nobody sent are for: schedules, incidents, the dream, the outage fallback.
+SERVICE = f"service:{AGENT_ID}"
 
 POLICY_PATH = Path(settings.policy_file)
 if not POLICY_PATH.is_absolute():

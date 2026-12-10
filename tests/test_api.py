@@ -64,17 +64,25 @@ def test_services_lists_names_and_endpoints(client):
     assert body["endpoints"] == {"prom": "http://p/-/healthy"}
 
 
-def test_investigate_passes_the_question_through(client, monkeypatch):
-    seen = {}
+def test_investigate_passes_the_question_and_who_asked_through(client, monkeypatch):
+    seen = []
 
-    async def _fake(question, thread_id=None, interrupt=False):
-        seen["question"], seen["thread_id"] = question, thread_id
+    async def _fake(question, thread_id=None, interrupt=False, **who):
+        seen.append((question, thread_id, who))
         return "loki is down"
 
     monkeypatch.setattr(api, "investigate", _fake)
     body = client.post("/investigate", json={"question": "what is down?", "thread_id": "t1"}).json()
     assert body["answer"] == "loki is down"
-    assert seen == {"question": "what is down?", "thread_id": "t1"}
+    discord = {"actor": "user:discord:42", "surface": "discord-channel"}
+    assert client.post("/investigate", json={"question": "and now?", "thread_id": "t1", **discord}).status_code == 200
+    assert seen == [
+        ("what is down?", "t1", {"actor": "local", "surface": "api"}),  # a caller that named no one
+        ("and now?", "t1", discord),
+    ]
+    # The service identity and the schedule surface are the tick's own; a client cannot claim them.
+    for claim in ({"actor": "service:power-aiops"}, {"actor": "able"}, {"surface": "schedule"}):
+        assert client.post("/investigate", json={"question": "q", **claim}).status_code == 422
 
 
 def test_report_passes_the_service_through(client, monkeypatch):
@@ -96,7 +104,10 @@ def test_events_window_is_bounded(client):
 
 
 def test_watchlist_add_then_remove(client):
-    assert client.post("/watchlist", json={"container": "lab-agent-bot"}).status_code == 201
+    # A partial name is resolved against every container, as the bot's /watch did before it lost the socket.
+    added = client.post("/watchlist", json={"container": "agent_bot"})
+    assert added.status_code == 201 and added.json() == {"container": "lab-agent-bot", "added": True}
+    assert client.post("/watchlist", json={"container": "nope"}).status_code == 404
     assert "lab-agent-bot" in client.get("/watchlist").json()["containers"]
     # separator-agnostic, the same rule the slash command uses
     assert client.delete("/watchlist/lab_agent_bot").json()["removed"] is True
@@ -127,6 +138,7 @@ def test_api_key_gates_every_route_except_health(monkeypatch, client):
         ("post", "/watchlist"), ("delete", "/watchlist/loki"),
         ("get", "/threads"), ("get", "/threads/any"), ("get", "/tools"),
         ("get", "/policy"), ("put", "/policy/mode"), ("get", "/audit"),
+        ("get", "/outbox"), ("post", "/outbox/1/delivered"),
     ]
     for method, path in guarded:
         kwargs = {"json": {}} if method in ("post", "put") else {}

@@ -3,7 +3,6 @@
 import httpx2 as httpx
 
 from agent.config.settings import settings
-from agent.tools.docker import container_name
 
 
 async def api_request(method: str, path: str, *, timeout=10, by: str | None = None, **kwargs) -> httpx.Response:
@@ -17,9 +16,15 @@ async def api_request(method: str, path: str, *, timeout=10, by: str | None = No
     return r
 
 
-async def submit(question: str, thread_id: str) -> None:
+def who(user, guild) -> dict:
+    """The actor and surface a run gets from Discord: the person, and whether it is their DM or a shared channel.
+    In a shared channel the agent has no tool that acts and no network tool."""
+    return {"actor": f"user:discord:{user.id}", "surface": "discord-dm" if guild is None else "discord-channel"}
+
+
+async def submit(question: str, thread_id: str, **who) -> None:
     """Queue a question on the agent through the API and return at once; the reply comes back on the outbox."""
-    await api_request("POST", "/investigate", json={"question": question, "thread_id": thread_id, "wait": False})
+    await api_request("POST", "/investigate", json={"question": question, "thread_id": thread_id, "wait": False, **who})
 
 
 def refusal(exc: Exception) -> str:
@@ -32,20 +37,20 @@ def refusal(exc: Exception) -> str:
     return str(exc)
 
 
-async def ask(question: str, thread_id: str | None = None) -> str:
+async def ask(question: str, thread_id: str | None = None, **who) -> str:
     """Put a question to the agent through the API and wait for the answer, however long the run takes."""
     r = await api_request(
-        "POST", "/investigate", json={"question": question, "thread_id": thread_id},
+        "POST", "/investigate", json={"question": question, "thread_id": thread_id, **who},
         timeout=httpx.Timeout(10, read=None),
     )
     return r.json()["answer"]
 
 
 def format_container_list(items: list[dict]) -> str:
-    """Render container list grouped by state (running, exited, etc.)."""
+    """Render the API's container rows (``name``, ``state``, ``status``) grouped by state (running, exited, etc.)."""
     groups: dict[str, list[dict]] = {}
     for c in items:
-        state = (c.get("State") or "unknown").lower()
+        state = (c.get("state") or "unknown").lower()
         groups.setdefault(state, []).append(c)
 
     order = sorted(groups.keys(), key=lambda s: (0 if s == "running" else 1, s))
@@ -55,7 +60,7 @@ def format_container_list(items: list[dict]) -> str:
         containers = groups[state]
         lines.append(f"**{state.capitalize()}** ({len(containers)})")
         for c in containers:
-            lines.append(f"- `{container_name(c)}` — {c.get('Status', '')}")
+            lines.append(f"- `{c['name']}` — {c.get('status', '')}")
         lines.append("")
     return "\n".join(lines).strip()
 

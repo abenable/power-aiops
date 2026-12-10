@@ -152,6 +152,13 @@ the status clock still posts, since it calls no model. A row whose thread still
 has a run going queues behind it, so a follow-up the heartbeat asked for runs
 after the next heartbeat, not beside it. Schedules start background runs.
 
+Every scheduled run, and every incident run, acts as `service:power-aiops`, not
+as the person who was last on the thread or who asked the agent to schedule it.
+An `agent` row also keeps the surface it was set from: one set in a shared
+Discord channel fires on `discord-channel`, with no action and no network tool;
+every other row fires on `schedule`. See
+[architecture.md](architecture.md#who-a-run-is-for).
+
 | Kind | Thread | When | What it does |
 |---|---|---|---|
 | `heartbeat` | `goal:lab` | every 30 minutes | A run with the fresh downtime figure against the goal file (below) |

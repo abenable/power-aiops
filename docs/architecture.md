@@ -37,10 +37,13 @@ agent/runtime.py  the tick
 The agent runs in one process, `power-aiops api` ([api.md](api.md)). Compose
 runs it alongside the bot, bound to loopback. The bot is a client of the API:
 a mention, `/investigate` or `/report` is a request to `POST /investigate` or
-`POST /report`, and `/stop` is a `PUT /policy/mode`. The bot never builds the
-agent or opens its memory. The monitor, the schedules and the outage fallback
-run in the API's tick, which writes what Discord should see to the `outbox`
-table. The bot polls that table every 2 seconds and posts it. The API process
+`POST /report` with the Discord user as the actor, `/stop` is a
+`PUT /policy/mode`, and the other slash commands read or change the watch list,
+the status and the digests through their routes. The bot never builds the
+agent, opens a database or holds a cluster credential. The monitor, the
+schedules and the outage fallback run in the API's tick, which writes what
+Discord should see to the `outbox` table. The bot reads it through
+`GET /outbox` every 2 seconds and posts it. The API process
 never imports discord.py. Alerts reach the outbox with no model call, so an
 alert still goes out when the model is down.
 
@@ -58,7 +61,7 @@ create_agent(
         ModelRetryMiddleware(max_retries=2),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_steps, exit_behavior="end"),
         brake,                               # the halt and the hourly model-call cap
-        bind_by_kind,                        # stay_quiet only on heartbeat and scheduled runs
+        bind_by_run,                         # stay_quiet; nothing that acts in a shared channel
         ToolRetryMiddleware(max_retries=1),
         ToolErrorMiddleware(aon_error=_tool_error),
         SummarizationMiddleware(model=init_chat_model(...), ...),
@@ -82,7 +85,7 @@ a second agent. Only the API process calls `get_agent()`.
 | `ModelRetryMiddleware` | Retries a failed model call up to twice. A run that exhausts the retries ends with `Model call failed`. |
 | `ToolCallLimitMiddleware` | Caps a run at `MAX_TOOL_STEPS` **tool calls**. The call that would exceed it is not executed, nor are its siblings on the same message; the run ends with an explanation. |
 | `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it writes the call to `model_calls` (time and thread). It runs before the summarizer, so a halt stops that call too, but the summarizer's calls and `ModelRetryMiddleware`'s retries are not counted. |
-| `bind_by_kind` (`agent/agent.py`) | Before each model call, takes `stay_quiet` out of the tool list unless the run's config says it is a heartbeat run or a run of the agent's own schedule. The runtime puts that kind in the config. |
+| `bind_by_run` (`agent/agent.py`) | Before each model call, narrows the tool list from the run's config. `stay_quiet` stays only on a heartbeat run or a run of the agent's own schedule (the runtime puts that kind in the config). On the `discord-channel` surface it also takes out every action and every network tool. See [Who a run is for](#who-a-run-is-for). |
 | `ToolRetryMiddleware` | Retries a raising tool once before the error is handed on. Covers the transient case — a backend that refuses one connection and answers the next. |
 | `ToolErrorMiddleware` | A tool still raising after its retry becomes a `ToolMessage` the model can read and react to, instead of an exception that kills the turn. |
 | `SummarizationMiddleware` | When the thread passes `MAX_CONTEXT_TOKENS`, older turns are replaced by a summary. That happens in the checkpoint itself, so stored history stays bounded. Runs on `LLM_SUMMARIZER_MODEL` if set. |
@@ -150,9 +153,8 @@ saved, as a resume after a crash can.
 
 Each run has a row in `runs` in `agent.db`: thread, priority, status
 (`queued`, `running`, `done`, `failed`, `cancelled`, or `restarted` when a
-later start picked it up), actor, kind, parent run, tool list, whether it asks
-before every tool call, and the question it started with. The rows stay after
-the run ends.
+later start picked it up), actor, surface, `agent_id`, `agent_env`, kind,
+parent run, and the question it started with. The rows stay after the run ends.
 
 Everything a run streams goes to `run_events`: `token` (answer text, gathered
 for a quarter of a second per row rather than a row per token), `tool_call`,
@@ -170,8 +172,8 @@ from its start. `DELETE /threads/{thread_id}/run` (the web's Stop) cancels it.
 On shutdown the supervisor cancels the runs in flight and leaves their rows
 `running`, sets the queued ones aside as `queued`, and closes the checkpointer.
 On startup it reads those rows. A thread whose last checkpoint still has work
-to do and no interrupt is resumed from that checkpoint, with the same tools and
-approval. That includes a resume that was still queued when the process
+to do and no interrupt is resumed from that checkpoint, for the same actor on
+the same surface. That includes a resume that was still queued when the process
 stopped again. A queued question is asked again, after the resumed run on its
 thread. A thread paused for the operator's approval stays paused until the web
 sends the decision. A run a person stopped is not resumed.
@@ -197,12 +199,46 @@ or the clients following its thread.
 the thread `bg:<parent>:<n>` with `task` as its question and returns that
 thread id at once; the conversation does not wait. When the child ends, the
 supervisor queues a background run on the parent thread whose message carries
-the child's answer. That run has the parent run's kind, tools and approval, so
-a Discord or incident conversation gets the follow-up where it lives, and a web
-conversation's follow-up asks before each tool call like the rest of it. A
-delegated run cannot delegate again, and `delegate` refuses while the agent is
-halted. The child has the default tools and asks only where the policy says;
+the child's answer. That run has the parent run's kind, actor and surface, so a
+Discord or incident conversation gets the follow-up where it lives. A delegated
+run cannot delegate again, and `delegate` refuses while the agent is halted.
+The child runs for the parent's actor on the parent's surface, so a shared
+channel's child has no action either. It asks only where the policy says, and
 nobody could approve its calls from the parent's chat.
+
+### Who a run is for
+
+Every run's config carries `actor`, `surface`, `agent_id` (`power-aiops`) and
+`agent_env` (the `AGENT_ENV` setting, `production` by default), from
+`thread_config()`, and its row in `runs` keeps them.
+
+| Actor | Who |
+|---|---|
+| `user:discord:<id>` | The Discord user who sent the message or slash command. |
+| `user:<email>` | The person signed in to the web app; the web server sets it from the session. |
+| `service:power-aiops` | Nobody: the heartbeat, digests, incidents, the dream, every schedule the agent set (even one a person asked for), and the outage fallback's actions. |
+| `local` | A caller of the API that named no one: a script, the eval, a `curl`. |
+
+The surface is `discord-dm`, `discord-channel`, `web`, `api` or `schedule`.
+The bot sends the actor and the surface it read from the message, and the web
+server sends `web`. The API takes them from the request body and trusts them
+as far as it trusts the API key, as it trusts `X-Operator`; a client cannot
+claim the service actor or the `schedule` surface. `X-Operator` stays the
+audit's "by" on a decision and is not the run's actor.
+
+A shared Discord channel is not one operator, so a run on `discord-channel`
+gets no action and no network tool. `bind_by_run` leaves them out of the tool
+list, and `PolicyMiddleware` refuses a call to one anyway, since the graph runs
+any tool it holds by name. A refused action is logged. Every other surface has
+the same tools, and the policy alone decides what runs, asks or is refused. A
+schedule set in a shared channel fires as the service but keeps the
+`discord-channel` surface, so it gets no action either. A delegated run and the
+answer it sends back keep the parent run's actor and surface.
+
+The agent's own audit rows (`asked`, `refused`, `started`, `done`, `failed`)
+carry the run's actor, so an action shows whom it was for, while the
+`approved` and `rejected` rows name who decided. Every action still uses the
+agent's Docker socket and SSH key, whoever the actor is.
 
 ### The tick
 
@@ -269,8 +305,9 @@ loop ends, or aiosqlite's worker thread hangs the process at exit; the
 supervisor's `stop()` runs it. Long threads stay bounded because
 `SummarizationMiddleware` compresses them in place.
 
-`thread_config(thread_id)` returns `{"configurable": {"thread_id": ...}}`, which
-is the only handle on a conversation. There is deliberately no external API to
+`thread_config(thread_id, actor=..., surface=...)` returns
+`{"configurable": {"thread_id", "actor", "surface", "agent_id", "agent_env"}}`;
+the thread id is the only handle on a conversation. There is deliberately no external API to
 read or delete a stored thread.
 
 ### Memory files
@@ -290,9 +327,9 @@ when the text is empty, and leaves the rest of the file as it is, hand edits
 included. A note is at most 900 characters, so the new note and the old one both
 fit in its audit row, and it may not hold a `## ` line, which would start another
 note. The key and the note go through `scrub()` first.
-User memory needs the run's `actor` in its config, which the identity stage of
-`docs/plans/persistent-agent-runtime.md` adds; until then, and on a service run,
-the tool says there is no person on the run. Each write is an audit row (event
+User memory is keyed on the run's `actor` (see
+[Who a run is for](#who-a-run-is-for)). On a service run the tool says there
+is no person on the run. API callers that name no one share `users/local.md`. Each write is an audit row (event
 `memory`) with the new note and the old one, written in the same transaction as
 the file, so an admin can see what changed.
 
@@ -411,15 +448,17 @@ and `max_actions_per_incident` caps the actions started in one thread. A missing
 or invalid file means observe.
 
 `PolicyMiddleware` in `agent/policy.py` enforces it. Its `after_model` step
-holds the calls the policy sends for confirmation, using the same approve and
-reject decisions as the web chat's approve-every-call option. Its tool-call
-wrapper is the gate: it reads the policy again and runs an action only if the
+holds the calls the policy sends for confirmation, with approve and reject
+decisions. Its tool-call wrapper is the gate: it reads the policy again and runs an action only if the
 policy allows it or the operator approved it, so lowering the mode stops even an
 approved action. A call that was held stays held when the run resumes, so the
 operator's decision is never skipped. Each step goes to the `audit` table in the
 agent database as `asked`, `approved`, `rejected`, `refused`, `started`, `done`
-or `failed`. Every row names the agent (`agent_id`, `power-aiops`) and, where a
-person acted (a decision, a change of mode, a halt), that person (`actor`). Actions are never retried, because a retry could run one twice.
+or `failed`. Every row names the agent (`agent_id`, `power-aiops`) and an
+`actor`: the person who acted on a decision, a change of mode or a halt, and
+the run's actor on the agent's own rows. The gate also refuses an action or
+network tool on a shared Discord channel (see
+[Who a run is for](#who-a-run-is-for)). Actions are never retried, because a retry could run one twice.
 An action whose run is cancelled while it runs (a halt, a shutdown, a client
 leaving) is logged as `failed`, with a note that it may have taken effect.
 
@@ -438,9 +477,9 @@ Thin wrappers that give the shared agent a question and a thread.
 
 | Module | Entry | Notes |
 |---|---|---|
-| `workflows/investigate.py` | `investigate(question, thread_id=None)` | Free-form. A stable `thread_id` gives a conversation; omitting it gives a one-shot thread. |
-| `workflows/report.py` | `report(service)` | Fills an incident-report template and runs it on the thread `report:{service}`, so the next report on that service sees the last one. |
-| `workflows/nl.py` | `handle_message(bot, message)` | DMs and `@mentions`, queued with `POST /investigate` (`wait: false`) on the channel id as the thread. The bot marks the message seen and returns; the answer comes on the outbox. A refused submit gets a reply saying why. |
+| `workflows/investigate.py` | `investigate(question, thread_id=None, *, actor, surface)` | Free-form. A stable `thread_id` gives a conversation; omitting it gives a one-shot thread. |
+| `workflows/report.py` | `report(service, *, actor, surface)` | Fills an incident-report template and runs it on the thread `report:{service}`, so the next report on that service sees the last one. |
+| `workflows/nl.py` | `handle_message(bot, message)` | DMs and `@mentions`, queued with `POST /investigate` (`wait: false`) on the channel id as the thread, as the Discord user on `discord-dm` or `discord-channel`. The bot marks the message seen and returns; the answer comes on the outbox. A refused submit gets a reply saying why. |
 
 The monitor's incident investigation runs on `incident:{rule}` and the weekly
 digest's **Why** on `digest:weekly`, so each continues its own thread. The

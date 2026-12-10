@@ -11,7 +11,7 @@ from langchain_core.tools import tool
 from agent import agent as agent_mod
 from agent import api, runtime
 from agent.workflows import conversations, investigate
-from tests.conftest import QueueLLM, use_fake_llm
+from tests.conftest import FlatLLM, QueueLLM, use_fake_llm
 
 CALL = {"name": "docker_status", "args": {"container": "api"}, "id": "call-1", "type": "tool_call"}
 
@@ -106,50 +106,51 @@ def test_api_streams_server_sent_events_and_serves_transcripts(monkeypatch):
     assert client.get("/threads/nope").status_code == 404
 
 
-def _recording_tool(calls):
+RESTART = {"name": "restart_container", "args": {"container": "api"}, "id": "call-1", "type": "tool_call"}
+
+
+def _held_restart(monkeypatch, calls, answer):
+    """Recommend mode: the policy holds every action for a person, the web's and Discord's runs alike."""
+    from agent import policy
+
     @tool
-    def docker_status(container: str) -> str:
-        """Return the state of a Docker container (read-only)."""
+    def restart_container(container: str) -> str:
+        """Restart a container."""
         calls.append(container)
-        return f"{container}: state=exited"
+        return f"Restarted `{container}`."
 
-    return docker_status
+    policy.POLICY_PATH.write_text('mode = "recommend"\n')
+    use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[RESTART]), AIMessage(content=answer)]))
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "restart_container", restart_container)
 
 
-def test_approval_pauses_before_the_tool_and_runs_it_once_approved(monkeypatch):
+def test_a_held_action_pauses_the_stream_and_runs_once_approved(monkeypatch):
     calls: list[str] = []
-    use_fake_llm(monkeypatch, QueueLLM([
-        AIMessage(content="", tool_calls=[CALL]),
-        AIMessage(content="`api` **exited**."),
-    ]))
-    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", _recording_tool(calls))
+    _held_restart(monkeypatch, calls, "Restarted `api`.")
 
-    paused = _events("is the api up?", "web-a", approval=True)
+    paused = _events("restart the api", "web-a", actor="user:able@example.com", surface="web")
     assert [name for name, _ in paused] == ["tool_call", "approval_required", "done"]
     assert [c["id"] for c in paused[1][1]["tool_calls"]] == ["call-1"]
-    assert "policy" not in paused[1][1]["tool_calls"][0]  # only actions carry a verdict
+    assert paused[1][1]["tool_calls"][0]["policy"]["verdict"] == "ask"
     assert calls == []
     assert asyncio.run(conversations.awaiting_approval("web-a")) == ["call-1"]
 
-    blocked = _events("something else?", "web-a", approval=True)
+    blocked = _events("something else?", "web-a")
     assert blocked[0] == ("error", {"message": "Approve or deny the pending tool calls first."})
 
-    resumed = _events(None, "web-a", approval=True, decisions={"call-1": True})
+    resumed = _events(None, "web-a", decisions={"call-1": True}, by="able@example.com (admin)",
+                      actor="user:able@example.com", surface="web")
     assert [name for name, _ in resumed] == ["tool_result", "token", "done"]
     assert calls == ["api"]
     assert asyncio.run(conversations.awaiting_approval("web-a")) == []
 
 
-def test_a_rejected_call_never_runs_and_the_model_is_told(monkeypatch):
+def test_a_rejected_action_never_runs_and_the_model_is_told(monkeypatch):
     calls: list[str] = []
-    use_fake_llm(monkeypatch, QueueLLM([
-        AIMessage(content="", tool_calls=[CALL]),
-        AIMessage(content="I could not check `api`: the call was denied."),
-    ]))
-    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", _recording_tool(calls))
+    _held_restart(monkeypatch, calls, "I did not restart `api`: the call was denied.")
 
-    _events("is the api up?", "web-b", approval=True)
-    resumed = _events(None, "web-b", approval=True, decisions={"call-1": False})
+    _events("restart the api", "web-b")
+    resumed = _events(None, "web-b", decisions={"call-1": False})
     result = dict(resumed)["tool_result"]
     assert result["status"] == "error" and result["content"].startswith("User rejected the tool call")
     assert calls == []
@@ -158,17 +159,19 @@ def test_a_rejected_call_never_runs_and_the_model_is_told(monkeypatch):
 
 def test_resuming_without_a_paused_run_is_refused(monkeypatch):
     use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="ok")]))
-    events = _events(None, "web-c", approval=True, decisions={"x": True})
+    events = _events(None, "web-c", decisions={"x": True})
     assert events[0] == ("error", {"message": "No tool calls are waiting for approval."})
 
 
-def test_api_lists_tools_and_rejects_unknown_ones(monkeypatch):
+def test_the_client_no_longer_chooses_the_tools_or_asks_before_every_call(monkeypatch):
+    """The policy alone decides what waits for a person, and the run's surface decides its tools. An older
+    client that still sends `tools` or `approval` is told so, not silently ignored."""
     monkeypatch.setattr(api.settings, "api_key", "")
     client = TestClient(api.app)
     names = {t["name"] for t in client.get("/tools").json()["tools"]}
     assert {"docker_status", "docker_logs", "list_services"} <= names
-    bad = client.post("/investigate/stream", json={"question": "q", "tools": ["rm_rf"]})
-    assert bad.status_code == 422 and "rm_rf" in bad.json()["detail"]
+    for old in ({"tools": ["docker_status"]}, {"approval": True}):
+        assert client.post("/investigate/stream", json={"question": "q", **old}).status_code == 422
     assert client.post("/investigate/stream", json={"thread_id": "t"}).status_code == 422
 
 
@@ -188,3 +191,22 @@ def test_stream_rejects_unknown_fields_rather_than_ignoring_them(monkeypatch):
     monkeypatch.setattr(api.settings, "api_key", "")
     client = TestClient(api.app)
     assert client.post("/investigate/stream", json={"question": "q", "aproval": True}).status_code == 422
+
+
+def test_discord_dms_are_listed_and_read_only_for_an_admin(monkeypatch):
+    """There is no link from a Discord id to a web user, so a DM is for a web admin (the web server sets
+    `include_dm` for one). A Discord thread no run has recorded as a shared channel is treated as a DM."""
+    monkeypatch.setattr(api.settings, "api_key", "")
+    use_fake_llm(monkeypatch, FlatLLM("ok"))
+    for thread_id, surface in (("111", "discord-dm"), ("222", "discord-channel"), ("333", "api"), ("web-9", "web")):
+        asyncio.run(investigate.investigate("hi", thread_id, actor="user:discord:42", surface=surface))
+    client = TestClient(api.app)
+
+    def listed(query=""):
+        return sorted(t["thread_id"] for t in client.get(f"/threads{query}").json()["threads"])
+
+    assert listed() == ["222", "web-9"]
+    assert listed("?include_dm=true") == ["111", "222", "333", "web-9"]
+    for thread_id, status in (("111", 404), ("333", 404), ("222", 200), ("web-9", 200)):
+        assert client.get(f"/threads/{thread_id}").status_code == status, thread_id
+    assert client.get("/threads/111?include_dm=true").json()["messages"][0]["content"] == "hi"

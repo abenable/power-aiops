@@ -14,7 +14,7 @@ from `web/`:
 
 | Container | Runs |
 |---|---|
-| `bot` | The Discord bot: `python -m agent bot` |
+| `bot` | The Discord bot: `python -m agent bot`. A client of the API with only the Discord settings and `API_KEY` (below) |
 | `api` | The HTTP API: `python -m agent api`, see [api.md](api.md) |
 | `web` | The web app, on `WEB_HOST:WEB_PORT` (default `127.0.0.1:3000`), behind a sign-in |
 
@@ -22,6 +22,14 @@ The API binds `127.0.0.1` unless `API_HOST` is set, because host networking
 would otherwise expose it on every interface. It refuses any other address
 while `API_KEY` is empty. It has a Compose healthcheck
 against `/health`. To run the bot alone, `docker compose up -d bot`.
+
+The bot gets no `.env`, no `data/`, no `policy.toml` and no Docker socket. Its
+`environment:` passes it `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, the log and
+reports channel ids, `API_KEY` and `API_PORT` from `.env`, and nothing else, so
+the node SSH key, the router and Tailscale secrets, the Prometheus and Loki
+credentials and the LLM key stay in `api`. Everything the bot shows or changes
+(questions, status, the watch list, the outbox, the mode) goes through the API,
+so a bot without the API answers every command with the error.
 
 `web` needs `BETTER_AUTH_SECRET` in `.env` (make one with
 `openssl rand -base64 32`, at least 32 characters) and exits at start without it. After the first
@@ -36,7 +44,7 @@ unavailable and the agent works from the remaining backends.
 
 ### Networking
 
-Both services run `network_mode: host`, so they reach Prometheus, Loki, the Docker
+All three services run `network_mode: host`, so they reach Prometheus, Loki, the Docker
 daemon and the LLM endpoint wherever they run, with no ports to publish and no
 service names to resolve. Addresses that work from a shell on the host work
 unchanged from inside the containers.
@@ -50,16 +58,16 @@ MONITORED_ENDPOINTS=prometheus=http://localhost:9090/-/healthy,loki=http://local
 
 ### The Docker socket
 
-`/var/run/docker.sock` is mounted into both containers so the Docker tools see
-host containers.
+`/var/run/docker.sock` is mounted into `api`, where the Docker tools run, so
+they see the host's containers. The bot has no socket.
 
 `:ro` on that mount makes the socket *file* read only. It does not restrict the
 Engine API behind it, and socket access is root-equivalent on the host. What
 the agent may change is set by `policy.toml` and enforced by `agent/policy.py`.
-It does not come from the flag. Compose mounts `policy.toml` read only into
-`bot` and writable into `api`, so the web app can change the mode. A change of
-mode, from the web or in the file, takes effect at the agent's next step in both
-containers, with no restart.
+It does not come from the flag. Compose mounts `policy.toml` writable into
+`api` only, so the web app and the bot's `/stop` can change the mode through
+`PUT /policy/mode`. A change of mode, from the web, from `/stop` or in the file,
+takes effect at the agent's next step, with no restart.
 
 ### Other nodes
 
@@ -107,10 +115,10 @@ The same environment variables apply, so `PROMETHEUS_URL`, `LOKI_URL`, and
 | `web/auth.db` | Everyone who can sign in to the web app is gone; create the first admin again. |
 | `memory/` | The agent's notes (`agent.md`, `users/`) and the operator's `org.md` are gone; the agent starts with empty files. |
 
-Compose mounts `./data:/app/data` into `bot` and `api`, and `./data/web:/app/data`
+Compose mounts `./data:/app/data` into `api` only, and `./data/web:/app/data`
 into `web`. Nothing else in this stack is stateful.
 
-Back up with both services stopped, since both open the files:
+Back up with the services stopped, since they hold the files open:
 
 ```bash
 docker compose stop

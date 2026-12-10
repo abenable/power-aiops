@@ -23,23 +23,25 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `GET` | `/status` | Current health of nodes, containers and endpoints, with `nodes_down` / `containers_down` / `endpoints_down` called out. `nodes` is empty unless `NODES` is set. |
 | `GET` | `/nodes` | Every node with its health: `down`, `docker_reachable`, container counts, and the latest CPU, memory, temperature, Pi undervoltage/throttling and Jetson power readings (null where unknown). |
 | `GET` | `/events?hours=24` | Recorded up/down transitions. `hours` is 1–2160 (the event log keeps 90 days). |
-| `POST` | `/investigate` | `{"question": "...", "thread_id": "..."}` → the agent's answer, once the run ends. There is no time cap, so set no read timeout on the client. The run waits behind any run already on the thread; `interrupt: true` cancels that run instead and goes next. With `wait: false` (needs `thread_id`) the run is queued and the reply is `{"thread_id", "run_id"}` at once; the answer goes on the outbox to the Discord channel the thread belongs to (the bot's DMs and mentions use this). That form answers `409` while halted and `429` when the thread already has 5 runs waiting. |
-| `POST` | `/investigate/stream` | Same body, answered as server-sent events: `token`, `tool_call`, `tool_result`, `error`, then `done` (with the run's `run_id` and `status`). Optional `tools` (names from `/tools`) narrows the agent; `approval: true` pauses before every tool call with an `approval_required` event (an acting tool's entry also carries `policy`: the policy's `verdict`, `mode` and `reason` for it), and the run resumes when you send `{"thread_id": ..., "decisions": {"<tool call id>": true or false}, "approval": true}`. Send `report` (a service name) instead of `question` to ask the `/report` incident-report question. `interrupt` works as for `/investigate`. Disconnecting ends the response, not the run; follow it again with `GET /threads/{thread_id}/stream`. On a Discord channel's thread the answer also goes to that channel. |
-| `GET` | `/tools` | The tools the agent can use here, with a one-line description and backend each. Acting tools also say whether they are `reversible`. |
+| `POST` | `/investigate` | `{"question": "...", "thread_id": "..."}` → the agent's answer, once the run ends. There is no time cap, so set no read timeout on the client. The run waits behind any run already on the thread; `interrupt: true` cancels that run instead and goes next. With `wait: false` (needs `thread_id`) the run is queued and the reply is `{"thread_id", "run_id"}` at once; the answer goes on the outbox to the Discord channel the thread belongs to (the bot's DMs and mentions use this). That form answers `409` while halted and `429` when the thread already has 5 runs waiting. Optional `actor` and `surface` say whom the run is for; see [Who a run is for](#who-a-run-is-for). |
+| `POST` | `/investigate/stream` | Same body, answered as server-sent events: `token`, `tool_call`, `tool_result`, `error`, then `done` (with the run's `run_id` and `status`). The run pauses where the policy holds an action for confirmation, with an `approval_required` event (each entry also carries `policy`: the policy's `verdict`, `mode` and `reason` for it), and resumes when you send `{"thread_id": ..., "decisions": {"<tool call id>": true or false}}`. The client chooses neither the tools nor what asks first: a body with `tools` or `approval` is a `422`. `actor` and `surface` as for `/investigate`. Send `report` (a service name) instead of `question` to ask the `/report` incident-report question. `interrupt` works as for `/investigate`. Disconnecting ends the response, not the run; follow it again with `GET /threads/{thread_id}/stream`. On a Discord channel's thread the answer also goes to that channel. |
+| `GET` | `/tools` | The tools the agent can use here, with a one-line description and backend each. Acting tools also say whether they are `reversible`. A run on a shared Discord channel gets fewer: no action and no network tool. |
 | `GET` | `/policy` | The operating policy in force: `mode`, `max_actions_per_incident`, `rules`, and `actions` (each action and whether it can be undone). An invalid or missing `policy.toml` reads as observe. |
 | `PUT` | `/policy/mode` | `{"mode": "observe" \| "recommend" \| "confirm" \| "self-heal"}` sets the operator's mode in `policy.toml`. Only the top-level `mode` line changes, written in place (a rename would break a Docker bind mount), and the change goes to the audit log as event `mode`. It applies from the agent's next step without a restart: raising it from observe gives the agent its acting tools, lowering it to observe takes them away. Returns the policy, as `GET /policy` does. |
 | `GET` | `/halt` | `{"halted": false}`, or `{"halted": true, "at": ..., "by": ...}` while the agent is halted. |
 | `POST` | `/halt` | Halts the agent. The supervisor cancels every run in flight and refuses new ones, and a run that gets past it ends before its next model call with a fixed sentence. The halt is stored in `agent.db`, so a restart stays halted. Alerts still post and the mode does not change. Halting twice changes nothing. Logged to the audit log as event `halt`. Returns what `GET /halt` returns. The web app lets only an admin call it. |
 | `DELETE` | `/halt` | Lifts the halt, logged as event `unhalt`. A run the halt cancelled is not resumed; the next message on its thread continues it. |
-| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, each change of mode or halt, and each change the agent made to a memory file (event `memory`, action `write_memory`, target `memory/<file>`, the new note and the old one in `detail`). Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, empty on the agent's own. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
-| `POST` | `/report` | `{"service": "..."}` → a structured incident report, on the thread `report:<service>`. |
+| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, each change of mode or halt, and each change the agent made to a memory file (event `memory`, action `write_memory`, target `memory/<file>`, the new note and the old one in `detail`). Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, and on the agent's own rows the run's actor (the person the run is for, `local`, or `service:power-aiops`). `thread_id` narrows it to one conversation; `limit` is 1–1000. |
+| `POST` | `/report` | `{"service": "..."}` → a structured incident report, on the thread `report:<service>`. Optional `actor` and `surface` as for `/investigate`. |
 | `GET` | `/digest/{daily\|weekly}` | Render a digest's lists without waiting for its scheduled hour, with no model call. The scheduled digest is a run of the agent that adds a summary. |
 | `GET` | `/watchlist` | Containers pinned into monitoring scope. |
-| `POST` | `/watchlist` | `{"container": "..."}` pins one. |
-| `DELETE` | `/watchlist/{name}` | Unpins one. Matching is separator-agnostic. |
-| `GET` | `/threads` | Every stored conversation, most recent first: opening question, turns, first and last activity. |
-| `GET` | `/threads/{thread_id}` | One conversation's full transcript: messages, tool calls with arguments, tool results, token usage, and when each message appeared, plus `awaiting_approval`: tool calls a paused run is holding, and `running`: whether a run is in flight or waiting on it. |
+| `POST` | `/watchlist` | `{"container": "..."}` pins one. A partial or separator-variant name is resolved against the running containers and the exact name is stored: `404` when nothing matches, `409` when several do, `503` when Docker does not answer. |
+| `DELETE` | `/watchlist/{name}` | Unpins one. Matching is separator-agnostic; `409` when several pinned names match. |
+| `GET` | `/threads?include_dm=false` | Every stored conversation, most recent first: opening question, turns, first and last activity. Discord DMs are left out unless `include_dm` is true, which the web server sets only for an admin. |
+| `GET` | `/threads/{thread_id}` | One conversation's full transcript: messages, tool calls with arguments, tool results, token usage, and when each message appeared, plus `awaiting_approval`: tool calls a paused run is holding, and `running`: whether a run is in flight or waiting on it. A Discord DM is a `404` unless `include_dm` is true. |
 | `GET` | `/threads/{thread_id}/stream?after=` | The thread's stream events as server-sent events, each frame with its `id`: those after `after`, then new ones as they come, until no run is in flight or waiting on the thread. Without `after` it starts at the run in flight (`204` when there is none), which is how a client that left, or another device, rejoins. Events are kept for a day. |
+| `GET` | `/outbox` | What the API has for Discord that is not posted yet, oldest first: alerts, status posts, digests and replies. The bot polls it. |
+| `POST` | `/outbox/{id}/delivered` | Marks a row posted, or never postable (its channel is gone), so it leaves `GET /outbox`. |
 | `DELETE` | `/threads/{thread_id}/run` | Stops the thread's run in flight and drops the runs waiting on it: `{"thread_id", "stopped": <count>}`. The thread keeps its last checkpoint. The web chat's Stop button calls it. |
 
 ```bash
@@ -63,6 +65,19 @@ Without a key the API listens only on loopback (`API_HOST` defaults to
 host. Set
 `API_HOST` to anything else and leave `API_KEY` unset, and `power-aiops api`
 refuses to start.
+
+### Who a run is for
+
+`POST /investigate`, `POST /investigate/stream` and `POST /report` take an
+optional `actor` and `surface`, stored on the run and in the audit rows of any
+action it takes. `actor` is `local` (the default) or `user:<id>`: the bot sends
+`user:discord:<id>`, the web server `user:<email>` from the session. `surface`
+is `discord-dm`, `discord-channel`, `web` or `api` (the default). A run on
+`discord-channel` gets no action and no network tool. The service actor
+`service:power-aiops` and the `schedule` surface belong to the runtime's own
+runs, and a request that names them is a `422`. Like `X-Operator`, the API
+cannot check these fields and trusts them as far as it trusts the key. See
+[architecture.md](architecture.md#who-a-run-is-for).
 
 ### Who acted: `X-Operator`
 
@@ -91,9 +106,9 @@ acting tools, and only as the operating policy allows; at `observe` it has none.
 | Code | When |
 |---|---|
 | `401` | `API_KEY` is set and the header is missing or wrong. |
-| `404` | Unpinning a container that is not on the watch list, or reading a thread that does not exist. |
-| `409` | Changing the mode while `policy.toml` does not parse or cannot be written (the file is left as it was), or queuing a question with `wait: false` while the agent is halted. |
-| `422` | A malformed body, an unknown digest kind or mode, or `hours` or `limit` out of range. |
+| `404` | Pinning a container that does not exist, unpinning one that is not on the watch list, or reading a thread that does not exist (or a Discord DM without `include_dm`). |
+| `409` | Changing the mode while `policy.toml` does not parse or cannot be written (the file is left as it was), or queuing a question with `wait: false` while the agent is halted, or a container name on the watch list routes that matches several. |
+| `422` | A malformed body (including `tools` or `approval` on `/investigate/stream`, and the service actor or `schedule` surface), an unknown digest kind or mode, or `hours` or `limit` out of range. |
 | `429` | Queuing a question with `wait: false` on a thread that already has 5 runs waiting. |
 | `503` | Docker is unreachable. A dependency being down is not a bug in the API, so it is not a `500`. |
 

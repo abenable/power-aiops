@@ -4,7 +4,7 @@ import logging
 
 import discord
 
-from agent import outbox
+from agent.bot.utils import api_request
 
 logger = logging.getLogger(__name__)
 
@@ -99,16 +99,20 @@ async def post_text(channel_id: int, body: str, bot: discord.Client) -> bool:
 
 
 async def post_outbox(bot: discord.Client) -> None:
-    """Post every row the API put on the outbox. A row whose post fails stays for the next round,
-    unless its channel is gone or closed to the bot, at the fetch or at the send: retrying that
+    """Post every row the API put on the outbox (``GET /outbox``). A row whose post fails stays for the next
+    round, unless its channel is gone or closed to the bot, at the fetch or at the send: retrying that
     would only fill the log channel."""
-    for row in outbox.pending():
+
+    async def delivered(row_id: int) -> None:
+        await api_request("POST", f"/outbox/{row_id}/delivered")
+
+    for row in (await api_request("GET", "/outbox")).json()["rows"]:
         if bot.get_channel(row["channel_id"]) is None:
             try:
                 await bot.fetch_channel(row["channel_id"])
             except (discord.NotFound, discord.Forbidden) as exc:
                 logger.warning("dropped outbox row %s (%s): channel %s: %s", row["id"], row["title"], row["channel_id"], exc)
-                outbox.delivered(row["id"])
+                await delivered(row["id"])
                 continue
             except discord.DiscordException:
                 continue
@@ -121,4 +125,4 @@ async def post_outbox(bot: discord.Client) -> None:
             chunks = [body[i : i + 3900] for i in range(0, len(body), 3900)] or [body]
             sent = await post_report(row["channel_id"], row["title"], chunks, bot)
         if sent:
-            outbox.delivered(row["id"])
+            await delivered(row["id"])
