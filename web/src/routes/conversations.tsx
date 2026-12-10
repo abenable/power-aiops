@@ -66,7 +66,7 @@ function Conversations() {
       <PageHeader crumbs={[{ label: 'History' }]}>
         <span className="text-sm text-muted-foreground tabular-nums">{total} conversations</span>
       </PageHeader>
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 p-4 md:p-8">
+      <div className="flex w-full flex-col gap-6 p-4 md:p-8">
         <div className="flex flex-col gap-2">
           <h2 className="text-4xl font-medium md:text-5xl">History</h2>
           <p className="text-muted-foreground">

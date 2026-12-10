@@ -212,7 +212,7 @@ function Actions() {
           Refresh
         </Button>
       </PageHeader>
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 p-4 md:p-8">
+      <div className="flex w-full flex-col gap-6 p-4 md:p-8">
         <div className="flex flex-col gap-2">
           <h1 className="text-4xl font-medium md:text-5xl">Actions</h1>
           <p className="text-muted-foreground">

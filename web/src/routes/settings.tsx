@@ -162,7 +162,7 @@ function Settings() {
   return (
     <div className="flex min-h-dvh flex-col">
       <PageHeader crumbs={[{ label: 'Settings' }]} />
-      <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 p-4 md:p-8">
+      <div className="flex w-full flex-col gap-6 p-4 md:p-8">
         <h1 className="text-4xl font-medium md:text-5xl">Settings</h1>
         <StopCard />
         <HaltCard />
