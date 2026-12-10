@@ -124,8 +124,10 @@ def test_the_digests_fire_at_the_report_hour_the_weekly_only_on_its_weekday(quie
     assert sorted(reported()) == ["Daily report", "Daily report", "Weekly report"]
 
 
-def test_a_digest_still_posts_its_lists_when_the_run_fails(quiet_infra, reports):
+def test_a_digest_still_posts_its_lists_when_the_run_fails(quiet_infra, reports, monkeypatch):
     from agent.agent import get_agent
+
+    use_fake_llm(monkeypatch, RecordingLLM([]))
 
     async def run():
         await runtime._deliver(await get_agent(), runtime._config(runtime.DAILY, "digest"), RuntimeError("model down"))
