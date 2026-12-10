@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+import { can } from '../lib/roles.ts'
+import { sameOriginPath } from '../lib/utils.ts'
+
 process.env.AUTH_DB = ':memory:'
-const { AuthError, auth, ready, requireUser } = await import('./auth.server.ts')
+const { auth, gate, ready } = await import('./auth.server.ts')
 await ready
 
 // The cookies a browser would send after `email` signs in.
@@ -26,11 +29,34 @@ const operator = await signIn('op@example.com', 'operator')
 const { user: adminUser } = (await auth.api.getSession({ headers: admin }))!
 const { user: opUser } = (await auth.api.getSession({ headers: operator }))!
 
-test('only an admin may change the mode', async () => {
-  assert.equal((await requireUser(admin, { policy: ['set-mode'] })).email, 'admin@example.com')
-  assert.equal((await requireUser(operator)).email, 'op@example.com')
-  await assert.rejects(requireUser(operator, { policy: ['set-mode'] }), (e) => e instanceof AuthError && e.status === 403)
-  await assert.rejects(requireUser(new Headers()), (e) => e instanceof AuthError && e.status === 401)
+test('signed out, a page goes to sign-in and anything else gets 401', async () => {
+  const at = (path: string, init: RequestInit = {}) => gate(new Request(`http://localhost:3000${path}`, init))
+  assert.equal((await at('/'))?.headers.get('location'), '/login')
+  assert.equal((await at('/actions?x=1'))?.headers.get('location'), '/login?redirect=%2Factions%3Fx%3D1')
+  assert.equal((await at('/api/chat', { method: 'POST' }))?.status, 401)
+  // A server function: 401, with a redirect Start's client follows to the sign-in page.
+  const fn = await at('/_serverFn/abc', { headers: { 'x-tsr-serverFn': 'true' } })
+  assert.equal(fn?.status, 401)
+  assert.deepEqual(await fn?.json(), { isSerializedRedirect: true, to: '/login', reloadDocument: true })
+  assert.equal(await at('/login?redirect=%2Factions'), undefined)
+  assert.equal(await at('/api/auth/get-session'), undefined)
+  assert.equal(await at('/actions', { headers: admin }), undefined)
+  assert.equal(await at('/api/chat', { method: 'POST', headers: operator }), undefined)
+})
+
+test('after sign-in, only a path on this site is followed', () => {
+  const origin = 'http://192.168.88.10:3000'
+  assert.equal(sameOriginPath('/actions?view=audit#x', origin), '/actions?view=audit#x')
+  assert.equal(sameOriginPath(undefined, origin), '/')
+  for (const evil of ['/\t/evil.com', '//evil.com', '/\\evil.com', '\\\\evil.com', 'https://evil.com/', 'javascript:alert(1)', 'http://[']) {
+    assert.equal(sameOriginPath(evil, origin), '/', evil)
+  }
+})
+
+test('only an admin may change the mode', () => {
+  assert.ok(can(adminUser.role, { policy: ['set-mode'] }))
+  assert.ok(!can(opUser.role, { policy: ['set-mode'] }))
+  assert.ok(!can('admin,operator', { policy: ['set-mode'] }))
 })
 
 test('an operator gets 403 from every user-management route', async () => {
@@ -56,6 +82,21 @@ test('the last admin cannot be demoted or remove themselves', async () => {
   // With a second admin, the first may step down.
   assert.equal((await call('/admin/set-role', admin, { userId: opUser.id, role: 'admin' })).status, 200)
   assert.equal((await call('/admin/set-role', admin, { userId: adminUser.id, role: 'operator' })).status, 200)
+})
+
+test('a role is exactly admin or operator, so the only admin stays one', async () => {
+  const only = await signIn('only@example.com', 'admin')
+  const { user } = (await auth.api.getSession({ headers: only }))!
+  // Earlier tests left one other admin; demote it so `only` is the last.
+  const others = await auth.api.listUsers({ headers: only, query: { filterField: 'role', filterValue: 'admin' } })
+  for (const other of others.users.filter((u) => u.id !== user.id)) {
+    assert.equal((await call('/admin/set-role', only, { userId: other.id, role: 'operator' })).status, 200)
+  }
+  for (const role of [['admin', 'operator'], 'admin,operator', 'operator,admin', 'owner', '']) {
+    assert.equal((await call('/admin/set-role', only, { userId: user.id, role })).status, 400, JSON.stringify(role))
+  }
+  assert.equal((await call('/admin/create-user', only, { email: 'z@example.com', name: 'z', password: 'password1', role: ['admin', 'operator'] })).status, 400)
+  assert.equal((await auth.api.getSession({ headers: only }))!.user.role, 'admin')
 })
 
 test('nobody can sign up from the browser', async () => {

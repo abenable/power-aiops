@@ -5,9 +5,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
+import { sameOriginPath } from '@/lib/utils'
 
 // shadcn's login-03 block, cut to email and password: there is no sign-up, reset link or social login.
-export function LoginForm({ redirect, className, ...props }: React.ComponentProps<'div'> & { redirect: string }) {
+export function LoginForm({ redirect, className, ...props }: React.ComponentProps<'div'> & { redirect?: string }) {
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
   const signIn = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -21,7 +22,7 @@ export function LoginForm({ redirect, className, ...props }: React.ComponentProp
       body: JSON.stringify({ email: form.get('email'), password: form.get('password') }),
     }).catch(() => null)
     // A full load, so every loader runs again as the signed-in user.
-    if (response?.ok) return window.location.assign(redirect)
+    if (response?.ok) return window.location.assign(sameOriginPath(redirect, window.location.origin))
     const body = await response?.json().catch(() => null)
     setError(body?.message ?? 'The web server did not answer. Try again.')
     setPending(false)

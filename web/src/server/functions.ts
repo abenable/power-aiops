@@ -8,19 +8,17 @@ import type { AgentNode } from '@/components/node-table'
 import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
 import type { AgentEvent, AuditEntry, Policy } from '@/lib/policy'
-import { ROLES } from '@/lib/roles'
+import { ROLES, can } from '@/lib/roles'
 import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
-import { AuthError, auth, operator, requireUser, signedInUser } from './auth.server'
+import { auth, operator, signedInUser } from './auth.server'
 
 // The signed-in user if their role allows `permissions`; otherwise a 401 or 403 and the reason.
-async function allowed(permissions?: Parameters<typeof requireUser>[1]) {
-  try {
-    return await requireUser(getRequest().headers, permissions)
-  } catch (error) {
-    if (error instanceof AuthError) setResponseStatus(error.status)
-    throw error
-  }
+async function allowed(permissions: Parameters<typeof can>[1]) {
+  const user = await signedInUser(getRequest().headers)
+  if (user && can(user.role, permissions)) return user
+  setResponseStatus(user ? 403 : 401)
+  throw new Error(user ? 'Only an admin can do that.' : 'Sign in first.')
 }
 
 // null on the sign-in page; the request middleware keeps everyone else out of the rest.
