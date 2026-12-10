@@ -121,15 +121,34 @@ def test_org_memory_is_read_only_and_user_memory_is_the_run_actors_own():
     assert _tool("write_memory", scope="user", key="k", text="x") == nobody
     service = {"configurable": {"thread_id": "goal:lab", "actor": "service:power-aiops"}}
     assert _tool("read_memory", service, scope="user") == nobody
+    # A caller that named no one is not a person either.
+    unnamed = {"configurable": {"thread_id": "api-1", "actor": "anonymous"}}
+    assert _tool("write_memory", unnamed, scope="user", key="k", text="x") == nobody
 
     alice = {"configurable": {"thread_id": "web-1", "actor": "user:alice@lab"}}
     bob = {"configurable": {"thread_id": "web-1", "actor": "user:bob/../agent"}}
+    bob_ = {"configurable": {"thread_id": "web-1", "actor": "user:bob_.._agent"}}
     _tool("write_memory", alice, scope="user", key="style", text="Wants short answers.")
     assert _tool("read_memory", alice, scope="user", key="style") == "Wants short answers."
     assert _tool("read_memory", bob, scope="user") == "The user memory is empty."
-    assert sorted(p.name for p in (memory_files.MEMORY_DIR / "users").iterdir()) == ["user:alice@lab.md", "user:bob_.._agent.md"]
+    assert _tool("read_memory", bob_, scope="user") == "The user memory is empty."
+    # Two actors never share a file, even when they differ only in characters a file name cannot hold.
+    assert sorted(p.name for p in (memory_files.MEMORY_DIR / "users").iterdir()) == [
+        "user:alice@lab.md", "user:bob%2F..%2Fagent.md", "user:bob_.._agent.md"]
     (row,) = policy.audit_log()
     assert (row["actor"], row["target"]) == ("user:alice@lab", "memory/users/user:alice@lab.md")
+
+
+def test_a_shared_discord_channel_has_no_user_memory():
+    """A person's notes may come from their DMs, and a channel's reply is posted for everyone in it."""
+    dm = {"configurable": {"thread_id": "9", "actor": "user:discord:42", "surface": "discord-dm"}}
+    _tool("write_memory", dm, scope="user", key="pager", text="Number is private.")
+    channel = {"configurable": {"thread_id": "7", "actor": "user:discord:42", "surface": "discord-channel"}}
+    refused = "User memory is not used in a shared Discord channel; ask in a DM or the web chat."
+    assert _tool("read_memory", channel, scope="user") == refused
+    assert _tool("write_memory", channel, call_id="m-2", scope="user", key="k", text="x") == refused
+    assert _tool("read_memory", channel, key="pager") == "No note `pager` in agent memory."  # the agent's own file still works
+    assert _tool("read_memory", dm, scope="user", key="pager") == "Number is private."
 
 
 def test_a_note_is_read_by_a_later_run_through_the_tool_not_the_prompt(monkeypatch):
@@ -164,6 +183,9 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
     (row,) = [r for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"]
     assert row["thread_id"] == "dream" and row["next_at"] == schedule._at(now + timedelta(days=7))
     schedule.set_next(row["id"], now)  # a week on
+    # A person's own note, here from a DM: the dream would copy it into agent.md, which a shared channel reads.
+    dm = {"configurable": {"thread_id": "9", "actor": "user:discord:42", "surface": "discord-dm"}}
+    _tool("write_memory", dm, scope="user", key="pager", text="My pager is private.")
 
     async def scenario():
         _model(monkeypatch, FlatLLM("Loki ran out of disk."))
@@ -194,6 +216,7 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
         assert "on incident:loki: No: someone stopped loki by hand." in message
         assert "on incident:loki: recovered: the container `loki` is up again" in message
         assert "This alert was just posted" not in message and "Unrelated chat" not in message
+        assert "pager" not in message
         assert outbox.pending() == outbox_before  # the dream posts nothing
         assert [r["next_at"] for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"] == [
             schedule._at(now + timedelta(days=7, minutes=1))]

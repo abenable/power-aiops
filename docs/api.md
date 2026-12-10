@@ -31,7 +31,7 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `GET` | `/halt` | `{"halted": false}`, or `{"halted": true, "at": ..., "by": ...}` while the agent is halted. |
 | `POST` | `/halt` | Halts the agent. The supervisor cancels every run in flight and refuses new ones, and a run that gets past it ends before its next model call with a fixed sentence. The halt is stored in `agent.db`, so a restart stays halted. Alerts still post and the mode does not change. Halting twice changes nothing. Logged to the audit log as event `halt`. Returns what `GET /halt` returns. The web app lets only an admin call it. |
 | `DELETE` | `/halt` | Lifts the halt, logged as event `unhalt`. A run the halt cancelled is not resumed; the next message on its thread continues it. |
-| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, each change of mode or halt, and each change the agent made to a memory file (event `memory`, action `write_memory`, target `memory/<file>`, the new note and the old one in `detail`). Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, and on the agent's own rows the run's actor (the person the run is for, `local`, or `service:power-aiops`). `thread_id` narrows it to one conversation; `limit` is 1–1000. |
+| `GET` | `/audit?thread_id=&limit=500&include_dm=false` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, each change of mode or halt, and each change the agent made to a memory file (event `memory`, action `write_memory`, target `memory/<file>`, the new note and the old one in `detail`). Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, and on the agent's own rows the run's actor (the person the run is for, `local`, `anonymous` or `service:power-aiops`). `thread_id` narrows it to one conversation; `limit` is 1–1000. The rows of Discord DM runs are left out unless `include_dm` is true, as for `/threads`. |
 | `POST` | `/report` | `{"service": "..."}` → a structured incident report, on the thread `report:<service>`. Optional `actor` and `surface` as for `/investigate`. |
 | `GET` | `/digest/{daily\|weekly}` | Render a digest's lists without waiting for its scheduled hour, with no model call. The scheduled digest is a run of the agent that adds a summary. |
 | `GET` | `/watchlist` | Containers pinned into monitoring scope. |
@@ -71,13 +71,15 @@ refuses to start.
 
 `POST /investigate`, `POST /investigate/stream` and `POST /report` take an
 optional `actor` and `surface`, stored on the run and in the audit rows of any
-action it takes. `actor` is `local` (the default) or `user:<id>`: the bot sends
-`user:discord:<id>`, the web server `user:<email>` from the session. `surface`
-is `discord-dm`, `discord-channel`, `web` or `api` (the default). A run on
-`discord-channel` gets no action and no network tool. The service actor
-`service:power-aiops` and the `schedule` surface belong to the runtime's own
-runs, and a request that names them is a `422`. Like `X-Operator`, the API
-cannot check these fields and trusts them as far as it trusts the key. See
+action it takes. `actor` is `user:<id>`: the bot sends `user:discord:<id>`, the
+web server `user:<email>` from the session. A request without one gets `local`
+when it comes from loopback and `API_KEY` is unset (someone at this machine),
+and `anonymous` otherwise. `anonymous` is not a person, so its runs have no user
+memory. `surface` is `discord-dm`, `discord-channel`, `web` or `api` (the
+default). A run on `discord-channel` gets no action and no network tool. The
+service actor `service:power-aiops`, `local` and the `schedule` surface are the
+API's to give, and a request that names them is a `422`. Like `X-Operator`, the
+API cannot check these fields and trusts them as far as it trusts the key. See
 [architecture.md](architecture.md#who-a-run-is-for).
 
 ### Who acted: `X-Operator`
@@ -89,6 +91,10 @@ characters) naming the person, and the audit log records it in the row's
 `by <operator>`, and an `approved` or `rejected` event's detail starts with it. The web app sends
 the signed-in user as `email (role)`, for example
 `able@example.com (admin)`; the bot's `/stop` sends `discord:<name> (<id>)`.
+The `actor` column stores the web's `email (role)` as `user:<email>` and the
+bot's `discord:<name> (<id>)` as `user:discord:<id>`, the actors that person's
+runs carry, so one person has one name there. An older row in either form reads
+the same way.
 
 The API cannot check the name. It reads the header only on routes that already
 passed the key check, so it is trusted exactly as far as the key is: when

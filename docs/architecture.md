@@ -279,8 +279,10 @@ the child's answer. That run has the parent run's kind, actor and surface, so a
 Discord or incident conversation gets the follow-up where it lives. A delegated
 run cannot delegate again, and `delegate` refuses while the agent is halted.
 The child runs for the parent's actor on the parent's surface, so a shared
-channel's child has no action either. It asks only where the policy says, and
-nobody could approve its calls from the parent's chat.
+channel's child has no action either. It asks only where the policy says. The
+web opens a web chat's child (`bg:web-<id>:<n>`) as a chat, so a person
+approves or rejects an action it holds there, and the run that decision
+resumes still sends its answer back to the parent conversation.
 
 ### Who a run is for
 
@@ -293,23 +295,32 @@ Every run's config carries `actor`, `surface`, `agent_id` (`power-aiops`) and
 | `user:discord:<id>` | The Discord user who sent the message or slash command. |
 | `user:<email>` | The person signed in to the web app; the web server sets it from the session. |
 | `service:power-aiops` | Nobody: the heartbeat, digests, incidents, the dream, every schedule the agent set (even one a person asked for), and the outage fallback's actions. |
-| `local` | A caller of the API that named no one: a script, the eval, a `curl`. |
+| `local` | A loopback caller of the API that named no one while `API_KEY` is unset: someone at this machine, a script, the eval, a `curl`. |
+| `anonymous` | Any other caller of the API that named no one. It is not a person, so its runs have no user memory. |
 
 The surface is `discord-dm`, `discord-channel`, `web`, `api` or `schedule`.
 The bot sends the actor and the surface it read from the message, and the web
 server sends `web`. The API takes them from the request body and trusts them
 as far as it trusts the API key, as it trusts `X-Operator`; a client cannot
-claim the service actor or the `schedule` surface. `X-Operator` stays the
-audit's "by" on a decision and is not the run's actor.
+claim the service actor, `local` or the `schedule` surface. `X-Operator` stays
+the audit's "by" on a decision and is not the run's actor. The audit's `actor`
+column stores the web's `email (role)` as `user:<email>` and the bot's
+`discord:<name> (<id>)` as `user:discord:<id>`, so a person's decisions and
+their runs' actions carry the same name.
 
 A shared Discord channel is not one operator, so a run on `discord-channel`
 gets no action and no network tool. `bind_by_run` leaves them out of the tool
 list, and `PolicyMiddleware` refuses a call to one anyway, since the graph runs
-any tool it holds by name. A refused action is logged. Every other surface has
-the same tools, and the policy alone decides what runs, asks or is refused. A
-schedule set in a shared channel fires as the service but keeps the
-`discord-channel` surface, so it gets no action either. A delegated run and the
-answer it sends back keep the parent run's actor and surface.
+any tool it holds by name. A refused action is logged. The system prompt is
+built from the tools the run is offered, so a channel run gets the read-only
+prompt. Its user memory is refused too, since a person's notes may come from
+their DMs and the reply posts for everyone in the channel. Every other surface
+has the same tools, and the policy alone decides what runs, asks or is refused.
+A schedule set in a shared channel fires as the service but keeps the
+`discord-channel` surface, so it gets no action either. A channel run that edits
+a schedule on its thread narrows that row to `discord-channel` as well, so a row
+another surface made never fires with more than its last editor had. A delegated
+run and the answer it sends back keep the parent run's actor and surface.
 
 The agent's own audit rows (`asked`, `refused`, `started`, `done`, `failed`)
 carry the run's actor, so an action shows whom it was for, while the
@@ -404,8 +415,10 @@ included. A note is at most 900 characters, so the new note and the old one both
 fit in its audit row, and it may not hold a `## ` line, which would start another
 note. The key and the note go through `scrub()` first.
 User memory is keyed on the run's `actor` (see
-[Who a run is for](#who-a-run-is-for)). On a service run the tool says there
-is no person on the run. API callers that name no one share `users/local.md`. Each write is an audit row (event
+[Who a run is for](#who-a-run-is-for)); the file name is the actor
+percent-encoded, so two actors never share a file. On a service run, or one for
+`anonymous`, the tool says there is no person on the run. A `local` caller uses
+`users/local.md`. On a shared Discord channel the user scope is refused. Each write is an audit row (event
 `memory`) with the new note and the old one, written in the same transaction as
 the file, so an admin can see what changed.
 

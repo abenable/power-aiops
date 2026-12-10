@@ -335,6 +335,25 @@ def test_schedule_run_moves_and_deletes_only_this_conversations_rows():
     assert [r["id"] for r in schedule.due(later + timedelta(days=1))] == [2]
 
 
+def test_a_shared_channel_that_edits_a_schedule_narrows_it_to_its_own_tools(monkeypatch):
+    """A row made on a channel's thread by a wider surface fires with the channel's tools once a channel run rewrites it."""
+    def call(surface, **args):
+        config = {"configurable": {"thread_id": "4242", "actor": "user:discord:42", "surface": surface}}
+        return asyncio.run(schedule.schedule_run.ainvoke(args, config=config))
+
+    call("api", message="check loki", in_minutes=10)
+    call("discord-dm", schedule_id=1, message="restart loki if it is down")  # not narrower: left as it is
+    (row,) = schedule.due(datetime.now(UTC) + timedelta(minutes=11))
+    assert row["surface"] == "api"
+    call("discord-channel", schedule_id=1, message="restart loki if it is down")
+    (row,) = schedule.due(datetime.now(UTC) + timedelta(minutes=11))
+    assert row["surface"] == "discord-channel"
+    fired = []
+    monkeypatch.setattr(supervisor, "submit", lambda payload, config, **kw: fired.append(config["configurable"]["surface"]))
+    asyncio.run(runtime.fire_due(datetime.now(UTC) + timedelta(minutes=11)))
+    assert fired == ["discord-channel"]
+
+
 def test_one_conversation_holds_at_most_the_set_number_of_follow_ups(monkeypatch):
     def call(thread, **args):
         return asyncio.run(schedule.schedule_run.ainvoke(args, config={"configurable": {"thread_id": thread}}))
@@ -787,6 +806,58 @@ def test_delegate_starts_a_background_run_and_its_answer_comes_back_to_the_conve
     # The child and the answer run as the person who asked and on their surface, so a shared channel's limits hold.
     assert rows == [("web-d", "interactive", *ABLE.values()), ("bg:web-d:1", "background", *ABLE.values()),
                     ("web-d", "background", *ABLE.values())]
+
+
+class _DelegatedActionLLM(FlatLLM):
+    """The parent delegates; the child asks to restart the api, which the policy holds for a person."""
+
+    async def ainvoke(self, messages, **kw):
+        last = str(messages[-1].content)
+        if last == "fix the api":
+            return AIMessage(content="", tool_calls=[DELEGATE])
+        if last.startswith("Started the background run"):
+            return AIMessage(content="Handed over.")
+        if last.startswith("Background task handed over"):
+            return AIMessage(content="", tool_calls=[RESTART])
+        if last.startswith("Restarted"):
+            return AIMessage(content="I restarted the api.")
+        return AIMessage(content=f"Background: {last.split('Its answer:')[1].split('Carry on')[0].strip()}")
+
+
+def test_an_action_a_delegated_run_holds_is_approved_on_its_thread_and_the_answer_reaches_the_parent(monkeypatch):
+    """The web opens `bg:web-...` as a chat: a person approves there, and the parent conversation hears how it ended."""
+    from langchain_core.tools import tool
+
+    from agent import agent as agent_mod
+
+    @tool
+    async def restart_container(container: str) -> str:
+        """Restart a container."""
+        return f"Restarted `{container}`."
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "restart_container", restart_container)
+    policy.POLICY_PATH.write_text('mode = "recommend"\n')
+    _model(monkeypatch, _DelegatedActionLLM())
+
+    async def ask():
+        [e async for e in investigate.stream_investigation("fix the api", "web-h", **ABLE)]
+        await _settle()
+
+    async def approve():
+        decided = [e async for e, _ in investigate.stream_investigation(
+            None, "bg:web-h:1", decisions={"call-1": True}, by="op@example.com (operator)",
+            actor="user:op@example.com", surface="web")]
+        await _settle()
+        return decided
+
+    asyncio.run(ask())
+    held = _transcript("web-h")[-1][1]
+    assert "Waiting for the operator's approval" in held and "bg:web-h:1" in held
+    decided = asyncio.run(approve())
+    assert "error" not in decided
+    assert _transcript("bg:web-h:1")[-1] == ("ai", "I restarted the api.")
+    assert _transcript("web-h")[-1] == ("ai", "Background: I restarted the api.")
+    assert [r["event"] for r in policy.audit_log("bg:web-h:1")] == ["asked", "approved", "started", "done"]
 
 
 def test_delegate_refuses_while_halted_and_from_a_delegated_run():

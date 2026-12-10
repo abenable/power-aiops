@@ -2,13 +2,14 @@ import type { UIMessage, UIMessageStreamWriter } from 'ai'
 import { createUIMessageStream, createUIMessageStreamResponse } from 'ai'
 import { z } from 'zod'
 import { COMMANDS, parseCommand } from '@/lib/commands'
+import { WEB_THREAD } from '@/lib/transcript'
 import { agentFetch, agentJson } from './agent-api.server'
 
 type Writer = UIMessageStreamWriter<UIMessage>
 
 // The tool list is not the browser's to choose (an older tab may still send one; it is dropped here).
 export const ChatRequest = z.object({
-  id: z.string().regex(/^web-[\w-]{1,64}$/),
+  id: z.string().regex(WEB_THREAD),
   messages: z.array(z.custom<UIMessage>((m) => typeof m === 'object' && m !== null)).min(1).max(500),
 })
 

@@ -1,4 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
+import { WEB_THREAD } from '@/lib/transcript'
 import { signedInUser } from '@/server/auth.server'
 import { resumeResponse } from '@/server/chat.server'
 
@@ -8,7 +9,7 @@ export const Route = createFileRoute('/api/chat_/$threadId/stream')({
     handlers: {
       GET: async ({ request, params }) => {
         if (!(await signedInUser(request.headers))) return Response.json({ error: 'Sign in first.' }, { status: 401 })
-        if (!/^web-[\w-]{1,64}$/.test(params.threadId)) return new Response(null, { status: 204 })
+        if (!WEB_THREAD.test(params.threadId)) return new Response(null, { status: 204 })
         return resumeResponse(params.threadId, request.signal)
       },
     },

@@ -10,6 +10,7 @@ from langchain.agents.middleware import (
     wrap_model_call,
 )
 from langchain.chat_models import init_chat_model
+from langchain_core.messages import SystemMessage
 from langgraph.config import get_config
 
 from agent.config.settings import settings
@@ -66,7 +67,7 @@ _READ_ONLY = (
 
 def system_prompt(tools: list) -> str:
     prompt = _SYSTEM_PROMPT
-    if any(t.name in ACTIONS for t in tools):
+    if any(getattr(t, "name", "") in ACTIONS for t in tools):
         for old, new in _READ_ONLY:
             prompt = prompt.replace(old, new)
     return prompt
@@ -84,13 +85,15 @@ async def _tool_error(exc: Exception, request) -> str:
 async def bind_by_run(request, handler):
     """The tools this run is offered, from its config. ``stay_quiet`` only on heartbeat runs and runs the agent
     scheduled: incident and digest runs, and every run a person started, always answer. On a shared Discord
-    channel no tool that acts and no network tool (``off_surface``); every other surface keeps them all."""
+    channel no tool that acts and no network tool (``off_surface``); every other surface keeps them all.
+    The system prompt is rebuilt from what is left, so a run with no acting tool is told it is read-only."""
     quiet = get_config().get("configurable", {}).get("kind") in QUIET_KINDS
 
     def offered(name: str) -> bool:
         return (quiet or name != "stay_quiet") and not off_surface(name)
 
-    return await handler(request.override(tools=[t for t in request.tools if offered(getattr(t, "name", ""))]))
+    tools = [t for t in request.tools if offered(getattr(t, "name", ""))]
+    return await handler(request.override(tools=tools, system_message=SystemMessage(content=system_prompt(tools))))
 
 
 def _build_agent(saver, tools: list):

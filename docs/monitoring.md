@@ -226,7 +226,8 @@ and the delivery honors it only on those two kinds.
 Once a week the dream schedule starts a run on the thread `dream`. Its message
 covers the time since the last dream started (a week, the first time), so what
 was written while that dream ran comes in the next one: the audit log rows
-(except the dream's own edits), the monitor's transitions, the outcomes added to
+(except the dream's own edits, and the notes written to a person's own file,
+which stay out of the shared `agent.md`), the monitor's transitions, the outcomes added to
 runs (a recovery, an undo, a rejection; see [Traces](architecture.md#traces)),
 and what people wrote on `goal:` and `incident:` threads. An outcome can land up
 to a day after its run started, so that list reaches a day further back and may
