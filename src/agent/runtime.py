@@ -6,19 +6,32 @@ process (they call the API), so no other process builds the agent.
 """
 
 import asyncio
+import json
 import logging
 import re
+import sqlite3
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from langchain_core.messages import HumanMessage
 
 from agent.agent import get_agent
 from agent.bot.digest import _downtime
 from agent.config.settings import DB_PATH, settings
-from agent.memory import checkpointer, close_memory, thread_config
+from agent.memory import close_memory, thread_config
 from agent.watchlist.repository import events_since
 
 logger = logging.getLogger(__name__)
+
+
+def _db() -> sqlite3.Connection:
+    """``agent.db``, with one row per run in flight: what a crash or a restart leaves to resume."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=10)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS inflight_runs (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, "
+        "tools TEXT, approval INTEGER NOT NULL)"
+    )
+    return conn
 
 
 class Supervisor:
@@ -26,6 +39,7 @@ class Supervisor:
 
     def __init__(self):
         self.runs: set[asyncio.Task] = set()
+        self.stopping = False
 
     def submit(self, payload, config, *, tools=None, approval=False, events=None) -> asyncio.Task:
         """Start one run of the agent on ``config``'s thread and return its task.
@@ -35,41 +49,56 @@ class Supervisor:
         ``(mode, data)`` the graph streams and then with ``None`` when the run ends.
         """
         # ponytail: no per-thread queue or priority yet; two submits on one thread run side by side (the steering stage adds them)
+        run_id = str(uuid4())
+        names = None if tools is None else [getattr(t, "name", t) for t in tools]
+        with _db() as db:
+            db.execute(
+                "INSERT INTO inflight_runs VALUES (?, ?, ?, ?)",
+                (run_id, config["configurable"]["thread_id"], json.dumps(names), int(approval)),
+            )
         task = asyncio.create_task(self._run(payload, config, tools, approval, events))
         self.runs.add(task)
-        task.add_done_callback(self.runs.discard)
+        task.add_done_callback(lambda t: self._ended(t, run_id, events))
         return task
 
+    def _ended(self, task: asyncio.Task, run_id: str, events) -> None:
+        # A callback, not a finally: it also runs for a task cancelled before its first step.
+        self.runs.discard(task)
+        if events:
+            events(None)
+        if not (task.cancelled() and self.stopping):
+            # Finished, failed, or stopped by its client: nothing to resume. Shutdown keeps the row.
+            with _db() as db:
+                db.execute("DELETE FROM inflight_runs WHERE id = ?", (run_id,))
+
     async def _run(self, payload, config, tools, approval, events):
-        try:
-            agent = await get_agent(tools, approval=approval)
-            modes = ["messages", "updates"] if events else ["updates"]
-            async for item in agent.astream(payload, config, stream_mode=modes):
-                if events:
-                    events(item)
-        finally:
+        agent = await get_agent(tools, approval=approval)
+        modes = ["messages", "updates"] if events else ["updates"]
+        async for item in agent.astream(payload, config, stream_mode=modes):
             if events:
-                events(None)
+                events(item)
 
     async def resume(self) -> list[str]:
-        """Continue every thread a crash or a restart cut off mid-run.
+        """Continue every run a crash or a restart cut off, with the tools and approval it had.
 
         A thread paused for a person's approval stays parked until the web sends the decision.
+        A run its client stopped, or one that ended, has no row and is not resumed.
         """
+        with _db() as db:
+            rows = db.execute("SELECT id, thread_id, tools, approval FROM inflight_runs").fetchall()
         agent = await get_agent()
-        threads: dict[str, None] = {}
-        # ponytail: reads every checkpoint once at startup; query thread ids in SQL if history grows large
-        async for item in (await checkpointer()).alist(None):
-            if item.config["configurable"].get("checkpoint_ns", "") == "":
-                threads.setdefault(item.config["configurable"]["thread_id"])
         resumed = []
-        for thread_id in threads:
+        for _, thread_id, tools, approval in rows:
+            if thread_id in resumed:
+                continue
             config = thread_config(thread_id)
             state = await agent.aget_state(config)
             if state.next and not state.interrupts:
                 logger.info("resuming the run cut off on thread %s", thread_id)
-                self.submit(None, config)
+                self.submit(None, config, tools=json.loads(tools), approval=bool(approval))
                 resumed.append(thread_id)
+        with _db() as db:
+            db.executemany("DELETE FROM inflight_runs WHERE id = ?", [(r[0],) for r in rows])
         return resumed
 
     async def start(self) -> None:
@@ -80,10 +109,12 @@ class Supervisor:
 
     async def stop(self) -> None:
         """Cancel the runs in flight (the next start resumes them) and close the checkpointer."""
+        self.stopping = True
         tasks = list(self.runs)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.stopping = False
         await close_memory()
 
 

@@ -107,11 +107,16 @@ API's lifespan. Every run of the agent starts in `supervisor.submit()`:
 submits one and relays its events. A web client that leaves the stream ends its
 run, and the next message continues the thread from its last checkpoint.
 
-On startup the supervisor reads the checkpoints. A thread whose last checkpoint
-still has work to do and no interrupt, because the process stopped mid-run, is
-resumed from that checkpoint. A thread paused for the operator's approval stays
-paused until the web sends the decision. On shutdown the supervisor cancels the
-runs in flight, so the next start resumes them, and closes the checkpointer.
+Each run in flight has a row in `inflight_runs` in `agent.db`, with its
+thread, its tool list and whether it asks before every tool call. The row goes
+when the run ends, fails, or is stopped by its client. A crash leaves it, and
+so does a shutdown: on shutdown the supervisor cancels the runs in flight,
+keeps their rows, and closes the checkpointer. On startup the supervisor reads
+those rows. A thread whose last checkpoint still has work to do and no
+interrupt is resumed from that checkpoint, with the same tools and approval. A
+thread paused for the operator's approval stays paused until the web sends the
+decision. A run a person stopped, or one that was cut off before this table
+existed, is not resumed.
 
 The supervisor has no queue: two runs on one thread run side by side. Queues,
 the halt switch and the schedule loop are later stages of
@@ -285,7 +290,7 @@ Two SQLite files under `data/`:
 
 | File | Holds | Opened by |
 |---|---|---|
-| `agent.db` | `watched_containers`, `events` | `agent/watchlist/repository.py` (sync) |
+| `agent.db` | `watched_containers`, `events`; `audit`; `inflight_runs` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/runtime.py` (sync) |
 | `memory.db` | conversation checkpoints | `agent/memory.py` (async, sole connection) |
 
 `DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it.

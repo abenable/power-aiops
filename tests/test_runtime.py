@@ -11,7 +11,6 @@ from langchain_core.tools import tool
 
 from agent import agent as agent_mod
 from agent import api, runtime
-from agent.agent import get_agent
 from agent.memory import thread_config
 from agent.runtime import supervisor
 from agent.workflows import conversations, investigate
@@ -29,24 +28,42 @@ def _model(monkeypatch, llm):
     use_fake_llm(monkeypatch, llm)
 
 
-def test_startup_resumes_a_cut_off_run_and_leaves_an_approval_parked(monkeypatch):
+def test_startup_resumes_a_cut_off_run_with_its_approval_and_leaves_the_rest(monkeypatch):
     async def scenario():
         _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL])]))
         await supervisor.submit(_ask("is the api up?"), thread_config("parked"), approval=True)
         _model(monkeypatch, FlatLLM("all fine"))
         await supervisor.submit(_ask("all good?"), thread_config("done"))
         _model(monkeypatch, SlowLLM())
-        cut = supervisor.submit(_ask("why is loki down?"), thread_config("cut"))
+        stopped = supervisor.submit(_ask("restart loki"), thread_config("stopped"))
+        cut = supervisor.submit(_ask("why is loki down?"), thread_config("cut"), approval=True)
         await asyncio.sleep(0.2)
-        cut.cancel()  # the process died mid-run
+        stopped.cancel()  # the person stopped it: the web client left the stream
+        await asyncio.wait({stopped})
+        monkeypatch.setattr(supervisor, "stopping", True)  # the process stops mid-run
+        cut.cancel()
         await asyncio.wait({cut})
+        monkeypatch.setattr(supervisor, "stopping", False)
 
-        _model(monkeypatch, FlatLLM("loki ran out of memory"))
+        _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[{**CALL, "id": "call-2"}])]))
         assert await supervisor.resume() == ["cut"]
         await asyncio.gather(*list(supervisor.runs))
-        state = await (await get_agent()).aget_state(thread_config("cut"))
-        assert state.values["messages"][-1].content == "loki ran out of memory"
+        # The web's approval came back with it: the next tool call waits for a person.
+        assert await conversations.awaiting_approval("cut") == ["call-2"]
         assert await conversations.awaiting_approval("parked") == ["call-1"]
+        assert await supervisor.resume() == []  # each cut-off run is resumed once
+
+    asyncio.run(scenario())
+
+
+def test_a_stream_hears_the_end_of_a_run_cancelled_before_it_started(monkeypatch):
+    use_fake_llm(monkeypatch, SlowLLM())
+
+    async def scenario():
+        heard: asyncio.Queue = asyncio.Queue()
+        run = supervisor.submit(_ask("status?"), thread_config("early"), events=heard.put_nowait)
+        run.cancel()  # a halt or a shutdown can land before the run's first step
+        assert await asyncio.wait_for(heard.get(), 1) is None
 
     asyncio.run(scenario())
 

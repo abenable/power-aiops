@@ -109,5 +109,6 @@ def tmp_database(tmp_path, monkeypatch):
     monkeypatch.setattr(memory, "MEMORY_DB_PATH", tmp_path / "memory.db")
     monkeypatch.setattr(memory, "_CHECKPOINTER", InMemorySaver())
     monkeypatch.setattr(agent_mod, "_AGENT", None)
+    monkeypatch.setattr(runtime, "DB_PATH", test_path)
     monkeypatch.setattr(runtime, "GOAL_PATH", tmp_path / "goals" / "lab.md")
     return test_path
