@@ -303,7 +303,7 @@ _ROUTER_ERRORS = (LibRouterosError, OSError, TimeoutError, KeyError)
 
 
 def _router_error(exc: Exception) -> str:
-    return f"(router {settings.router_host} refused or failed: {getattr(exc, 'message', '') or exc or type(exc).__name__})"
+    return f"(router {settings.router_host} refused or failed: {getattr(exc, 'message', '') or str(exc) or type(exc).__name__})"
 
 
 @tool
