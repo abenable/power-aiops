@@ -246,7 +246,8 @@ async def run_investigation(body: Question) -> Answer | Submitted:
     """Put a free-form ops question to the agent, and wait for the answer.
 
     With ``wait: false`` the run is queued and this returns at once: 409 while halted, 429 when
-    the thread already has too many waiting. The reply goes to the thread's Discord channel.
+    the thread already has too many waiting or has reached ``MAX_RUNS_PER_THREAD_PER_HOUR``. The
+    reply goes to the thread's Discord channel.
     """
     who = {"actor": body.actor, "surface": body.surface}
     if body.wait:

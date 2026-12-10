@@ -132,10 +132,12 @@ behind background work that came earlier. A thread takes at most
 (default 20) runs started with a new message in the last hour, counted from its
 `runs` rows. Past either one `submit()` raises `Busy`, so one channel cannot
 fill the queue or use up the hourly model-call cap that the heartbeat,
-incidents and digests share. An approval decision and a startup resume carry on
-a run that was already let in, so neither limit applies to them. The tick logs
-a refused incident run and goes on to the next incident; its alert is already
-out.
+incidents and digests share. An approval decision carries on a run that was
+already counted, so only the queue limit applies to it, and a startup resume
+skips both. The tick logs a refused incident run and goes on to the next
+incident; its alert is already out. A refused scheduled run or delegated answer
+is dropped and logged: a one-shot schedule is gone by then, and the parent
+conversation does not get the child's answer.
 
 With `interrupt` the new run goes to the front of its thread's queue and the
 run in flight there is cancelled. It keeps its last checkpoint, and the new

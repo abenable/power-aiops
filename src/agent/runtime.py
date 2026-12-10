@@ -73,7 +73,7 @@ class Halted(Exception):
 
 
 class Busy(Exception):
-    """Too many runs are already waiting on this thread, so the supervisor refused another."""
+    """Too many runs are waiting on this thread, or it has had its hourly share, so the supervisor refused another."""
 
 
 @dataclass(eq=False)
