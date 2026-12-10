@@ -4,7 +4,7 @@ import { AppSidebar } from '@/components/app-sidebar'
 import { ErrorState, NotFoundState } from '@/components/states'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { getPolicy, listThreads, sidebarOpen } from '@/server/functions'
+import { getPolicy, getUser, listThreads, sidebarOpen } from '@/server/functions'
 import appCss from '../styles/app.css?url'
 
 export const Route = createRootRoute({
@@ -22,11 +22,16 @@ export const Route = createRootRoute({
   }),
   // Streamed: the page shell renders first and the sidebar's recent list fills in when it settles.
   // The policy is a file read, so it is awaited; null when the API is down or too old to serve it.
-  loader: async () => ({
-    sidebarOpen: sidebarOpen(),
-    recent: listThreads({ data: { source: 'web', perPage: 20 } }).catch(() => null),
-    policy: await getPolicy().catch(() => null),
-  }),
+  // Signed out (only the sign-in page renders then), nothing else is fetched.
+  loader: async () => {
+    const user = await getUser()
+    return {
+      sidebarOpen: sidebarOpen(),
+      user,
+      recent: user ? listThreads({ data: { source: 'web', perPage: 20 } }).catch(() => null) : Promise.resolve(null),
+      policy: user ? await getPolicy().catch(() => null) : null,
+    }
+  },
   staleTime: 5 * 60_000,
   shellComponent: RootDocument,
   component: RootLayout,
@@ -49,7 +54,8 @@ function RootDocument({ children }: { children: ReactNode }) {
 }
 
 function RootLayout() {
-  const { sidebarOpen } = Route.useLoaderData()
+  const { sidebarOpen, user } = Route.useLoaderData()
+  if (!user) return <Outlet />
   return (
     <TooltipProvider>
       <SidebarProvider defaultOpen={sidebarOpen}>

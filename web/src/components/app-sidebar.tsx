@@ -1,8 +1,9 @@
 import { Link, getRouteApi } from '@tanstack/react-router'
-import { ShieldIcon } from 'lucide-react'
+import { ShieldIcon, UsersIcon } from 'lucide-react'
 import type * as React from 'react'
 import { NavMain } from '@/components/nav-main'
 import { NavRecent } from '@/components/nav-recent'
+import { NavUser } from '@/components/nav-user'
 import { Separator } from '@/components/ui/separator'
 import {
   Sidebar,
@@ -20,7 +21,7 @@ import { MODE_INFO } from '@/lib/policy'
 const root = getRouteApi('__root__')
 
 export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
-  const { policy } = root.useLoaderData()
+  const { policy, user } = root.useLoaderData()
   const mode = policy && MODE_INFO[policy.mode].label
   return (
     <Sidebar collapsible="icon" {...props}>
@@ -46,9 +47,19 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
         <NavMain />
         <NavRecent />
       </SidebarContent>
-      {mode && (
-        <SidebarFooter>
-          <SidebarMenu>
+      <SidebarFooter>
+        <SidebarMenu>
+          {user?.role === 'admin' && (
+            <SidebarMenuItem>
+              <SidebarMenuButton asChild tooltip="Users">
+                <Link to="/users" activeProps={{ 'data-active': true }}>
+                  <UsersIcon />
+                  <span>Users</span>
+                </Link>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          )}
+          {mode && (
             <SidebarMenuItem>
               <SidebarMenuButton asChild tooltip={`Mode: ${mode}`}>
                 <Link to="/actions" hash="mode" aria-label={`Mode: ${mode}`}>
@@ -58,9 +69,10 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
               </SidebarMenuButton>
               <SidebarMenuBadge>{mode}</SidebarMenuBadge>
             </SidebarMenuItem>
-          </SidebarMenu>
-        </SidebarFooter>
-      )}
+          )}
+        </SidebarMenu>
+        <NavUser />
+      </SidebarFooter>
       <SidebarRail />
     </Sidebar>
   )

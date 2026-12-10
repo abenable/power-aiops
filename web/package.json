@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite dev --port 3000",
-    "build": "vite build",
+    "build": "vite build && rolldown scripts/users.ts -p node -f esm --no-codeSplitting -o .output/users.mjs",
     "start": "node .output/server/index.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test src/**/*.test.ts"
@@ -43,6 +43,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.1",
+    "rolldown": "^1.2.11",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
     "vite": "^8.3.1"

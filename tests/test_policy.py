@@ -280,6 +280,25 @@ def test_a_rejected_action_never_runs(monkeypatch):
     assert ran == [] and _audit("rej") == ["asked", "rejected"]
 
 
+def test_the_audit_log_names_who_approved_rejected_or_changed_the_mode(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from agent import api
+
+    monkeypatch.setattr(api.settings, "api_key", "k")
+    client = TestClient(api.app, headers={"X-API-Key": "k", "X-Operator": "able@example.com (admin)"})
+    assert client.put("/policy/mode", json={"mode": "recommend"}).status_code == 200
+    assert policy.audit_log("web")[-1]["detail"] == "observe → recommend by able@example.com (admin)"
+
+    _agent_asks_for(monkeypatch, _call(call_id="c1"), _call(call_id="c2"))
+    _events("lab-api is down", "who")
+    client.post("/investigate/stream", json={"thread_id": "who", "decisions": {"c1": True}})
+    _events(None, "who", decisions={"c2": False}, by="op@example.com (operator)")
+    decided = {r["call_id"]: r["detail"] for r in policy.audit_log("who") if r["event"] in ("approved", "rejected")}
+    assert decided["c1"] == "by able@example.com (admin)"
+    assert decided["c2"].startswith("by op@example.com (operator): The person reviewing")
+
+
 def test_lowering_the_mode_stops_an_action_already_approved(monkeypatch):
     _set_policy('mode = "recommend"')
     ran = _agent_asks_for(monkeypatch, _call())

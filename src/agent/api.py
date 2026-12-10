@@ -224,8 +224,13 @@ async def tools() -> dict:
     }
 
 
+# Who acted, as the web app's signed-in user, "email (role)", recorded in the audit log. Read only on
+# guarded routes, so it is trusted as far as the API key is: whoever holds the key, or anyone without one.
+Operator = Header(default=None, alias="X-Operator", max_length=200)
+
+
 @app.post("/investigate/stream", dependencies=guarded, tags=["agent"])
-async def stream_investigate(body: StreamRequest) -> StreamingResponse:
+async def stream_investigate(body: StreamRequest, operator: str | None = Operator) -> StreamingResponse:
     """The same investigation as ``/investigate``, streamed as server-sent events.
 
     ``tools`` narrows the agent to those tools. With ``approval`` the run pauses before
@@ -243,6 +248,7 @@ async def stream_investigate(body: StreamRequest) -> StreamingResponse:
             tools=body.tools,
             approval=body.approval,
             decisions=body.decisions,
+            by=operator,
         ):
             yield f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -276,13 +282,13 @@ async def get_policy() -> dict:
 
 
 @app.put("/policy/mode", dependencies=guarded, tags=["policy"])
-async def put_policy_mode(body: ModeRequest) -> dict:
+async def put_policy_mode(body: ModeRequest, operator: str | None = Operator) -> dict:
     """Set the operator's mode in ``policy.toml``, effective from the agent's next step. Logged to the audit log.
 
     409 if the file on disk does not parse or cannot be written: it is left as it was.
     """
     try:
-        policy = set_mode(body.mode)
+        policy = set_mode(body.mode, by=operator)
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=f"the mode was not changed: {exc}") from exc
     return {**asdict(policy), "actions": ACTIONS}

@@ -56,6 +56,21 @@ only reachable over the lab's mesh network. That assumption is the whole
 security model, so it stops holding the moment the port is exposed more widely —
 set a key before that happens, not after.
 
+### Who acted: `X-Operator`
+
+`PUT /policy/mode` and a `POST /investigate/stream` that sends `decisions` take
+an optional `X-Operator` header (up to 200 characters) naming the person, and
+the audit log records it: the `mode` event's detail ends in `by <operator>`, and
+an `approved` or `rejected` event's detail starts with it. The web app sends
+the signed-in user as `email (role)`, for example
+`able@example.com (admin)`.
+
+The API cannot check the name. It reads the header only on routes that already
+passed the key check, so it is trusted exactly as far as the key is: when
+`API_KEY` is set, anyone who holds the key can name anyone; when it is unset,
+anyone who can reach the API can. Leave `API_KEY` unset only while the API
+listens on loopback, where the web server is the only client.
+
 ## What it changes
 
 The API itself changes only the agent's own configuration: the watch list
