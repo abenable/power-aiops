@@ -107,17 +107,11 @@ async def _undo(mode: str, entry: dict) -> bool:
 
 def _graph(policy_now: Callable[[], Policy]) -> StateGraph:
     async def check(state: State) -> Command:
-        """Whether this reading calls for undoing, for the next step, or for nothing."""
+        """Undo once mains is back, or count a failed model check and go for the next step.
+        ``step`` runs the graph only for a reading past the ride-through that may need one of them."""
         global _failures
-        policy = policy_now()
-        mains = state["power"]["mains"]
-        if mains["up"]:
-            if mains["for_sec"] < policy.ride_through_sec:
-                return Command(goto=END)
-            _failures = 0
-            return Command(goto="restore" if state.get("fired") or state.get("undo") else END)
-        if mains["for_sec"] <= policy.ride_through_sec or policy.mode == "observe" or not policy.fallback:
-            return Command(goto=END)
+        if state["power"]["mains"]["up"]:
+            return Command(goto="restore")
         _failures = 0 if await model_reachable() else _failures + 1
         return Command(goto="pick" if _failures >= 2 else END)
 
@@ -189,10 +183,23 @@ async def owed() -> State:
 
 
 async def step(power: dict, policy_now: Callable[[], Policy] = load_policy) -> None:
-    """One check against the power service's ``/state``: one run of the graph on the thread ``fallback``."""
+    """One check against the power service's ``/state``: one run of the graph on the thread ``fallback``,
+    when the reading may call for a step or an undo. A quiet reading writes no checkpoint: at one
+    check every 5 s, three checkpoints each would grow ``memory.db`` for good."""
+    global _failures
     # ponytail: compiled per check (every 5 s, a few ms); cache it if that ever shows up in a profile
     graph = _graph(policy_now).compile(checkpointer=await checkpointer())
-    await graph.ainvoke({"power": power}, thread_config(THREAD))
+    config, policy, mains = thread_config(THREAD), policy_now(), power["mains"]
+    if mains["up"]:
+        if mains["for_sec"] < policy.ride_through_sec:
+            return
+        _failures = 0
+        owed = (await graph.aget_state(config)).values
+        if not (owed.get("fired") or owed.get("undo")):
+            return
+    elif mains["for_sec"] <= policy.ride_through_sec or policy.mode == "observe" or not policy.fallback:
+        return
+    await graph.ainvoke({"power": power}, config)
 
 
 _last_error = ""

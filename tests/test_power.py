@@ -13,9 +13,10 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from agent import api, policy
+from agent import api, memory, policy
 from agent.bot import fallback
 from agent.config.settings import settings
+from agent.memory import thread_config
 from agent.policy import FallbackStep, Policy, Rule, parse_policy
 from agent.tools import actions, docker, nodes, power
 from agent.workflows import investigate
@@ -487,6 +488,20 @@ def test_the_fallback_waits_for_the_ride_through_and_two_failed_model_checks(out
     _check(sim, seconds=5)  # two failures in a row
     assert cluster.calls == ["pause pi1/batch", "pause pi2/render"]  # never ctl/alloy or pi2/prometheus
     assert _events() == [("started", "shed_load", "class:sheddable"), ("done", "shed_load", "class:sheddable")]
+
+
+def test_a_quiet_check_writes_no_checkpoint(outage):
+    """The check runs every 5 s: mains up with nothing owed, or an outage inside the ride-through, adds nothing to memory.db."""
+    sim, cluster, _ = outage
+    _check(sim, seconds=10)  # on battery, inside the ride-through
+    sim.supply_on = True
+    for _ in range(5):
+        _check(sim, seconds=60)
+
+    async def checkpoints():
+        return [c async for c in (await memory.checkpointer()).alist(thread_config(fallback.THREAD))]
+
+    assert asyncio.run(checkpoints()) == [] and cluster.calls == []
 
 
 def test_a_stop_mid_check_stops_the_steps_left(outage):

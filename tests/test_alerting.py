@@ -138,3 +138,20 @@ def test_an_outbox_row_for_a_missing_channel_is_dropped_and_an_unreachable_one_k
                                                discord.HTTPException(MagicMock(), "gateway down")])
     asyncio.run(post_outbox(bot))
     assert [r["title"] for r in outbox.pending()] == ["Daily report"]
+
+
+def test_an_outbox_row_the_channel_refuses_at_the_send_is_dropped():
+    """A DM someone closed, or a channel the bot can see but not post in: a retry every 2 s would only fill the log."""
+    import discord
+
+    from agent import outbox
+    from agent.alerting.discord import post_outbox
+
+    outbox.put(1, "Loki is back.", title="Scheduled follow-up")
+    outbox.put(2, "Container `loki` is now exited", title="Container down", severity="critical")
+    channel = AsyncMock()
+    channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "Cannot send messages to this user")
+    bot = MagicMock()
+    bot.get_channel.return_value = channel
+    asyncio.run(post_outbox(bot))
+    assert outbox.pending() == []

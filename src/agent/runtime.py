@@ -83,10 +83,14 @@ class Supervisor:
                 (run_id, config["configurable"]["thread_id"], json.dumps(names), int(approval),
                  config["configurable"].get("kind")),
             )
-        task = asyncio.create_task(self._run(payload, config, tools, approval, events))
+        task = asyncio.create_task(self._run(payload, config, tools, approval, events), name=config["configurable"]["thread_id"])
         self.runs.add(task)
         task.add_done_callback(lambda t: self._ended(t, run_id, events))
         return task
+
+    def busy(self, thread_id: str) -> bool:
+        """Whether a run is in flight on ``thread_id``; the tick starts no second one beside it."""
+        return any(t.get_name() == thread_id for t in self.runs)
 
     def _ended(self, task: asyncio.Task, run_id: str, events) -> None:
         # A callback, not a finally: it also runs for a task cancelled before its first step.
@@ -327,9 +331,15 @@ async def _fire(row: dict, now: datetime) -> None:
 
 
 async def fire_due(now: datetime | None = None) -> None:
-    """Fire every schedule that is due, and move each to its next time first, so a crash never fires one twice."""
+    """Fire every schedule that is due, and move each to its next time first, so a crash never fires one twice.
+
+    A row whose thread has a run in flight waits for a later poll: two runs on one thread would fork it.
+    """
     now = now or datetime.now(UTC)
     for row in schedule.due(now):
+        if row["kind"] != "status" and supervisor.busy(row["thread_id"]):
+            # ponytail: stays due and fires at a later poll; the steering stage queues it on the thread instead
+            continue
         schedule.set_next(row["id"], _next(row, now))
         try:
             await _fire(row, now)
@@ -340,12 +350,16 @@ async def fire_due(now: datetime | None = None) -> None:
 def open_incidents(downs: list[tuple[str, str]], now: datetime | None = None) -> None:
     """A background run on ``incident:{name}`` for each down transition, after its alert is on the outbox.
 
-    None while halted or without an incident channel, and at most one per thread per cooldown.
+    None while halted or without an incident channel, none beside a run already on that thread,
+    and at most one per thread per cooldown.
     """
     now = now or datetime.now(UTC)
     for name, alert in downs:
         if not settings.discord_incident_channel_id or halted():
             return
+        if supervisor.busy(f"incident:{name}"):
+            logger.info("incident:%s already has a run in flight, not another", name)
+            continue
         if not monitor.incident_due(name, now):
             logger.info("incident:%s had a run less than %d s ago, not again", name, monitor.INCIDENT_COOLDOWN_SECONDS)
             continue
@@ -365,14 +379,19 @@ async def _polled(*polls) -> list[tuple[str, str]]:
     return downs
 
 
-async def tick() -> None:
-    """The 5 s beat: the PromQL rules and the outage fallback. Neither calls the model; the halt stops neither."""
+async def _rules() -> None:
     try:
         open_incidents(await _polled(monitor._poll_alert_rules))
     except Exception:  # noqa: BLE001
         logger.exception("could not open incidents")
-    if settings.power_url:
-        await fallback.tick()
+
+
+async def tick() -> None:
+    """The 5 s beat: the PromQL rules and the outage fallback. Neither calls the model; the halt stops neither.
+
+    Side by side, so a Prometheus that hangs (10 s a rule) does not hold up the fallback.
+    """
+    await asyncio.gather(_rules(), fallback.tick() if settings.power_url else asyncio.sleep(0))
 
 
 async def poll() -> None:

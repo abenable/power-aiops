@@ -11,6 +11,11 @@ logger = logging.getLogger(__name__)
 _COLORS = {"info": 0x3498DB, "warning": 0xE67E22, "critical": 0xE74C3C}
 
 
+def _for_good(exc: discord.DiscordException) -> bool:
+    """A channel gone or closed to the bot (a DM someone closed, a missing permission): a retry would only fail again."""
+    return isinstance(exc, (discord.Forbidden, discord.NotFound))
+
+
 async def _resolve_channel(channel_id: int, bot: discord.Client) -> discord.abc.Messageable | None:
     """Resolve via the cache first, falling back to an API fetch."""
     channel = bot.get_channel(channel_id)
@@ -31,7 +36,7 @@ async def send_alert(
     severity: str = "info",
     title: str = "Alert",
 ) -> bool:
-    """Post a single rich embed alert to the given Discord channel; True once it is sent."""
+    """Post a single rich embed alert to the given Discord channel; True once it is sent, or can never be."""
     channel = await _resolve_channel(channel_id, bot)
     if channel is None:
         return False
@@ -45,12 +50,12 @@ async def send_alert(
         logger.info("alert sent to %s [%s] %s", channel_id, severity, title)
     except discord.DiscordException as exc:
         logger.warning("Failed to send alert to channel %s: %s", channel_id, exc)
-        return False
+        return _for_good(exc)
     return True
 
 
 async def post_report(channel_id: int, title: str, chunks: list[str], bot: discord.Client) -> bool:
-    """Post a (possibly multi-chunk) report as one unit; True once all of it is sent."""
+    """Post a (possibly multi-chunk) report as one unit; True once all of it is sent, or can never be."""
     channel = await _resolve_channel(channel_id, bot)
     if channel is None:
         return False
@@ -73,13 +78,14 @@ async def post_report(channel_id: int, title: str, chunks: list[str], bot: disco
             await channel.send(embed=embed)
     except discord.DiscordException as exc:
         logger.warning("Failed to post report to channel %s: %s", channel_id, exc)
-        return False
+        return _for_good(exc)
     return True
 
 
 async def post_outbox(bot: discord.Client) -> None:
     """Post every row the API put on the outbox. A row whose post fails stays for the next round,
-    unless its channel is gone or closed to the bot: retrying that would only fill the log channel."""
+    unless its channel is gone or closed to the bot, at the fetch or at the send: retrying that
+    would only fill the log channel."""
     for row in outbox.pending():
         if bot.get_channel(row["channel_id"]) is None:
             try:

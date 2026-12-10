@@ -141,7 +141,8 @@ are a later stage of `docs/plans/persistent-agent-runtime.md`.
 ### The tick
 
 `Supervisor.start()` also seeds the schedules and starts one tick task,
-`ticker()`. Every 5 seconds it runs the PromQL rules and the outage fallback.
+`ticker()`. Every 5 seconds it runs the PromQL rules and the outage fallback,
+side by side, so a Prometheus that hangs does not hold up the fallback.
 Every `MONITOR_INTERVAL_SECONDS` it starts the slower polls (nodes, containers,
 endpoints, log rules) and then the due schedules in the background, at most one
 at a time, so a probe that hangs does not hold up the 5-second beat.

@@ -332,6 +332,29 @@ def test_while_halted_the_tick_posts_alerts_and_status_and_starts_no_run(monkeyp
     assert monitor.incident_due("down", datetime.now(UTC))
 
 
+def test_the_tick_starts_no_second_run_on_a_busy_thread(monkeypatch, channels):
+    """A follow-up the heartbeat asked for falls due with the next heartbeat: it waits for that run to end."""
+    _model(monkeypatch, SlowLLM())
+    now = datetime.now(UTC)
+    schedule.seed("heartbeat", runtime.GOAL_THREAD, now)
+    asyncio.run(schedule.schedule_run.ainvoke({"message": "look again", "in_minutes": 5},
+                                              config={"configurable": {"thread_id": runtime.GOAL_THREAD}}))
+    monitor_downs = [("loki", "Container `loki` is now exited")]
+
+    async def scenario():
+        await runtime.fire_due(now + timedelta(minutes=5))
+        assert [t.get_name() for t in supervisor.runs] == [runtime.GOAL_THREAD]
+        assert [r["kind"] for r in schedule.due(now + timedelta(minutes=5))] == ["agent"]  # still due
+        runtime.open_incidents(monitor_downs)
+        runtime.open_incidents(monitor_downs, datetime.now(UTC) + timedelta(hours=1))  # past the cooldown
+        assert sorted(t.get_name() for t in supervisor.runs) == ["goal:lab", "incident:loki"]
+        for run in list(supervisor.runs):
+            run.cancel()
+        await asyncio.gather(*supervisor.runs, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_a_cut_off_heartbeat_is_resumed_with_its_kind_and_still_posts(monkeypatch, channels):
     async def scenario():
         _model(monkeypatch, SlowLLM())

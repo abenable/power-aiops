@@ -117,7 +117,9 @@ found last time. A thread gets at most one run every 600 seconds, so a rule
 flapping on the 5-second beat opens one investigation, not one per flap. The
 time of the last run is stored in `monitor_state`, so a restart keeps the
 cooldown. No incident run starts while the agent is halted or when
-`DISCORD_INCIDENT_CHANNEL_ID` is unset.
+`DISCORD_INCIDENT_CHANNEL_ID` is unset. Nor does one start while the thread
+still has a run going: that run is already on the incident, and a second run on
+the same thread would fork it.
 
 ## The watch list
 
@@ -145,7 +147,9 @@ fires within `MONITOR_INTERVAL_SECONDS` of its time. A row moves to its next
 time before it fires, so a crash never fires one twice. A process that was down
 at a row's time fires it once on its next poll; it does not fire a backlog.
 While the agent is halted a due row is skipped (a one-shot one is dropped), and
-the status clock still posts, since it calls no model.
+the status clock still posts, since it calls no model. A row whose thread still
+has a run going stays due until a later poll finds the thread free, so a
+follow-up the heartbeat asked for does not run beside the next heartbeat.
 
 | Kind | Thread | When | What it does |
 |---|---|---|---|

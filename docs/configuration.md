@@ -134,7 +134,8 @@ The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while m
 model can't be reached. It does only what the policy lets run without a person: listing a step
 doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. It runs in
 the API process. Its state (the steps fired and the undos owed) is a checkpoint on the thread
-`fallback` in `data/memory.db`.
+`fallback` in `data/memory.db`. A check that has nothing to do (mains up with nothing owed, or an
+outage still inside `ride_through_sec`, or observe mode) runs no graph and writes no checkpoint.
 
 ## Scheduled digests and status
 
