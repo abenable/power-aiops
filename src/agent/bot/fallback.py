@@ -19,8 +19,7 @@ import httpx2 as httpx
 
 from agent.config.settings import settings
 from agent.policy import FallbackStep, Policy, _target, decide, load_policy, record
-from agent.tools import docker
-from agent.tools.actions import power_cap, shed
+from agent.tools.actions import own_host, power_cap, shed
 from agent.tools.power import power_json
 
 logger = logging.getLogger(__name__)
@@ -45,11 +44,6 @@ async def model_reachable() -> bool:
         return False
 
 
-def _own_host(node: str) -> bool:
-    target = docker.docker_nodes().get(node, "")
-    return node == "ctl" or target.startswith("unix://")
-
-
 def _call(action: str, args: dict) -> dict:
     return {"id": uuid.uuid4().hex, "name": action, "args": args}
 
@@ -61,7 +55,7 @@ async def _do(policy: Policy, step: FallbackStep, soc: float) -> None:
     refusal = ""
     if step.action == "power_off_node":
         refusal = "power_off_node needs the relay board, which is not wired yet"
-    elif node and _own_host(node):
+    elif node and own_host(node):
         refusal = f"`{node}` runs the agent itself"
     elif (verdict := decide(policy, step.action, _target(call)))[0] == "refuse":
         refusal = verdict[2]  # a rule in observe outranks the standing approval

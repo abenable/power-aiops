@@ -16,7 +16,7 @@ from agent import api, policy
 from agent.bot import fallback
 from agent.config.settings import settings
 from agent.policy import FallbackStep, Policy, Rule, parse_policy
-from agent.tools import actions, power
+from agent.tools import actions, docker, power
 from agent.workflows import investigate
 from power.runtime import Battery, EnergyCounter, runtime_left, usable_wh
 from power.service import Config, Sim, create_app, load_config
@@ -237,55 +237,90 @@ def test_set_node_power_cap_runs_the_helper_and_returns_the_old_setting(monkeypa
     assert "no node named exactly" in asyncio.run(actions.set_node_power_cap.ainvoke({"node": "jet", "level": "low"}))
 
 
-def _container(name, label, state="running"):
-    node, short = name.split("/")
-    return {"Id": short, "Names": [f"/{short}"], "Node": node, "State": state,
-            "Labels": {"power-aiops.criticality": label} if label else {}}
-
-
-CLUSTER = [
-    _container("pi1/batch", "sheddable"),
-    _container("pi2/render", "sheddable"),
-    _container("pi2/idle", "sheddable", state="exited"),
-    _container("pi1/train", "deferrable"),
-    _container("pi1/db", "critical"),
-    _container("pi1/plain", None),
-    _container("ctl/prometheus", "sheddable"),  # mislabelled: the policy keeps it up
-]
+NODES = "ctl=unix:///var/run/docker.sock pi1=ssh://admin@192.168.88.11 pi2=ssh://admin@192.168.88.12 jetson=ssh://admin@192.168.88.14"
+LABELS = {
+    "ctl/alloy": "sheddable",  # on the agent's own host: never shed, whatever its label
+    "pi1/batch": "sheddable",
+    "pi1/train": "deferrable",
+    "pi1/db": "critical",
+    "pi1/plain": None,
+    "pi2/render": "sheddable",
+    "pi2/idle": "sheddable",
+    "pi2/prometheus": "sheddable",  # mislabelled: the policy keeps it up
+}
 SHIPPED = (ROOT / "policy.toml").read_text()
 
 
+class FakeCluster:
+    """Docker on each node, under the real listing and pause/unpause code: (un)pausing changes the state."""
+
+    def __init__(self, labels, state=None):
+        self.labels = labels
+        self.state = {name: "running" for name in labels} | (state or {})
+        self.calls = []
+        self.down = set()  # nodes whose Docker can't be reached
+        self.fail = set()  # containers whose (un)pause Docker refuses
+
+    async def list(self, target, all_containers):
+        node = {t: n for n, t in docker.docker_nodes().items()}.get(target)
+        if node in self.down:
+            return None
+        return [
+            {"Id": name.replace("/", "-"), "Names": [f"/{name.rpartition('/')[2]}"], "State": self.state[name],
+             "Labels": {"power-aiops.criticality": label} if label else {}}
+            for name, label in self.labels.items()
+            if (name.rpartition("/")[0] or None) == node
+        ]
+
+    async def call(self, c, method, path, **kw):
+        name, verb = docker.container_name(c), path.rsplit("/", 1)[1]
+        if name in self.fail:
+            raise RuntimeError("Docker refused it (500): timeout")
+        self.calls.append(f"{verb} {name}")
+        self.state[name] = "paused" if verb == "pause" else "running"
+
+
 @pytest.fixture
-def fake_docker(monkeypatch):
-    calls = []
-
-    async def call(c, method, path, **kw):
-        calls.append(path)
-
-    monkeypatch.setattr(actions.docker, "list_containers", AsyncMock(return_value=CLUSTER))
-    monkeypatch.setattr(actions, "_call", call)
+def cluster(monkeypatch):
+    fake = FakeCluster(LABELS, {"pi2/idle": "exited"})
+    monkeypatch.setattr(settings, "nodes", NODES)
+    monkeypatch.setattr(docker, "_list", fake.list)
+    monkeypatch.setattr(actions, "_call", fake.call)
     policy.POLICY_PATH.write_text(SHIPPED.replace('mode = "observe"\n', 'mode = "confirm"\n', 1))
-    return calls
+    return fake
 
 
-def test_shed_load_pauses_only_its_class_and_skips_what_the_policy_protects(fake_docker):
+def test_shed_load_pauses_only_its_class_and_skips_the_agents_host_and_what_the_policy_protects(cluster):
     out = asyncio.run(actions.shed_load.ainvoke({"criticality": "sheddable"}))
-    assert fake_docker == ["/containers/batch/pause", "/containers/render/pause"]
+    assert cluster.calls == ["pause pi1/batch", "pause pi2/render"]
     assert out.startswith("Paused 2 sheddable container(s): `pi1/batch`, `pi2/render`. Undo with restore_load")
-    assert "Skipped 1: `ctl/prometheus`" in out
+    assert "Skipped 2: `ctl/alloy` (on the agent's own host); `pi2/prometheus` (" in out
     assert "(criticality must be" in asyncio.run(actions.shed_load.ainvoke({"criticality": "critical"}))
     assert "(criticality must be" in asyncio.run(actions.shed_load.ainvoke({"criticality": ""}))
-    assert len(fake_docker) == 2
+    assert len(cluster.calls) == 2
 
 
-def test_restore_load_resumes_the_paused_containers_of_its_class(fake_docker, monkeypatch):
-    paused = [_container("pi1/batch", "sheddable", "paused"), _container("pi1/train", "deferrable", "paused")]
-    monkeypatch.setattr(actions.docker, "list_containers", AsyncMock(return_value=paused))
+def test_restore_load_resumes_the_paused_containers_of_its_class_but_never_on_the_agents_host(cluster):
+    cluster.state.update({"pi1/batch": "paused", "pi1/train": "paused", "ctl/alloy": "paused"})
     out = asyncio.run(actions.restore_load.ainvoke({"criticality": "sheddable"}))
-    assert fake_docker == ["/containers/batch/unpause"] and out.startswith("Resumed 1 sheddable container(s)")
+    assert cluster.calls == ["unpause pi1/batch"] and out.startswith("Resumed 1 sheddable container(s)")
+    assert cluster.state["ctl/alloy"] == "paused"
 
 
-def test_one_shed_load_call_is_one_action_however_many_it_pauses(fake_docker, monkeypatch):
+def test_with_one_docker_host_shed_load_acts_only_when_it_is_not_the_agents_own(monkeypatch):
+    fake = FakeCluster({"batch": "sheddable"})
+    monkeypatch.setattr(settings, "nodes", "")
+    monkeypatch.setattr(docker, "_list", fake.list)
+    monkeypatch.setattr(actions, "_call", fake.call)
+    policy.POLICY_PATH.write_text('mode = "confirm"\n')
+    monkeypatch.delenv("DOCKER_HOST", raising=False)  # the local socket: the agent's own host
+    assert "on the agent's own host" in asyncio.run(actions.shed_load.ainvoke({"criticality": "sheddable"}))
+    monkeypatch.setenv("DOCKER_HOST", "tcp://dind:2375")  # the eval lab: a separate daemon
+    asyncio.run(actions.shed_load.ainvoke({"criticality": "sheddable"}))
+    assert fake.calls == ["pause batch"]
+
+
+def test_one_shed_load_call_is_one_action_however_many_it_pauses(cluster, monkeypatch):
     call = {"name": "shed_load", "args": {"criticality": "sheddable"}, "id": "call-s", "type": "tool_call"}
     use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[call]), AIMessage(content="Done.")]))
 
@@ -293,7 +328,7 @@ def test_one_shed_load_call_is_one_action_however_many_it_pauses(fake_docker, mo
         return [e async for e in investigate.stream_investigation("on battery", "shed")]
 
     asyncio.run(run())
-    assert len(fake_docker) == 2
+    assert len(cluster.calls) == 2
     assert [r["event"] for r in policy.audit_log("shed")] == ["started", "done"]
     assert policy.audit_log("shed")[0]["target"] == "class:sheddable"
 

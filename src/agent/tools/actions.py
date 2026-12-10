@@ -151,11 +151,19 @@ async def set_node_power_cap(node: str, level: str) -> str:
     return f'Set `{node}` to {level} power (was: {old}). Undo with set_node_power_cap(node="{node}", level="{other}").'
 
 
+def own_host(node: str | None) -> bool:
+    """The agent's own host (``ctl``): the ``NODES`` entry on the local Docker socket or, with
+    ``NODES`` unset (``node`` None), the one Docker host when it is local."""
+    target = docker.docker_nodes().get(node, "") if node else docker._docker_host()
+    return target.startswith("unix://")
+
+
 async def shed(criticality: str, pause: bool, only: set[str] | None = None) -> tuple[list[str], list[str]]:
     """Pause the running (or unpause the paused) containers labelled ``criticality`` on every node.
 
-    Each is checked as ``pause_container`` (``unpause_container``) against the policy and
-    skipped unless that would run, so a mislabelled ``ctl/prometheus`` stays up. ``only``
+    Containers on the agent's own host are never touched, whatever their labels. Each other
+    one is checked as ``pause_container`` (``unpause_container``) against the policy and
+    skipped unless that would run, so a mislabelled ``prometheus`` stays up. ``only``
     unpauses exactly those names, which the outage fallback paused itself, with no check.
     Returns ``(changed, skipped with the reason)``.
     """
@@ -167,6 +175,9 @@ async def shed(criticality: str, pause: bool, only: set[str] | None = None) -> t
     for c in await docker.list_containers(all_containers=True):
         name = docker.container_name(c)
         if (c.get("Labels") or {}).get(CRITICALITY) != criticality or c.get("State") != state:
+            continue
+        if own_host(c.get("Node")):
+            skipped.append(f"`{name}` (on the agent's own host)")
             continue
         if only is not None:
             if name not in only:
@@ -199,7 +210,7 @@ def _shed_result(criticality: str, pause: bool, changed: list[str], skipped: lis
 
 @tool
 async def shed_load(criticality: str) -> str:
-    """Pause every running container labelled power-aiops.criticality=`criticality` ("sheddable" or "deferrable") on every node, to cut the cluster's draw on battery. Unlabelled and critical containers are never touched, and a container is skipped unless the policy would let pause_container run on it. Undo with restore_load."""
+    """Pause every running container labelled power-aiops.criticality=`criticality` ("sheddable" or "deferrable") on every node, to cut the cluster's draw on battery. Unlabelled and critical containers, and anything on the agent's own host, are never touched, and a container is skipped unless the policy would let pause_container run on it. Undo with restore_load."""
     if criticality not in SHEDDABLE:
         return '(criticality must be "sheddable" or "deferrable"; critical and unlabelled containers are never shed)'
     return _shed_result(criticality, True, *await shed(criticality, pause=True))
