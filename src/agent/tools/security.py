@@ -19,7 +19,7 @@ import httpx2 as httpx
 from langchain_core.tools import tool
 
 from agent.config.settings import settings
-from agent.scrub import hash_user
+from agent.scrub import hash_user, scrub
 from agent.tools import docker, loki
 
 # sshd runs as ssh.service (Debian, Ubuntu) or sshd.service, and logs as `sshd` or, from
@@ -54,7 +54,8 @@ _SSHD = (
     re.compile(rf"^(?:Connection closed by|Connection reset by|Disconnected from) (?:(?P<invalid>invalid)|authenticating) user (?P<user>.*){_ADDR} \[preauth\]$"),
 )
 _PRIVILEGE = (
-    ("sudo", re.compile(r"^\s*(?P<user>\S+) : (?:(?P<problem>[^;=]*?) ; )?(?:TTY=\S+ ; )?PWD=.*? ; USER=(?P<runas>\S+) ;.*?COMMAND=(?P<command>.*)$")),
+    # sudo, and sudo-rs (Ubuntu 25.10 on), which writes TTY=/dev/pts/N and leaves the field out without a terminal.
+    ("sudo", re.compile(r"^\s*(?P<user>\S+) :\s+(?:(?P<problem>[^;=]*?) ;\s*)?(?:TTY=\S+ ;\s*)?PWD=.*? ; USER=(?P<runas>\S+) ;.*?COMMAND=(?P<command>.*)$")),
     ("new user", re.compile(r"new user: name=(?P<user>[^,]+),")),
     ("new group", re.compile(r"new group: name=(?P<group>[^,]+),")),
     ("deleted user", re.compile(r"delete user '(?P<user>[^']+)'$")),
@@ -98,8 +99,9 @@ def parse_privilege(line: str) -> dict | None:
                 f["user"] = _account(f["user"])
             if f.get("problem"):
                 kind = "sudo refused"
-            # ponytail: a local user's own command line, capped; the result is scrubbed on its way out.
-            f["command"] = f.get("command", "")[:120]
+            # Any local user writes the command line, so only the program is kept, scrubbed, and its arguments counted.
+            program, *args = f.get("command", "").split() or [""]
+            f["command"] = scrub(program[:120]) + (f" (+{len(args)} args)" if args else "")
             return {"kind": kind, **f}
     return None
 
