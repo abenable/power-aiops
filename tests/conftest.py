@@ -111,7 +111,7 @@ def tmp_database(tmp_path, monkeypatch):
     """Point the repository, the audit log, the policy, the checkpointer, the goal file, the memory
     files and the runtime's tables at temp files, and keep the tick from starting with the API."""
     import agent.watchlist.repository as repo
-    from agent import memory, outbox, policy, runtime
+    from agent import memory, outbox, policy, runtime, traces
     from agent import agent as agent_mod
     from agent.bot import monitor
     from agent.tools import memory as memory_files
@@ -128,7 +128,7 @@ def tmp_database(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "DB_PATH", test_path)
     monkeypatch.setattr(runtime, "GOAL_PATH", tmp_path / "goals" / "lab.md")
     monkeypatch.setattr(memory_files, "MEMORY_DIR", tmp_path / "memory")
-    for module in (outbox, monitor, schedule):
+    for module in (outbox, monitor, schedule, traces):
         monkeypatch.setattr(module, "DB_PATH", test_path)
     # Tests run one tick() or poll() at a time; the loop would poll whatever the environment configures.
     monkeypatch.setattr(runtime, "ticker", _no_tick)

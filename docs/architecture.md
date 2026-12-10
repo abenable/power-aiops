@@ -84,8 +84,9 @@ a second agent. Only the API process calls `get_agent()`.
 |---|---|
 | `ModelRetryMiddleware` | Retries a failed model call up to twice. A run that exhausts the retries ends with `Model call failed`. |
 | `ToolCallLimitMiddleware` | Caps a run at `MAX_TOOL_STEPS` **tool calls**. The call that would exceed it is not executed, nor are its siblings on the same message; the run ends with an explanation. |
-| `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it writes the call to `model_calls` (time and thread). It runs before the summarizer, so a halt stops that call too, but the summarizer's calls and `ModelRetryMiddleware`'s retries are not counted. |
+| `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it logs the call as a `model` row in `run_steps`, which is what the cap counts. A call it stops is logged too, with the rule `halt` or `spend`, and does not count. It runs before the summarizer, so a halt stops that call too. The summarizer's calls are not logged. `ModelRetryMiddleware`'s retries skip the check, but `trace` logs them, so they count from the next check on. |
 | `bind_by_run` (`agent/agent.py`) | Before each model call, narrows the tool list from the run's config. `stay_quiet` stays only on a heartbeat run or a run of the agent's own schedule (the runtime puts that kind in the config). On the `discord-channel` surface it also takes out every action and every network tool. See [Who a run is for](#who-a-run-is-for). |
+| `trace` (`agent/traces.py`) | Wraps each model call, inside the retries and inside `bind_by_run`, and fills in the brake's row: the tools the call was offered, the token counts the response reports, the latency, and the error if the call raised. A retry gets a row of its own. See [Traces](#traces). |
 | `ToolRetryMiddleware` | Retries a raising tool once before the error is handed on. Covers the transient case — a backend that refuses one connection and answers the next. |
 | `ToolErrorMiddleware` | A tool still raising after its retry becomes a `ToolMessage` the model can read and react to, instead of an exception that kills the turn. |
 | `SummarizationMiddleware` | When the thread passes `MAX_CONTEXT_TOKENS`, older turns are replaced by a summary. That happens in the checkpoint itself, so stored history stays bounded. Runs on `LLM_SUMMARIZER_MODEL` if set. |
@@ -166,6 +167,54 @@ HTTP response: a web client that disconnects ends its response and the run goes
 on. `GET /threads/{thread_id}/stream` replays a thread's events and follows new
 ones, so the same tab after a reload, or another device, sees the run in flight
 from its start. `DELETE /threads/{thread_id}/run` (the web's Stop) cancels it.
+
+### Traces
+
+`agent/traces.py` keeps the record of what each run did, in `agent.db`.
+`read_thread()` shows one conversation; these tables answer questions across
+threads, as SQL. `LANGSMITH_TRACING` stays off.
+
+`run_steps` has a row for every model call and every tool call, with the run
+and the thread it belongs to and the time. A model row comes from `brake` and
+`trace`: the model id, the tools offered (a JSON list), input and output
+tokens, latency in milliseconds, and a status of `done`, `error`,
+`cancelled`, or `refused` with the rule `halt` or `spend`. `PolicyMiddleware`
+writes a tool row for every call, read or action: the tool, its arguments,
+its status (`done`, `error`, `refused` or `cancelled`), and the first 2000
+characters of its result. For an action, `rule` is the reason `decide()`
+gave; for a tool the surface leaves out, the surface's reason. Arguments and
+results go through `scrub()` first. A call the operator rejected never runs,
+so it has no tool row. The rejection is in the audit and on the run.
+
+A run's `outcome` is text added after the fact, each note once:
+
+- When the monitor sees a target come back, `recovered: ...` goes on the
+  latest run on `incident:<name>` from the last day.
+- When the outage fallback undoes a step, `undone by the outage fallback: ...`
+  goes on the same kind of run for each container or node the undo put back.
+- When a run ends, each rejection the audit logged while it ran is copied
+  onto it as `rejected ... by <who>`. That is the run that carried the
+  decision, which resumed the one that asked.
+
+When a run ends on its own (`done` or `failed`), the supervisor scores it with
+the eval's grader, `eval/grade.py`, and stores the checks that need no lab on
+its row: `format`, `errored`, `valid_tools` and `tool_calls`. The tools it may
+call are the ones its model calls were offered, and its calls are its tool
+rows. Only an incident run has to end with **Likely Cause** and **Recommended
+Action**. A failed run is `errored`. A run that paused for approval is scored
+when the run that resumes it ends, and a cancelled run is not scored. The
+image copies `eval/grade.py` beside `src/` for this. A scoring error is
+logged and leaves the run as it was.
+
+The error rate by surface and environment, for example:
+
+```sql
+SELECT surface, agent_env, AVG(errored), COUNT(*) FROM runs
+WHERE errored IS NOT NULL GROUP BY surface, agent_env;
+```
+
+`python eval/build_tasks.py --runs data/agent.db` turns failed runs into
+Harbor tasks; see [evaluation-plan.md](evaluation-plan.md#live-failures).
 
 ### Restarts
 
@@ -491,7 +540,7 @@ Two SQLite files under `data/`:
 
 | File | Holds | Opened by |
 |---|---|---|
-| `agent.db` | `watched_containers`, `events`; `audit`, `halt`, `model_calls`; `runs`, `run_events` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/runtime.py` (sync) |
+| `agent.db` | `watched_containers`, `events`; `audit`, `halt`; `runs`, `run_steps`, `run_events` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/traces.py`, `agent/runtime.py` (sync) |
 | `memory.db` | conversation checkpoints | `agent/memory.py` (async, sole connection) |
 
 `DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it,

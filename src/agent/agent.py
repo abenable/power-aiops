@@ -18,6 +18,7 @@ from agent.policy import PolicyMiddleware, brake, off_surface
 from agent.tools import ALL_TOOLS, configured_tools
 from agent.tools.actions import ACTIONS
 from agent.tools.schedule import QUIET_KINDS
+from agent.traces import trace
 
 _LLM_TIMEOUT = 30.0
 
@@ -108,6 +109,8 @@ def _build_agent(saver, tools: list):
             # Before every model call: the halt and the hourly cap end the run.
             brake,
             bind_by_run,
+            # Each model call, inside the retries, with the tools bind_by_run left: a row in run_steps.
+            trace,
             # Reads only: retrying an action could run it twice.
             ToolRetryMiddleware(max_retries=1, tools=[t for t in tools if t.name not in ACTIONS]),
             ToolErrorMiddleware(aon_error=_tool_error),

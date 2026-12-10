@@ -28,6 +28,8 @@ class AIOpsAgent(BaseInstalledAgent):
             await environment.upload_file(REPO / item, f"{REMOTE}/{item}")
         await environment.upload_dir(REPO / "src", f"{REMOTE}/src")
         await environment.upload_dir(REPO / "eval" / "harbor", f"{REMOTE}/eval/harbor")
+        # The runtime scores each run with the grader's lab-free checks (agent/traces.py).
+        await environment.upload_file(REPO / "eval" / "grade.py", f"{REMOTE}/eval/grade.py")
         await self.exec_as_root(
             environment,
             f"cd {REMOTE} && uv sync --frozen --no-dev",

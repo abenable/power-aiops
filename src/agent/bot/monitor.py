@@ -14,7 +14,7 @@ from datetime import datetime
 
 import httpx2 as httpx
 
-from agent import outbox
+from agent import outbox, traces
 from agent.config.settings import DB_PATH, settings
 from agent.tools import docker, loki, nodes, prometheus, security
 from agent.watchlist.repository import list_watched_containers, record_event
@@ -76,12 +76,15 @@ def incident_due(name: str, now: datetime) -> bool:
 
 
 def _alert(target: str, kind: str, down: bool, text: str, title: str) -> list[tuple[str, str]]:
-    """Log one transition and queue its alert: down to the alert channel, up to the status channel."""
+    """Log one transition and queue its alert: down to the alert channel, up to the status channel.
+    An up is also the outcome of the incident run its down opened, if that run is recent."""
     logger.info("%s %s: %s", kind, target, "down" if down else "up")
     record_event(target, kind, "down" if down else "up")
     channel = settings.discord_alert_channel_id if down else settings.discord_status_channel_id
     if channel:
         outbox.put(channel, text, title=title, severity="critical" if down else "info")
+    if not down:  # after the alert: a trace that fails must not hold it back
+        traces.incident_outcome(target, f"recovered: the {kind} `{target}` is up again")
     return [(target, text)] if down else []
 
 

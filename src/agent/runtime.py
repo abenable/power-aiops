@@ -16,14 +16,13 @@ import logging
 import re
 import sqlite3
 import time
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from agent import outbox
+from agent import outbox, traces
 from agent.agent import get_agent
 from agent.bot import digest, fallback, monitor
 from agent.bot.digest import _downtime
@@ -49,20 +48,9 @@ CUT_OFF = (
 
 
 def _db() -> sqlite3.Connection:
-    """``agent.db``, with one row per run (queued, running, or ended) and the events each run streamed."""
+    """``agent.db``, with one row per run (queued, running, or ended), its steps, and the events each run streamed."""
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), "
-        "thread_id TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, actor TEXT NOT NULL DEFAULT '', "
-        "surface TEXT NOT NULL DEFAULT '', agent_id TEXT NOT NULL DEFAULT '', agent_env TEXT NOT NULL DEFAULT '', "
-        "kind TEXT, parent TEXT, message TEXT)"
-    )
-    # A runs table from before runs carried who and where gains the columns.
-    have = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
-    for column in ("surface", "agent_id", "agent_env"):
-        if column not in have:
-            with suppress(sqlite3.OperationalError):  # another connection added it first
-                conn.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+    traces.schema(conn)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS run_events (id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), "
         "run_id TEXT NOT NULL, thread_id TEXT NOT NULL, event TEXT NOT NULL, data TEXT NOT NULL)"
@@ -95,6 +83,7 @@ class Run:
     priority: str
     done: asyncio.Future
     task: asyncio.Task | None = None
+    started: str = ""  # when it started, as the audit writes times
 
     @property
     def id(self) -> str:
@@ -237,6 +226,7 @@ class Supervisor:
                 self._start(run)
 
     def _start(self, run: Run) -> None:
+        run.started = datetime.now(UTC).isoformat(timespec="seconds")
         with _db() as db:
             db.execute("UPDATE runs SET status = 'running' WHERE id = ?", (run.id,))
         run.task = asyncio.create_task(self._run(run), name=run.thread_id)
@@ -303,6 +293,7 @@ class Supervisor:
                         logger.exception("run on %s failed twice", run.thread_id)
                         events("error", {"message": f"Investigation failed: {exc}"})
                         await _deliver(agent, run.config, exc)
+                        await _close(agent, run, exc)
                         await self._to_parent(run, agent, exc)
                         raise
                     # Once; the middleware has already retried the model and the reads.
@@ -316,6 +307,7 @@ class Supervisor:
         finally:
             events.flush()
         await _deliver(agent, run.config)
+        await _close(agent, run)
         await self._to_parent(run, agent)
 
     async def _to_parent(self, run: Run, agent, error: Exception | None = None) -> None:
@@ -580,6 +572,24 @@ async def _deliver(agent, config, error: Exception | None = None) -> None:
         outbox.put(channel, body, title=title)
     except Exception:  # noqa: BLE001 - the run itself is done; its thread keeps the reply
         logger.exception("could not deliver the reply on thread %s", thread_id)
+
+
+async def _close(agent, run: Run, error: Exception | None = None) -> None:
+    """A run ended on its own: copy the operator's rejections in it from the audit onto its row as its outcome,
+    and score its answer (``traces.score``). A run paused for approval is scored when the run that resumes it ends."""
+    from agent.workflows.investigate import reply  # here: investigate imports this module
+
+    try:
+        for row in audit_log(run.thread_id):
+            if row["event"] == "rejected" and row["at"] >= run.started:
+                traces.outcome(run.id, f"rejected `{row['action']}` on `{row['target']}` by {row['actor'] or 'the operator'}")
+        state = await agent.aget_state(run.config)
+        if error is None and state.interrupts:
+            return
+        answer = f"Investigation failed: {error}" if error else reply(state, run.thread_id)
+        traces.score(run.id, run.config["configurable"].get("kind"), answer)
+    except Exception:  # noqa: BLE001 - the run itself is done
+        logger.exception("could not score the run on thread %s", run.thread_id)
 
 
 # --- The tick: the monitor, the outage fallback and the schedules, in the API process. ---

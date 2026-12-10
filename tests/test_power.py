@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from agent import api, memory, policy
+from agent import api, memory, policy, traces
 from agent.bot import fallback
 from agent.config.settings import settings
 from agent.memory import thread_config
@@ -552,6 +552,23 @@ def test_each_step_fires_once_as_the_charge_falls_never_on_ctl_and_is_undone_in_
     for _ in range(4):
         _check(sim, seconds=20)
     assert cluster.calls[4:] == ["pause pi1/batch", "pause pi2/render"]
+
+
+def test_an_undo_is_the_outcome_of_the_incident_run_on_each_target_it_put_back(outage):
+    sim, cluster, ssh = outage
+    sim.counter.used_wh = 32  # 24%: the shed and the Jetson cap
+    for _ in range(3):
+        _check(sim, seconds=20)
+    with traces._db() as db:  # the runs the shed and the cap opened, which failed with the model unreachable
+        db.executemany("INSERT INTO runs (id, thread_id, priority, status) VALUES (?, ?, 'background', 'failed')",
+                       [("batch", "incident:pi1/batch"), ("jetson", "incident:jetson"), ("other", "incident:pi1/web")])
+    sim.supply_on = True
+    _check(sim, seconds=10)
+    _check(sim, seconds=30)  # back for the ride-through: undone
+    with traces._db() as db:
+        outcomes = dict(db.execute("SELECT id, outcome FROM runs"))
+    assert outcomes["batch"] == "undone by the outage fallback: resumed pi1/batch, pi2/render"
+    assert outcomes["jetson"].startswith("undone by the outage fallback: jetson set to full") and outcomes["other"] is None
 
 
 def test_a_restart_mid_outage_neither_runs_a_step_again_nor_loses_its_undo(outage):

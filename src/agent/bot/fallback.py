@@ -6,6 +6,7 @@ two checks in a row, the bot runs the policy's ``[[power.fallback]]`` steps as t
 below each threshold, each once per outage, and logs them to the audit log under thread
 ``fallback``. Once mains has been back for ``ride_through_sec``, it undoes its own steps in
 reverse; an undo that fails stays queued and is tried again at every check until it works.
+An undo that works is added to the outcome of the recent incident run on each target it put back.
 
 The fallback does only what the policy lets run without a person: a step runs only where the
 verdict for its target is ``run``, since nobody can approve while the model is down. Listing a
@@ -29,6 +30,7 @@ import httpx2 as httpx
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
+from agent import traces
 from agent.config.settings import SERVICE, settings
 from agent.memory import checkpointer, thread_config
 from agent.policy import FallbackStep, Policy, _target, decide, load_policy, record
@@ -102,6 +104,8 @@ async def _undo(mode: str, entry: dict) -> bool:
         return False
     logger.warning("fallback: undo %s: %s", action, detail)
     record(THREAD, call, "done", mode, detail, actor=SERVICE)
+    for target in args.get("containers") or [args["node"]]:
+        traces.incident_outcome(target, f"undone by the outage fallback: {detail}")
     return True
 
 

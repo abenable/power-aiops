@@ -122,6 +122,11 @@ still has a run going or waiting: that run is already on the incident.
 Incident runs are background work, so a person's question takes the next free
 slot ahead of them.
 
+When the target comes back, the up transition adds a recovery note to the
+outcome of the latest run on its incident thread from the last day, once, so a
+target that flaps does not repeat it. See
+[Traces](architecture.md#traces).
+
 ## The watch list
 
 `/watch <container>` adds a container to `watched_containers` in `data/agent.db`.

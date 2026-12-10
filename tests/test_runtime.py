@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 
 from agent import agent as agent_mod
-from agent import api, outbox, policy, runtime
+from agent import api, outbox, policy, runtime, traces
 from agent.memory import thread_config
 from agent.runtime import supervisor, ticker
 from agent.tools import schedule
@@ -542,7 +542,49 @@ def test_a_run_that_raises_is_retried_once_then_marked_failed(monkeypatch, fails
     monkeypatch.setattr(runtime, "get_agent", get_agent)
     assert asyncio.run(investigate.investigate("status?", "flaky")) == answer
     with runtime._db() as db:
-        assert db.execute("SELECT status FROM runs WHERE thread_id = 'flaky'").fetchone() == ("done" if fails == 1 else "failed",)
+        row = db.execute("SELECT status, errored FROM runs WHERE thread_id = 'flaky'").fetchone()
+    assert row == (("done", 0) if fails == 1 else ("failed", 1))  # the online check marks the failure errored
+
+
+def _checks(thread_id):
+    with runtime._db() as db:
+        return db.execute(f"SELECT {', '.join(traces.CHECKS)} FROM runs WHERE thread_id = ?", (thread_id,)).fetchall()
+
+
+def test_a_run_that_ends_is_scored_with_the_graders_lab_free_checks(monkeypatch, channels):
+    @tool
+    async def docker_status(container: str) -> str:
+        """Return the state of a Docker container (read-only)."""
+        return "running"
+
+    monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, "docker_status", docker_status)
+    invented = {"name": "rm_rf", "args": {}, "id": "call-x", "type": "tool_call"}
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL, invented]), AIMessage(content="Loki is fine.")]))
+
+    async def incident():
+        await supervisor.submit(_ask("This alert was just posted"), runtime._config("incident:loki", "incident"))
+
+    asyncio.run(incident())
+    # format, errored, valid_tools, tool_calls: an incident answer needs the two sections, and rm_rf was never offered.
+    assert _checks("incident:loki") == [(0, 0, 0, 2)]
+    _model(monkeypatch, FlatLLM("Yes, it is up."))
+    asyncio.run(investigate.investigate("is loki up?", "chat"))
+    assert _checks("chat") == [(1, 0, 1, 0)]
+
+
+def test_a_rejection_is_the_outcome_of_the_run_that_carried_it_and_a_paused_run_is_not_scored(monkeypatch):
+    policy.POLICY_PATH.write_text('mode = "recommend"\n')  # every action waits for a person
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[RESTART]), AIMessage(content="Left it alone.")]))
+
+    async def scenario():
+        await supervisor.submit(_ask("restart the api"), thread_config("held", **ABLE))
+        decided = investigate.stream_investigation(None, "held", decisions={"call-1": False}, by="able@example.com", **ABLE)
+        return [event async for event, _ in decided]
+
+    assert asyncio.run(scenario())[-1] == "done"
+    with runtime._db() as db:
+        rows = db.execute("SELECT message, outcome, errored FROM runs WHERE thread_id = 'held' ORDER BY at, rowid").fetchall()
+    assert rows == [("restart the api", None, None), (None, "rejected `restart_container` on `api` by able@example.com", 0)]
 
 
 def test_a_retry_asks_the_new_question_instead_of_resuming_the_run_it_replaced(monkeypatch):
