@@ -19,6 +19,7 @@ from agent.agent import get_agent
 from agent.bot.digest import _downtime
 from agent.config.settings import DB_PATH, settings
 from agent.memory import close_memory, thread_config
+from agent.policy import HALTED, halted, set_halt
 from agent.watchlist.repository import events_since
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,10 @@ def _db() -> sqlite3.Connection:
     return conn
 
 
+class Halted(Exception):
+    """The agent is halted, so the supervisor refused the run."""
+
+
 class Supervisor:
     """Holds every run in flight, so it can resume them after a crash and stop them on shutdown."""
 
@@ -47,7 +52,10 @@ class Supervisor:
         ``payload`` is a new message, a ``Command(resume=...)`` for a paused run, or ``None`` to
         continue from the last checkpoint. ``events``, if given, is called with every
         ``(mode, data)`` the graph streams and then with ``None`` when the run ends.
+        Raises ``Halted`` while the agent is halted.
         """
+        if halted():
+            raise Halted(HALTED)
         # ponytail: no per-thread queue or priority yet; two submits on one thread run side by side (the steering stage adds them)
         run_id = str(uuid4())
         names = None if tools is None else [getattr(t, "name", t) for t in tools]
@@ -88,7 +96,8 @@ class Supervisor:
             rows = db.execute("SELECT id, thread_id, tools, approval FROM inflight_runs").fetchall()
         agent = await get_agent()
         resumed = []
-        for _, thread_id, tools, approval in rows:
+        # A halt cancelled them (the process went down before their rows went): they stay cancelled.
+        for _, thread_id, tools, approval in [] if halted() else rows:
             if thread_id in resumed:
                 continue
             config = thread_config(thread_id)
@@ -100,6 +109,19 @@ class Supervisor:
         with _db() as db:
             db.executemany("DELETE FROM inflight_runs WHERE id = ?", [(r[0],) for r in rows])
         return resumed
+
+    async def halt(self, by: str | None = None) -> dict | None:
+        """Halt the agent (persisted) and cancel every run in flight; their threads keep the last checkpoint.
+
+        From here ``submit`` refuses every run and the model-call hook ends any run that gets past it,
+        until ``set_halt(False)`` lifts it.
+        """
+        state = set_halt(True, by)
+        tasks = list(self.runs)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return state
 
     async def start(self) -> None:
         try:

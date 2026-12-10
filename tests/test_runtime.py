@@ -5,12 +5,13 @@ import subprocess
 import sys
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 
 from agent import agent as agent_mod
-from agent import api, runtime
+from agent import api, policy, runtime
 from agent.memory import thread_config
 from agent.runtime import supervisor
 from agent.workflows import conversations, investigate
@@ -100,6 +101,49 @@ def test_a_client_that_leaves_the_stream_ends_its_run(monkeypatch):
         await events.aclose()
         await asyncio.wait({run}, timeout=1)
         assert run.cancelled()
+
+    asyncio.run(scenario())
+
+
+def test_a_halt_cancels_the_runs_in_flight_and_refuses_new_ones_until_lifted(monkeypatch):
+    _model(monkeypatch, SlowLLM())
+
+    async def scenario():
+        asked = asyncio.create_task(investigate.investigate("status?", "t"))
+        stream = investigate.stream_investigation("status?", "web-h")
+        streamed = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.2)
+        assert len(supervisor.runs) == 2
+        await supervisor.halt(by="able@example.com (admin)")
+        assert not supervisor.runs
+        assert await asked == policy.HALTED
+        assert await streamed == ("error", {"message": policy.HALTED})
+        assert await investigate.investigate("status now?", "t") == policy.HALTED
+        # A restart stays halted: the flag is in agent.db, not on this supervisor.
+        with pytest.raises(runtime.Halted):
+            runtime.Supervisor().submit(_ask("status?"), thread_config("t"))
+        assert await supervisor.resume() == []  # cancelled by the halt, not cut off
+
+        policy.set_halt(False)
+        _model(monkeypatch, FlatLLM("all fine"))
+        assert await investigate.investigate("status now?", "t") == "all fine"
+
+    asyncio.run(scenario())
+
+
+def test_a_run_the_process_lost_while_halting_is_not_resumed(monkeypatch):
+    async def scenario():
+        _model(monkeypatch, SlowLLM())
+        cut = supervisor.submit(_ask("why is loki down?"), thread_config("cut"))
+        await asyncio.sleep(0.2)
+        monkeypatch.setattr(supervisor, "stopping", True)  # the power went as the halt landed: the row stayed
+        cut.cancel()
+        await asyncio.wait({cut})
+        monkeypatch.setattr(supervisor, "stopping", False)
+        policy.set_halt(True)
+        assert await supervisor.resume() == []
+        policy.set_halt(False)
+        assert await supervisor.resume() == []  # dropped, not kept for after the halt
 
     asyncio.run(scenario())
 

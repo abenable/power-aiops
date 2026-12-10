@@ -6,7 +6,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatDate } from '@/lib/format'
 import type { AuditEntry } from '@/lib/policy'
-import { MODE_INFO } from '@/lib/policy'
+import { CONTROL_EVENTS, MODE_INFO } from '@/lib/policy'
 
 const BAD = new Set(['refused', 'failed', 'rejected'])
 
@@ -50,8 +50,8 @@ export function AuditTable({ entries, thread = true }: { entries: Array<AuditEnt
                 '–'
               )}
             </TableCell>
-            {thread && e.event === 'mode' && <TableCell />}
-            {thread && e.event !== 'mode' && (
+            {thread && CONTROL_EVENTS.has(e.event) && <TableCell />}
+            {thread && !CONTROL_EVENTS.has(e.event) && (
               <TableCell className="text-right">
                 <Tooltip>
                   <TooltipTrigger asChild>

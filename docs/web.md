@@ -59,21 +59,28 @@ Each person has one of two roles:
 | Role | Can |
 |---|---|
 | operator | See every page, chat with the agent, approve or reject held actions, and stop every action. |
-| admin | Everything an operator can, and also change the autonomy mode and manage users on the Users page. |
+| admin | Everything an operator can, and also change the autonomy mode, halt the agent, and manage users on the Users page. |
 
 The web server checks the role on every call that needs admin, so an operator
-gets `403` from any mode change but the stop (to observe) and from every user-management route, whatever
+gets `403` from any mode change but the stop (to observe), from the halt, and from every user-management route, whatever
 the page shows. For an operator the mode control on the Actions page is
 disabled, and the sidebar has no Users link. The last admin cannot be demoted,
 and nobody can remove themselves, so there is always someone who can manage
 users.
 
-Settings has the kill switch, **Stop all actions**, for both roles. It sets
-the mode to observe from the agent's next step, the same as `/stop` on
-Discord; only an admin can raise the mode again, on the Actions page.
+Settings has two controls. **Stop all actions**, for both roles, sets the
+mode to observe from the agent's next step, the same as `/stop` on Discord.
+The agent keeps answering but takes no action, and only an admin can raise the
+mode again, on the Actions page. **Halt the agent**, for admins only, stops the
+agent itself: every run in flight is cancelled, new runs are refused, and a run
+that slips through ends before its next model call. The halt does not change
+the mode, and **Lift the halt** puts the agent back in whatever mode it had, so
+to keep it from acting afterwards, stop all actions as well. Operators see
+whether the agent is halted but cannot change it. See
+[architecture.md](architecture.md#the-halt).
 
-When someone approves or rejects a held action, or changes the mode, the web
-server tells the API who it was, and the audit log on the Actions page shows
+When someone approves or rejects a held action, changes the mode, or halts the
+agent, the web server tells the API who it was, and the audit log on the Actions page shows
 it as, for example, `by able@example.com (admin)`. See
 [api.md](api.md#who-acted-x-operator).
 

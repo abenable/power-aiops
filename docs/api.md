@@ -28,7 +28,10 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `GET` | `/tools` | The tools the agent can use here, with a one-line description and backend each. Acting tools also say whether they are `reversible`. |
 | `GET` | `/policy` | The operating policy in force: `mode`, `max_actions_per_incident`, `rules`, and `actions` (each action and whether it can be undone). An invalid or missing `policy.toml` reads as observe. |
 | `PUT` | `/policy/mode` | `{"mode": "observe" \| "recommend" \| "confirm" \| "self-heal"}` sets the operator's mode in `policy.toml`. Only the top-level `mode` line changes, written in place (a rename would break a Docker bind mount), and the change goes to the audit log as event `mode`. It applies from the agent's next step without a restart: raising it from observe gives the agent its acting tools, lowering it to observe takes them away. Returns the policy, as `GET /policy` does. |
-| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
+| `GET` | `/halt` | `{"halted": false}`, or `{"halted": true, "at": ..., "by": ...}` while the agent is halted. |
+| `POST` | `/halt` | Halts the agent. The supervisor cancels every run in flight and refuses new ones, and a run that gets past it ends before its next model call with a fixed sentence. The halt is stored in `agent.db`, so a restart stays halted. Alerts still post and the mode does not change. Halting twice changes nothing. Logged to the audit log as event `halt`. Returns what `GET /halt` returns. The web app lets only an admin call it. |
+| `DELETE` | `/halt` | Lifts the halt, logged as event `unhalt`. A run the halt cancelled is not resumed; the next message on its thread continues it. |
+| `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, and each change of mode or halt. Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, empty on the agent's own. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
 | `POST` | `/report` | `{"service": "..."}` → a structured incident report, on the thread `report:<service>`. |
 | `GET` | `/digest/{daily\|weekly}` | Render a digest without waiting for its scheduled hour. |
 | `GET` | `/watchlist` | Containers pinned into monitoring scope. |
@@ -61,10 +64,11 @@ refuses to start.
 
 ### Who acted: `X-Operator`
 
-`PUT /policy/mode` and a `POST /investigate/stream` that sends `decisions` take
-an optional `X-Operator` header (up to 320 characters) naming the person, and
-the audit log records it: the `mode` event's detail ends in `by <operator>`, and
-an `approved` or `rejected` event's detail starts with it. The web app sends
+`PUT /policy/mode`, `POST /halt`, `DELETE /halt` and a `POST /investigate/stream`
+that sends `decisions` take an optional `X-Operator` header (up to 320
+characters) naming the person, and the audit log records it in the row's
+`actor`. The `mode`, `halt` and `unhalt` events' detail also ends in
+`by <operator>`, and an `approved` or `rejected` event's detail starts with it. The web app sends
 the signed-in user as `email (role)`, for example
 `able@example.com (admin)`; the bot's `/stop` sends `discord:<name> (<id>)`.
 
@@ -76,8 +80,8 @@ anyone on the host can, which is why the API then listens only on loopback.
 ## What it changes
 
 The API itself changes only the agent's own configuration: the watch list
-(pinning a container changes what gets monitored, never the container) and the
-autonomy mode in `policy.toml`. Containers change only through the agent's
+(pinning a container changes what gets monitored, never the container), the
+autonomy mode in `policy.toml`, and the halt. Containers change only through the agent's
 acting tools, and only as the operating policy allows; at `observe` it has none.
 
 ## Status codes

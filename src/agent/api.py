@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
-from agent.policy import MODES, audit_log, load_policy, set_mode
+from agent.policy import MODES, audit_log, halted, load_policy, set_halt, set_mode
 from agent.runtime import supervisor
 from agent.tools import (
     ACTION_TOOLS,
@@ -305,6 +305,32 @@ async def put_policy_mode(body: ModeRequest, operator: str | None = Operator) ->
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=f"the mode was not changed: {exc}") from exc
     return {**asdict(policy), "actions": ACTIONS}
+
+
+def _halt(state: dict | None) -> dict:
+    return {"halted": state is not None, **(state or {})}
+
+
+@app.get("/halt", dependencies=guarded, tags=["policy"])
+async def get_halt() -> dict:
+    """Whether the agent is halted, and since when and by whom."""
+    return _halt(halted())
+
+
+# Admin only: the web server checks the role, as it does for raising the mode.
+@app.post("/halt", dependencies=guarded, tags=["policy"])
+async def post_halt(operator: str | None = Operator) -> dict:
+    """Halt the agent: cancel every run in flight, refuse new runs, and end any run at its next model call.
+
+    Persisted, so a restart stays halted. Alerts still post, and the mode is left as it is. Logged to the audit log.
+    """
+    return _halt(await supervisor.halt(by=operator))
+
+
+@app.delete("/halt", dependencies=guarded, tags=["policy"])
+async def delete_halt(operator: str | None = Operator) -> dict:
+    """Lift the halt. A run it cancelled is not resumed; its thread continues at the next message."""
+    return _halt(set_halt(False, by=operator))
 
 
 @app.get("/audit", dependencies=guarded, tags=["policy"])

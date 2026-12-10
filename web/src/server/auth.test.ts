@@ -65,6 +65,11 @@ test('only an admin may change the mode; anyone may stop', () => {
   }
 })
 
+test('only an admin may halt the agent', () => {
+  assert.ok(can(adminUser.role, { policy: ['halt'] }))
+  assert.ok(!can(opUser.role, { policy: ['halt'] }))
+})
+
 test('an operator gets 403 from every user-management route', async () => {
   const routes: Array<[string, object]> = [
     ['/admin/create-user', { email: 'x@example.com', name: 'x', password: 'password1', role: 'operator' }],

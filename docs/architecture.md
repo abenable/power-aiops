@@ -55,6 +55,7 @@ create_agent(
     middleware=[
         ModelRetryMiddleware(max_retries=2),
         ToolCallLimitMiddleware(run_limit=settings.max_tool_steps, exit_behavior="end"),
+        brake,                               # the halt and the hourly model-call cap
         ToolRetryMiddleware(max_retries=1),
         ToolErrorMiddleware(aon_error=_tool_error),
         SummarizationMiddleware(model=init_chat_model(...), ...),
@@ -77,6 +78,7 @@ a second agent. Only the API process calls `get_agent()`.
 |---|---|
 | `ModelRetryMiddleware` | Retries a failed model call up to twice. A run that exhausts the retries ends with `Model call failed`. |
 | `ToolCallLimitMiddleware` | Caps a run at `MAX_TOOL_STEPS` **tool calls**. The call that would exceed it is not executed, nor are its siblings on the same message; the run ends with an explanation. |
+| `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it writes the call to `model_calls` (time and thread). It runs before the summarizer, so a halt stops that call too, but the summarizer's calls and `ModelRetryMiddleware`'s retries are not counted. |
 | `ToolRetryMiddleware` | Retries a raising tool once before the error is handed on. Covers the transient case — a backend that refuses one connection and answers the next. |
 | `ToolErrorMiddleware` | A tool still raising after its retry becomes a `ToolMessage` the model can read and react to, instead of an exception that kills the turn. |
 | `SummarizationMiddleware` | When the thread passes `MAX_CONTEXT_TOKENS`, older turns are replaced by a summary. That happens in the checkpoint itself, so stored history stays bounded. Runs on `LLM_SUMMARIZER_MODEL` if set. |
@@ -118,9 +120,30 @@ thread paused for the operator's approval stays paused until the web sends the
 decision. A run a person stopped, or one that was cut off before this table
 existed, is not resumed.
 
-The supervisor has no queue: two runs on one thread run side by side. Queues,
-the halt switch and the schedule loop are later stages of
+The supervisor has no queue: two runs on one thread run side by side. Queues
+and the schedule loop are later stages of
 `docs/plans/persistent-agent-runtime.md`.
+
+### The halt
+
+`POST /halt` stops the agent itself, not only its actions. `Supervisor.halt()`
+stores the halt in the `halt` table in `agent.db`, then cancels every run in
+flight. A run cancelled this way loses its `inflight_runs` row, so it is not
+resumed, and its thread keeps its last checkpoint. While halted, `submit()`
+refuses every run: `investigate()` and the stream answer with the halt sentence
+instead, and an approval waiting in the web chat cannot be sent until the halt
+is lifted. The `brake` hook reads the same flag before every model call, so a
+run that starts in the gap between the flag and the cancel ends at its next
+call. On startup a halted supervisor resumes nothing.
+
+`policy.halted()` is the one check. The schedule tick and `delegate` will call
+it when they land. The halt leaves the mode alone, and observe mode is still
+the brake on actions: `PUT /policy/mode` to observe (the web's **Stop all
+actions**, Discord's `/stop`) stops actions and leaves the agent answering,
+while the halt stops it answering and leaves the mode as it was. Alerts still
+post while halted, since the monitor makes no model call. The outage fallback
+in the bot also keeps running unless the mode is observe. `DELETE /halt` lifts
+the halt. Both are in the audit log, with who did it.
 
 ### The goal
 
@@ -260,7 +283,8 @@ policy allows it or the operator approved it, so lowering the mode stops even an
 approved action. A call that was held stays held when the run resumes, so the
 operator's decision is never skipped. Each step goes to the `audit` table in the
 agent database as `asked`, `approved`, `rejected`, `refused`, `started`, `done`
-or `failed`. Actions are never retried, because a retry could run one twice.
+or `failed`. Every row names the agent (`agent_id`, `power-aiops`) and, where a
+person acted (a decision, a change of mode, a halt), that person (`actor`). Actions are never retried, because a retry could run one twice.
 
 At observe the acting tools are not offered and the system prompt is the
 read-only one. The cached default agent is keyed on its tool set, so a change of
@@ -290,7 +314,7 @@ Two SQLite files under `data/`:
 
 | File | Holds | Opened by |
 |---|---|---|
-| `agent.db` | `watched_containers`, `events`; `audit`; `inflight_runs` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/runtime.py` (sync) |
+| `agent.db` | `watched_containers`, `events`; `audit`, `halt`, `model_calls`; `inflight_runs` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/runtime.py` (sync) |
 | `memory.db` | conversation checkpoints | `agent/memory.py` (async, sole connection) |
 
 `DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it.

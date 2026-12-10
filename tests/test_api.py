@@ -202,3 +202,17 @@ def test_a_policy_file_that_does_not_parse_is_left_alone(client):
     refused = client.put("/policy/mode", json={"mode": "recommend"})
     assert refused.status_code == 409 and "not changed" in refused.json()["detail"]
     assert policy.POLICY_PATH.read_text() == 'mode = "self-heal"\nmod = "x"'
+
+
+def test_the_halt_is_persisted_and_logged_with_who_set_it(client):
+    who = {"X-Operator": "able@example.com (admin)"}
+    assert client.get("/halt").json() == {"halted": False}
+    on = client.post("/halt", headers=who).json()
+    assert on["halted"] and on["by"] == "able@example.com (admin)" and on["at"]
+    assert client.post("/halt").json() == on == client.get("/halt").json()  # halting twice changes nothing
+    assert client.delete("/halt", headers=who).json() == {"halted": False}
+    entries = client.get("/audit").json()["entries"][::-1]
+    assert [(e["event"], e["actor"], e["agent_id"], e["target"]) for e in entries] == [
+        ("halt", "able@example.com (admin)", "power-aiops", "agent"),
+        ("unhalt", "able@example.com (admin)", "power-aiops", "agent"),
+    ]

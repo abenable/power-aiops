@@ -14,16 +14,16 @@ import re
 import sqlite3
 import tomllib
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from langchain.agents.middleware import HumanInTheLoopMiddleware
-from langchain_core.messages import ToolMessage
+from langchain.agents.middleware import HumanInTheLoopMiddleware, before_model
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.config import get_config
 
-from agent.config.settings import DB_PATH, POLICY_PATH
+from agent.config.settings import DB_PATH, POLICY_PATH, settings
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS, APPROVAL_ONLY
 
@@ -178,7 +178,8 @@ def set_mode(new: str, path: Path | None = None, by: str | None = None) -> Polic
         raise ValueError("could not change the mode line alone, so the file was left as it was")
     with _audit_db() as conn:
         call = {"id": uuid.uuid4().hex, "name": "set_mode", "args": {"mode": new}}
-        _insert(conn, "web", call, "mode", new, f"{old.mode} → {new}" + (f" by {by}" if by else ""), target="policy")
+        detail = f"{old.mode} → {new}" + (f" by {by}" if by else "")
+        _insert(conn, "web", call, "mode", new, detail, target="policy", actor=by or "")
         path.write_text(text)  # inside the transaction: if the write fails, the log row is rolled back
     return policy
 
@@ -244,13 +245,17 @@ def verdict(call: dict) -> tuple[str, str, str]:
 
 # --- Audit log: every request for approval, decision, refusal and action. ---
 
+# The agent the audit rows are about; one agent writes this database.
+AGENT_ID = "power-aiops"
+
 
 @contextmanager
 def _audit_db():
+    """``agent.db`` with the audit log, the halt and the model-call count in it."""
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     try:
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS audit (
                 at TEXT NOT NULL,
                 thread_id TEXT NOT NULL,
@@ -261,10 +266,20 @@ def _audit_db():
                 args TEXT NOT NULL,
                 mode TEXT NOT NULL,
                 detail TEXT NOT NULL,
+                agent_id TEXT NOT NULL DEFAULT '{AGENT_ID}',
+                actor TEXT NOT NULL DEFAULT '',
                 UNIQUE (thread_id, call_id, event)
             )
             """
         )
+        # A log written before these columns existed gets them; all its rows are this agent's.
+        have = {row[1] for row in conn.execute("PRAGMA table_info(audit)")}
+        for column, default in (("agent_id", AGENT_ID), ("actor", "")):
+            if column not in have:
+                with suppress(sqlite3.OperationalError):  # the bot's process added it first
+                    conn.execute(f"ALTER TABLE audit ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+        conn.execute("CREATE TABLE IF NOT EXISTS halt (at TEXT NOT NULL, by TEXT NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS model_calls (at TEXT NOT NULL, thread_id TEXT NOT NULL)")
         with conn:
             yield conn
     finally:
@@ -276,13 +291,18 @@ def _thread() -> str:
 
 
 # Events whose detail a person wrote (a decision's message, a mode change); kept as written.
-_OPERATOR_EVENTS = {"approved", "rejected", "mode"}
+_OPERATOR_EVENTS = {"approved", "rejected", "mode", "halt", "unhalt"}
 
 
-def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None) -> None:
+def _insert(
+    conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None, actor: str = ""
+) -> None:
+    """One audit row. ``actor`` is the person who acted, when one did; the agent's own rows leave it empty
+    until runs carry an actor."""
     # OR IGNORE: a resumed run replays the step that asked, which must not log twice.
     conn.execute(
-        "INSERT OR IGNORE INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO audit (at, thread_id, call_id, event, action, target, args, mode, detail, agent_id, actor)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             datetime.now(UTC).isoformat(timespec="seconds"),
             thread,
@@ -293,13 +313,15 @@ def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, t
             json.dumps(scrub(call["args"]), sort_keys=True),
             mode,
             (detail if event in _OPERATOR_EVENTS else scrub(detail))[:2000],
+            AGENT_ID,
+            actor,
         ),
     )
 
 
-def record(thread: str, call: dict, event: str, mode: str = "", detail: str = "") -> None:
+def record(thread: str, call: dict, event: str, mode: str = "", detail: str = "", actor: str = "") -> None:
     with _audit_db() as conn:
-        _insert(conn, thread, call, event, mode, detail)
+        _insert(conn, thread, call, event, mode, detail, actor=actor)
 
 
 def _logged(thread: str, call: dict, event: str) -> bool:
@@ -384,7 +406,8 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
             event = "approved" if decision["type"] == "approve" else "rejected"
             # `by` names the person, when the client said who decided.
             by = decision.get("by") and f"by {decision['by']}"
-            record(_thread(), tool_call, event, detail=": ".join(filter(None, [by, decision.get("message")])))
+            detail = ": ".join(filter(None, [by, decision.get("message")]))
+            record(_thread(), tool_call, event, detail=detail, actor=decision.get("by") or "")
         return HumanInTheLoopMiddleware._process_decision(decision, tool_call, config)
 
     async def awrap_tool_call(self, request, handler):
@@ -417,3 +440,71 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         failed = getattr(result, "status", "success") == "error"
         record(thread, call, "failed" if failed else "done", mode, str(getattr(result, "content", result)))
         return result
+
+
+# --- The halt and the hourly cap: brakes on the model itself, checked before every model call. ---
+
+HALTED = (
+    "The agent is halted, so it did not answer. An admin stopped all its runs, and it starts none and "
+    "makes no model call until an admin lifts the halt on the web app's Settings page."
+)
+
+
+def halted() -> dict | None:
+    """The halt in force, ``{"at": ..., "by": ...}``, or None. It is in ``agent.db``, so a restart stays halted.
+
+    Everything that starts agent work checks it: the supervisor's submit, the model-call hook below, and
+    (when they land) the schedule tick and ``delegate``.
+    """
+    with _audit_db() as conn:
+        row = conn.execute("SELECT at, by FROM halt").fetchone()
+    return {"at": row[0], "by": row[1]} if row else None
+
+
+def set_halt(on: bool, by: str | None = None) -> dict | None:
+    """Halt the agent, or lift the halt, and log it (and ``by`` whom). Doing it twice changes nothing.
+
+    This only sets the flag; ``Supervisor.halt`` also cancels the runs in flight.
+    """
+    with _audit_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if (conn.execute("SELECT 1 FROM halt").fetchone() is not None) != on:
+            if on:
+                conn.execute("INSERT INTO halt VALUES (?, ?)", (datetime.now(UTC).isoformat(timespec="seconds"), by or ""))
+            else:
+                conn.execute("DELETE FROM halt")
+            event = "halt" if on else "unhalt"
+            call = {"id": uuid.uuid4().hex, "name": event, "args": {}}
+            _insert(conn, "web", call, event, "", f"by {by}" if by else "", target="agent", actor=by or "")
+    return halted()
+
+
+def _brake(thread: str) -> str | None:
+    """Why the next model call may not happen, or None once it is counted in ``model_calls``."""
+    limit = settings.max_model_calls_per_hour  # read at every call, so a new value needs no rebuild
+    now = datetime.now(UTC)
+    with _audit_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM halt").fetchone():
+            return HALTED
+        # ponytail: keeps only the last hour, all the cap reads; the traces stage keeps model calls in run_steps
+        conn.execute("DELETE FROM model_calls WHERE at <= ?", ((now - timedelta(hours=1)).isoformat(timespec="seconds"),))
+        (count,) = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()
+        if count >= limit:
+            return (
+                f"Stopped: the agent has made {count} model calls in the last hour, its limit "
+                f"(MAX_MODEL_CALLS_PER_HOUR = {limit}), so this run ended before its next one. "
+                "It can answer again once the oldest of those calls is an hour old."
+            )
+        conn.execute("INSERT INTO model_calls VALUES (?, ?)", (now.isoformat(timespec="seconds"), thread))
+    return None
+
+
+@before_model(can_jump_to=["end"])
+def brake(state, runtime) -> dict | None:
+    """Before each model call: end the run with a fixed sentence if the agent is halted or out of model calls."""
+    reason = _brake(_thread())
+    if reason is None:
+        return None
+    logger.warning("ended the run on thread %s: %s", _thread(), reason)
+    return {"jump_to": "end", "messages": [AIMessage(content=reason)]}

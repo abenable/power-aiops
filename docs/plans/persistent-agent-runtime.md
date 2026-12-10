@@ -7,7 +7,7 @@ todos:
     status: completed
   - id: kill-switch
     content: Add a persisted halt that cancels in-flight runs and refuses queued runs, checked again before each model call. Cap model calls per hour in the same middleware stack, counted from a model_calls table the hook writes. Schedules and delegate check the same flag when they land. Transition alerts still post while halted. Leave observe mode as the brake on actions.
-    status: pending
+    status: completed
   - id: schedules
     content: Add one schedule table and one tick loop in the runtime. Seed the heartbeat, the daily and weekly digests, and the status clock. Add schedule_run and stay_quiet on the same agent, with stay_quiet bound only on heartbeat and agent-created runs. Move container, node, endpoint, and rule polls into the tick so they write durable monitor state, post the transition alert to the outbox with no model call, and then enqueue a run on a stable incident thread. Replace fallback.json with a checkpointed StateGraph that calls no model. The heartbeat compares downtime with the goal and either stays quiet or submits the next investigation.
     status: pending
