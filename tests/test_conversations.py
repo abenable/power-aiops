@@ -251,6 +251,12 @@ def test_a_thread_whose_id_has_a_slash_is_served_followed_and_stopped(monkeypatc
         assert r.status_code == 200 and "nginx is back." in r.read().decode()
     assert client.delete(f"{path}/run").json() == {"thread_id": "incident:pi1/nginx", "stopped": 0}
 
+    # A container named `stream`: its id ends like the stream route, and only the encoded slash tells them apart.
+    asyncio.run(investigate.investigate("is it up?", "incident:pi1/stream"))
+    assert client.get("/threads/incident:pi1%2Fstream").json()["thread_id"] == "incident:pi1/stream"
+    with client.stream("GET", "/threads/incident:pi1%2Fstream/stream?after=0") as r:
+        assert r.status_code == 200 and "nginx is back." in r.read().decode()
+
 
 @pytest.mark.parametrize(
     ("thread", "kind", "actor", "surface", "channel"),

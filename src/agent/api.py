@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent import outbox
@@ -441,16 +441,20 @@ async def threads(include_dm: bool = IncludeDM) -> dict:
 
 
 # `:path`: an incident on a node's container is `incident:<node>/<name>`, and the server decodes `%2F` before routing.
-# The routes with a suffix come first, or the bare route would take `<id>/stream` as an id.
-# ponytail: a thread id that itself ends in `/stream` reads as that route; route on raw_path if a container is named so.
+# The routes with a suffix come first, or the bare route would take `<id>/stream` as an id. An id that itself ends in
+# `/stream` (a node's container named `stream`) lands on the stream route too; only its raw path tells them apart.
 @app.get("/threads/{thread_id:path}/stream", dependencies=guarded, tags=["conversations"])
-async def thread_stream(thread_id: str, after: int | None = Query(None, ge=0), include_dm: bool = IncludeDM) -> Response:
+async def thread_stream(
+    request: Request, thread_id: str, after: int | None = Query(None, ge=0), include_dm: bool = IncludeDM
+) -> Response:
     """Replay the thread's stream events after ``after`` (each frame's ``id``), then follow new ones until
     no run is in flight or waiting on the thread. The events are those of ``/investigate/stream``.
 
     Without ``after`` it follows the run in flight from its start until it ends, or answers 204 when there is none.
     A Discord DM is a 404 without ``include_dm``, as for the transcript.
     """
+    if not request.scope.get("raw_path", b"/stream").endswith(b"/stream"):  # `...%2Fstream`: the id, not this route
+        return JSONResponse(await thread(f"{thread_id}/stream", include_dm))
     if not include_dm and admin_only([thread_id]):
         raise HTTPException(status_code=404, detail=f"no conversation '{thread_id}'")
     followed = supervisor.tail(thread_id, after) if after is not None else supervisor.follow(thread_id)
