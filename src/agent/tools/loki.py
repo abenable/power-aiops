@@ -7,6 +7,7 @@ import httpx2 as httpx
 from langchain_core.tools import tool
 
 from agent.config.settings import settings
+from agent.tools.docker import printable
 
 _LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -28,7 +29,7 @@ async def label_values(label: str) -> list[str]:
         return response.json().get("data", []) or []
 
 
-async def query_range(logql: str, minutes: int, limit: int = 100) -> dict:
+async def query_range(logql: str, minutes: int, limit: int = 100, timeout: float = 10.0) -> dict:
     """Run a LogQL range query over the last `minutes`."""
     end = datetime.now(UTC)
     start = end - timedelta(minutes=minutes)
@@ -39,8 +40,17 @@ async def query_range(logql: str, minutes: int, limit: int = 100) -> dict:
         "end": end.isoformat(),
         "limit": limit,
     }
-    async with httpx.AsyncClient(timeout=10.0, headers=_headers()) as client:
+    async with httpx.AsyncClient(timeout=timeout, headers=_headers()) as client:
         response = await client.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+
+
+async def instant(logql: str) -> dict:
+    """Run a LogQL metric query at the current time, e.g. ``sum(count_over_time({...}[1h]))``."""
+    url = f"{settings.loki_url}/loki/api/v1/query"
+    async with httpx.AsyncClient(timeout=10.0, headers=_headers()) as client:
+        response = await client.get(url, params={"query": logql})
         response.raise_for_status()
         return response.json()
 
@@ -48,6 +58,24 @@ async def query_range(logql: str, minutes: int, limit: int = 100) -> dict:
 async def query(logql: str, limit: int = 100) -> dict:
     """Run a LogQL query scoped to a short recent window."""
     return await query_range(logql, minutes=15, limit=limit)
+
+
+def _text(payload: dict) -> str:
+    """A Loki result as text: each stream's labels, then one log entry per line.
+
+    One entry per line keeps what scrubbing does to one entry (hashing a username, say)
+    from reaching the next, and is easier for the model to read than the raw JSON.
+    """
+    data = payload.get("data") or {}
+    if data.get("resultType") != "streams":
+        return str(data.get("result", payload))[:4000]
+    out = []
+    for stream in data.get("result") or []:
+        out.append("{" + ", ".join(f'{k}="{v}"' for k, v in sorted((stream.get("stream") or {}).items())) + "}")
+        for ts, line in stream.get("values") or []:
+            at = datetime.fromtimestamp(int(ts) / 1e9, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            out.append(at + " " + printable(line).replace("\n", "\\n"))
+    return "\n".join(out)[:4000] or "(no log lines)"
 
 
 @tool
@@ -61,7 +89,7 @@ async def get_loki_label_values(label: str) -> str:
 async def query_loki(logql: str, limit: int = 100) -> str:
     """Run an instant LogQL query against Loki. Use this to pull logs the query scopes itself. Keep `limit` small; it is clamped to the configured maximum."""
     limit = max(1, min(limit, settings.loki_max_limit))
-    return str(await query(logql, limit))[:4000]
+    return _text(await query(logql, limit))
 
 
 @tool
@@ -69,4 +97,4 @@ async def query_loki_range(logql: str, minutes: int, limit: int = 100) -> str:
     """Run a LogQL range query over the last `minutes`. Prefer this when the user asks for logs over a recent window. The window and limit are clamped."""
     limit = max(1, min(limit, settings.loki_max_limit))
     minutes = max(1, min(minutes, settings.range_max_hours * 60))
-    return str(await query_range(logql, minutes, limit))[:4000]
+    return _text(await query_range(logql, minutes, limit))

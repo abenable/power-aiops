@@ -2,7 +2,8 @@
 
 A browser front end for the same agent the Discord bot runs, for people who
 would rather not use Discord. It lives in `web/` and talks to the agent only
-through the [HTTP API](api.md); it has no database or agent logic of its own.
+through the [HTTP API](api.md). It has no agent logic of its own; its only
+database holds the people who can sign in.
 
 ## What it does
 
@@ -12,6 +13,8 @@ through the [HTTP API](api.md); it has no database or agent logic of its own.
 | History | `/conversations` | Every conversation the agent remembers, searchable and filterable by source: this app, Discord, or API and eval runs. |
 | Reports | `/reports` | The daily or weekly digest the bot posts to Discord, rendered on demand, and incident reports: pick a container and it opens as a conversation. |
 | Transcript | `/transcripts/{thread}` | One conversation laid out for review: per-turn outcome (answered, failed, no answer), duration, tool calls with arguments, results and latency, token counts, a per-tool table, and the raw JSON to download. |
+| Users | `/users` | Admins only: add people, change their role, set a new password, remove them. |
+| Sign in | `/login` | Email and password. The only page open to someone who is not signed in. |
 
 Every tool call the agent makes from the web asks first. The run pauses, a
 pop-up lists the calls with their arguments, and nothing runs until you approve
@@ -37,8 +40,67 @@ continuing them from the web would write into that channel's history. Command
 results are not stored in agent memory, so a reloaded chat shows the
 investigations but not the command output.
 
-History includes Discord DMs. Anyone who can reach the web app, or the API's
-`/threads` routes, can read them.
+History includes Discord DMs. Anyone signed in to the web app, or able to reach
+the API's `/threads` routes, can read them.
+
+## Signing in and roles
+
+Every page, server function and API route needs a signed-in user, except the
+sign-in page and the sign-in routes themselves (`/api/auth/*`, served by
+[Better Auth](https://better-auth.com)). A page opened while signed out sends
+you to `/login` and back again after you sign in; anything else gets `401`. If
+your session ends while a page is open, the next thing you open takes you to
+`/login`.
+There is no sign-up: an admin adds people. Sign out from the menu under your
+name at the bottom of the sidebar.
+
+Each person has one of two roles:
+
+| Role | Can |
+|---|---|
+| operator | See every page, chat with the agent, and approve or reject held actions. |
+| admin | Everything an operator can, and also change the autonomy mode and manage users on the Users page. |
+
+The web server checks the role on every call that needs admin, so an operator
+gets `403` from the mode change and from every user-management route, whatever
+the page shows. For an operator the mode control on the Actions page is
+disabled, and the sidebar has no Users link. The last admin cannot be demoted,
+and nobody can remove themselves, so there is always someone who can manage
+users.
+
+When someone approves or rejects a held action, or changes the mode, the web
+server tells the API who it was, and the audit log on the Actions page shows
+it as, for example, `by able@example.com (admin)`. See
+[api.md](api.md#who-acted-x-operator).
+
+Signing in allows 3 tries per 10 seconds from one address, then answers `429`
+until the window passes. A session ends 7 days after you sign in.
+Setting someone else's password from the Users page signs them out
+everywhere; removing them does too.
+
+The app serves plain HTTP, so a password and the session cookie cross the
+network unencrypted. On the testbed LAN or the router's wifi, someone capturing
+traffic could read them. Tailscale encrypts its own traffic, so the tailnet
+address is the safer one to use.
+
+### Adding people from the command line
+
+The first admin has to come from the command line, since nobody can sign in
+yet. The script asks for the password without showing it, or reads it from
+stdin when piped, and never takes it as an argument:
+
+```bash
+# Built app, as in the container
+node .output/users.mjs add able@example.com "Able" --role admin
+node .output/users.mjs add peter@example.com "Peter"          # operator
+node .output/users.mjs password able@example.com              # new password, signs them out
+
+# Development, from web/
+node scripts/users.ts add you@example.com "Your Name" --role admin
+```
+
+The database is `data/auth.db` under the working directory (`web/data/` in
+development, `data/web/` on the host under Compose).
 
 ## Running it
 
@@ -58,19 +120,47 @@ npm run dev                     # http://localhost:3000
 | `AGENT_API_URL` | `http://127.0.0.1:${API_PORT}` | Where the API is. Set it when the API is on another host or port. |
 | `API_KEY` | from `.env` | Sent as `X-API-Key` when the API requires one. It stays on the web server. |
 | `HOST` / `PORT` | `127.0.0.1` / `3000` in Compose | Where the built server listens. |
+| `BETTER_AUTH_SECRET` | none | Signs session cookies. The built server refuses to start without it, or with one shorter than 32 characters; `npm run dev` uses a fixed development secret. Make one with `openssl rand -base64 32`. |
+| `BETTER_AUTH_URL` | from each request | The usual address of the app, for example `http://192.168.88.10:3000`. |
+| `BETTER_AUTH_TRUSTED_ORIGINS` | none | Other addresses it is opened at, comma separated. Needed once `BETTER_AUTH_URL` is set. |
+| `AUTH_DB` | `data/auth.db` | The users and sessions database, relative to the working directory. |
 
-`npm test` runs the transcript and command-parsing tests, and `npm run typecheck`
-checks types.
+`npm test` runs the transcript and command-parsing tests and the role checks
+(against an in-memory database), and `npm run typecheck` checks types.
 
 ## Deploying it
 
 `docker compose up -d web` builds `web/Dockerfile` and runs it next to the API
-on the host network. It binds to loopback for the same reason the API does:
-the app has no login. Set `WEB_HOST` to widen it, and only put it where the
-network already restricts who can reach it.
+on the host network. It binds to loopback unless `WEB_HOST` is set. Compose
+passes it the three `BETTER_AUTH_*` settings from `.env` and mounts
+`./data/web` for its database; it never sees the LLM or Discord secrets.
+
+On `ctl`, in `~/agent`, set the secret and the addresses **before** this
+reaches `main`. The automatic deploy recreates `web`, and without the secret
+it exits at once, so the deploy fails and rolls back:
+
+```bash
+echo "BETTER_AUTH_SECRET=$(openssl rand -base64 32)" >> .env
+echo "BETTER_AUTH_URL=http://192.168.88.10:3000" >> .env
+echo "BETTER_AUTH_TRUSTED_ORIGINS=http://ctl:3000,http://192.168.88.20:3000,http://100.69.79.54:3000,http://ctl.springbok-shade.ts.net:3000" >> .env
+```
+
+Once the deploy is through, create the first admin. It asks for the password:
+
+```bash
+sudo docker compose exec web node .output/users.mjs add able@example.com "Able" --role admin
+```
+
+Then sign in at any of those addresses and add everyone else on the Users
+page. If the only admin forgets their password:
+
+```bash
+sudo docker compose exec web node .output/users.mjs password able@example.com
+```
 
 `npm run build` produces a Node server in `.output/`, started with
-`npm start`. The build target comes from [Nitro](https://nitro.build). Set
+`npm start` (which needs `BETTER_AUTH_SECRET`), and the user script as
+`.output/users.mjs`. The build target comes from [Nitro](https://nitro.build). Set
 `NITRO_PRESET` at build time (for example `bun`, `deno-server`, or a hosting
 platform's preset) to target another runtime; the routes and code stay the
 same.
@@ -89,6 +179,14 @@ TanStack Start with file-based routes in `web/src/routes/`:
   refuses to bundle for the browser. The API URL and key never leave the
   server. Typed server functions in `web/src/server/functions.ts` feed the
   loaders.
+- **Sign-in** is Better Auth with its admin plugin, in
+  `web/src/server/auth.server.ts`, storing users and sessions in SQLite through
+  Node's built-in `node:sqlite`, so nothing is compiled for ARM. Its tables are
+  created on first use. The two roles and what each may do are in
+  `web/src/lib/roles.ts`. A request middleware in `web/src/start.ts` turns away
+  anyone not signed in; server functions that need admin check the role
+  themselves. The sign-in page is shadcn's `login-03` block, cut to email and
+  password.
 - **Streaming** goes through one server route, `POST /api/chat`. It relays the
   API's `/investigate/stream` events as an AI SDK UI message stream, which the
   chat renders with AI Elements (message, tool, confirmation, shimmer,

@@ -84,14 +84,18 @@ def test_unconfigured_backends_are_left_out_of_the_tool_set(monkeypatch):
     """A tool that cannot work is not offered: the model would read its failure
     as the backend being down rather than never configured."""
     from agent.config.settings import settings
-    from agent.tools import ACTION_TOOLS, ALL_TOOLS, configured_tools
+    from agent.tools import ACTION_TOOLS, ALL_TOOLS, configured_tools, network
 
     monkeypatch.setattr(settings, "prometheus_url", "http://prom:9090")
     monkeypatch.setattr(settings, "loki_url", "http://loki:3100")
     monkeypatch.setattr(settings, "nodes", "ctl=unix:///var/run/docker.sock")
-    # Observe-only (no policy file): every backend, but no acting tools.
-    assert configured_tools() == [t for t in ALL_TOOLS if t not in ACTION_TOOLS]
+    monkeypatch.setattr(settings, "power_url", "http://127.0.0.1:9300")
+    # Observe-only (no policy file): every backend, but no acting tools, and network
+    # tools only at their configured access level.
+    assert configured_tools() == [t for t in ALL_TOOLS if t not in ACTION_TOOLS and network.bound(t.name)]
     monkeypatch.setattr(settings, "nodes", "")
+    monkeypatch.setattr(settings, "power_url", "")
+    assert "get_power_state" not in [t.name for t in configured_tools()]
 
     monkeypatch.setattr(settings, "loki_url", "")
     names = [t.name for t in configured_tools()]
@@ -103,4 +107,5 @@ def test_unconfigured_backends_are_left_out_of_the_tool_set(monkeypatch):
         "list_services",
         "docker_status",
         "docker_logs",
+        "unexpected_containers",
     ]

@@ -1,24 +1,31 @@
-"""HTTP API exposing the same read-only workflows the Discord bot runs."""
+"""HTTP API exposing the same workflows the Discord bot runs."""
 
 import json
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
+from agent.policy import MODES, audit_log, load_policy, set_mode
 from agent.tools import (
     ACTION_TOOLS,
     DOCKER_TOOLS,
+    NETWORK_TOOLS,
     NODE_TOOLS,
+    POWER_TOOLS,
     PROMETHEUS_TOOLS,
     configured_tools,
     docker,
     nodes,
 )
+from agent.tools.actions import ACTIONS
+from agent.tools.power import power_json
 from agent.watchlist.repository import (
     add_watched_container,
     events_since,
@@ -41,7 +48,7 @@ async def require_key(x_api_key: str | None = Header(default=None)) -> None:
 
 app = FastAPI(
     title="power-aiops (Power-Aware AIOps Agent)",
-    description="Read-only HTTP access to the agent's status, investigation, and reporting workflows.",
+    description="HTTP access to the agent's status, investigation and reporting workflows, its operating policy and audit log.",
     version="1.0.0",
 )
 guarded = [Depends(require_key)]
@@ -76,6 +83,10 @@ class ServiceRequest(BaseModel):
     service: str = Field(min_length=1, max_length=200)
 
 
+class ModeRequest(BaseModel):
+    mode: Literal[MODES]
+
+
 class WatchRequest(BaseModel):
     container: str = Field(min_length=1, max_length=200)
 
@@ -97,6 +108,7 @@ async def _containers() -> list[dict]:
             "state": c.get("State", "unknown"),
             "status": c.get("Status", ""),
             "image": c.get("Image", ""),
+            "criticality": (c.get("Labels") or {}).get("power-aiops.criticality"),
         }
         for c in found
         if in_scope(docker.container_name(c), watched)
@@ -106,7 +118,8 @@ async def _containers() -> list[dict]:
 @app.get("/health", tags=["meta"])
 async def health() -> dict:
     """Liveness check; the only route that never requires a key."""
-    return {"status": "ok", "read_only": True}
+    # Read-only while the policy is observe: no acting tool is given to the agent then.
+    return {"status": "ok", "read_only": load_policy().mode == "observe"}
 
 
 @app.get("/services", dependencies=guarded, tags=["inventory"])
@@ -153,6 +166,20 @@ async def list_nodes() -> dict:
     return {"count": len(found), "nodes": found}
 
 
+@app.get("/power", dependencies=guarded, tags=["inventory"])
+async def power() -> dict:
+    """The power service's ``/state`` (mains, battery, time left), so the web talks only to this API.
+
+    ``configured`` is false when ``POWER_URL`` is unset; 503 when the service does not answer.
+    """
+    if not settings.power_url:
+        return {"configured": False}
+    try:
+        return {"configured": True, **await power_json("/state")}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"the power service did not answer: {exc}") from exc
+
+
 @app.get("/events", dependencies=guarded, tags=["inventory"])
 async def events(hours: int = 24) -> dict:
     """Recorded up/down transitions within the last `hours`."""
@@ -178,18 +205,32 @@ async def tools() -> dict:
             return "nodes"
         if tool in ACTION_TOOLS:
             return "actions"
+        if tool in NETWORK_TOOLS:
+            return "network"
+        if tool in POWER_TOOLS:
+            return "power"
         return "docker" if tool in DOCKER_TOOLS else "prometheus" if tool in PROMETHEUS_TOOLS else "loki"
 
     return {
         "tools": [
-            {"name": t.name, "description": t.description.strip().split("\n")[0], "backend": backend(t)}
+            {
+                "name": t.name,
+                "description": t.description.strip().split("\n")[0],
+                "backend": backend(t),
+                **({"reversible": ACTIONS[t.name]} if t.name in ACTIONS else {}),
+            }
             for t in configured_tools()
         ]
     }
 
 
+# Who acted, as the web app's signed-in user, "email (role)", recorded in the audit log. Read only on
+# guarded routes, so it is trusted as far as the API key is: whoever holds the key, or anyone without one.
+Operator = Header(default=None, alias="X-Operator", max_length=320)
+
+
 @app.post("/investigate/stream", dependencies=guarded, tags=["agent"])
-async def stream_investigate(body: StreamRequest) -> StreamingResponse:
+async def stream_investigate(body: StreamRequest, operator: str | None = Operator) -> StreamingResponse:
     """The same investigation as ``/investigate``, streamed as server-sent events.
 
     ``tools`` narrows the agent to those tools. With ``approval`` the run pauses before
@@ -207,6 +248,7 @@ async def stream_investigate(body: StreamRequest) -> StreamingResponse:
             tools=body.tools,
             approval=body.approval,
             decisions=body.decisions,
+            by=operator,
         ):
             yield f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -231,6 +273,33 @@ async def render_digest(kind: str) -> dict:
     now = datetime.now(UTC)
     body = await (digest.build_weekly(now) if kind == "weekly" else digest.build_daily(now))
     return {"kind": kind, "generated_at": now.isoformat(), "body": body}
+
+
+@app.get("/policy", dependencies=guarded, tags=["policy"])
+async def get_policy() -> dict:
+    """The operating policy in force, and whether each action can be undone."""
+    return {**asdict(load_policy()), "actions": ACTIONS}
+
+
+@app.put("/policy/mode", dependencies=guarded, tags=["policy"])
+async def put_policy_mode(body: ModeRequest, operator: str | None = Operator) -> dict:
+    """Set the operator's mode in ``policy.toml``, effective from the agent's next step. Logged to the audit log.
+
+    409 if the file on disk does not parse or cannot be written: it is left as it was.
+    """
+    try:
+        policy = set_mode(body.mode, by=operator)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=f"the mode was not changed: {exc}") from exc
+    return {**asdict(policy), "actions": ACTIONS}
+
+
+@app.get("/audit", dependencies=guarded, tags=["policy"])
+async def audit(thread_id: str | None = None, limit: int = Query(500, ge=1, le=1000)) -> dict:
+    """The audit log of every action asked for, decided and taken, newest first."""
+    # ponytail: reads the whole log and slices; add LIMIT to audit_log's query if it grows large
+    entries = audit_log(thread_id)[::-1][:limit]
+    return {"entries": [{**e, "args": json.loads(e["args"])} for e in entries]}
 
 
 @app.get("/threads", dependencies=guarded, tags=["conversations"])

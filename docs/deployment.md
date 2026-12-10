@@ -3,7 +3,7 @@
 ## Docker Compose
 
 ```bash
-cp .env.example .env      # set DISCORD_BOT_TOKEN and your LLM settings
+cp .env.example .env      # set DISCORD_BOT_TOKEN, your LLM settings and BETTER_AUTH_SECRET
 docker compose up -d
 docker compose logs -f bot
 ```
@@ -16,11 +16,18 @@ from `web/`:
 |---|---|
 | `bot` | The Discord bot: `python -m agent bot` |
 | `api` | The HTTP API: `python -m agent api`, see [api.md](api.md) |
-| `web` | The web chat, on `WEB_HOST:WEB_PORT` (default `127.0.0.1:3000`) |
+| `web` | The web app, on `WEB_HOST:WEB_PORT` (default `127.0.0.1:3000`), behind a sign-in |
 
 The API binds `127.0.0.1` unless `API_HOST` is set, because host networking
-would otherwise expose it on every interface. It has a Compose healthcheck
+would otherwise expose it on every interface. It refuses any other address
+while `API_KEY` is empty. It has a Compose healthcheck
 against `/health`. To run the bot alone, `docker compose up -d bot`.
+
+`web` needs `BETTER_AUTH_SECRET` in `.env` (make one with
+`openssl rand -base64 32`, at least 32 characters) and exits at start without it. After the first
+start, create an admin with
+`docker compose exec web node .output/users.mjs add <email> "<name>" --role admin`;
+[web.md](web.md#signing-in-and-roles) covers roles, addresses and the rest.
 
 Prometheus and Loki are not part of this stack. The agent queries whatever
 metrics and log servers already exist in your environment, addressed by
@@ -48,11 +55,11 @@ host containers.
 
 `:ro` on that mount makes the socket *file* read only. It does not restrict the
 Engine API behind it, and socket access is root-equivalent on the host. What
-the agent may change is set by `policy.toml`, which Compose mounts read only
-into both containers, and enforced by `agent/policy.py`. It does not come from
-the flag. Lowering the mode in `policy.toml` takes effect at the next action.
-Raising it from `observe` needs `docker compose restart bot api`, because the
-acting tools are given to the agent when it starts.
+the agent may change is set by `policy.toml` and enforced by `agent/policy.py`.
+It does not come from the flag. Compose mounts `policy.toml` read only into
+`bot` and writable into `api`, so the web app can change the mode. A change of
+mode, from the web or in the file, takes effect at the agent's next step in both
+containers, with no restart.
 
 ### Other nodes
 
@@ -91,14 +98,16 @@ The same environment variables apply, so `PROMETHEUS_URL`, `LOKI_URL`, and
 
 ## Persistence
 
-**Persist `./data`.** It holds two SQLite files:
+**Persist `./data`.** It holds three SQLite files:
 
 | File | Losing it means |
 |---|---|
-| `agent.db` | The watch list and the transition history behind the digests are gone. |
+| `agent.db` | The watch list, the transition history behind the digests, and the audit log are gone. |
 | `memory.db` | Every channel's conversation context is gone; the bot answers fresh. |
+| `web/auth.db` | Everyone who can sign in to the web app is gone; create the first admin again. |
 
-Compose mounts `./data:/app/data`. Nothing else in this stack is stateful.
+Compose mounts `./data:/app/data` into `bot` and `api`, and `./data/web:/app/data`
+into `web`. Nothing else in this stack is stateful.
 
 Back up with both services stopped, since both open the files:
 
@@ -113,6 +122,7 @@ Or live, with SQLite's own backup:
 ```bash
 sqlite3 data/agent.db  ".backup 'backup/agent.db'"
 sqlite3 data/memory.db ".backup 'backup/memory.db'"
+sqlite3 data/web/auth.db ".backup 'backup/auth.db'"
 ```
 
 ## Discord setup
@@ -166,9 +176,16 @@ A commit that failed is not retried; the next push is. With `DISCORD_BOT_TOKEN`
 and `DISCORD_ALERT_CHANNEL_ID` in `.env`, the script posts each outcome to the
 alert channel; it always logs to the journal.
 
-Changes made by hand on the host, such as lowering `mode` in `policy.toml`,
-survive a deploy unless the incoming commit changes the same file. Then the
-fast-forward fails and the script reports it instead of overwriting them.
+A new variable the web app needs, such as `BETTER_AUTH_SECRET`, has to be in
+the host's `.env` before the commit that needs it reaches `main`: without it
+`web` exits, the health check fails, and the deploy rolls back.
+
+The mode in `policy.toml`, whether set from the web or by hand, survives every
+deploy: the script puts the shipped file back, fast-forwards, and sets the mode
+again. Git writes a new `policy.toml`, but a bind mount keeps showing the old
+file, so the script copies the result back into the file the containers have. Any other change made by hand on the
+host survives a deploy unless the incoming commit changes the same file. Then
+the fast-forward fails and the script reports it instead of overwriting it.
 
 GitHub allows 60 unauthenticated API calls an hour per address. The script
 calls the API only while a new commit waits for CI, but if the host shares an

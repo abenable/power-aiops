@@ -25,7 +25,13 @@ export type TranscriptMessage = {
   status?: 'success' | 'error'
 }
 
-export type AgentTool = { name: string; description: string; backend: 'docker' | 'nodes' | 'prometheus' | 'loki' | 'actions' }
+// `reversible` is set on actions only.
+export type AgentTool = {
+  name: string
+  description: string
+  backend: 'docker' | 'nodes' | 'prometheus' | 'loki' | 'actions' | 'power'
+  reversible?: boolean
+}
 
 export type Source = 'web' | 'discord' | 'other'
 

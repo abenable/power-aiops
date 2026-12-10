@@ -7,9 +7,12 @@ import time
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.types import Command
 
+from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
+from agent.scrub import scrub
+from agent.tools.actions import ACTIONS
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +86,21 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
     )
     if not answer:
         return "The model returned an empty answer."
-    return discordify(answer)
+    # Every answer posted to Discord, /investigate, /report and incidents comes through here.
+    return discordify(scrub(answer))
 
 
 class _Refused(Exception):
     """The thread is (or is not) paused on tool calls, so this request cannot run."""
+
+
+def _held(call: dict) -> dict:
+    """A held tool call for the client; an action also gets the policy's verdict on it."""
+    held = {"id": call["id"], "name": call["name"], "args": call["args"]}
+    if call["name"] in ACTIONS:
+        verdict, mode, reason = policy.verdict(call)
+        held["policy"] = {"verdict": verdict, "mode": mode, "reason": reason}
+    return held
 
 
 def _awaiting(state) -> list[dict]:
@@ -107,6 +120,7 @@ async def stream_investigation(
     tools: list[str] | None = None,
     approval: bool = False,
     decisions: dict[str, bool] | None = None,
+    by: str | None = None,
 ):
     """Answer like ``investigate``, yielding ``(event, data)`` pairs as the agent works.
 
@@ -116,6 +130,7 @@ async def stream_investigation(
 
     ``tools`` narrows the agent to those tool names. To resume a paused run, pass
     ``decisions`` (tool call id -> approved) instead of a question; a call left out is rejected.
+    ``by`` names who decided, for the audit log.
     """
     config = thread_config(thread_id)
     thread = config["configurable"]["thread_id"]
@@ -134,7 +149,8 @@ async def stream_investigation(
             raise _Refused("Approve or deny the pending tool calls first.")
         payload = (
             Command(resume={"decisions": [
-                {"type": "approve"} if decisions.get(c["id"]) else {"type": "reject", "message": _DENIED}
+                ({"type": "approve"} if decisions.get(c["id"]) else {"type": "reject", "message": _DENIED})
+                | ({"by": by} if by else {})
                 for c in waiting
             ]})
             if decisions is not None
@@ -189,9 +205,7 @@ async def stream_investigation(
                             }
         if paused:
             waiting = _awaiting(await agent.aget_state(config))
-            yield "approval_required", {
-                "tool_calls": [{"id": c["id"], "name": c["name"], "args": c["args"]} for c in waiting]
-            }
+            yield "approval_required", {"tool_calls": [_held(c) for c in waiting]}
         elif not wrote_text:
             yield "error", {"message": "The model returned an empty answer."}
     except _Refused as exc:

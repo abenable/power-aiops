@@ -7,7 +7,7 @@ services:
     network_mode: host
     volumes:
       - ./data:/app/data
-      # Mounted, not built in: lowering its mode takes effect without a rebuild.
+      # Mounted, not built in: a change of mode takes effect without a rebuild or restart.
       - ./policy.toml:/app/policy.toml:ro
       # `:ro` restricts the socket file, not the Engine API behind it. What the agent
       # may change is set by policy.toml and enforced in agent/policy.py, not by this flag.
@@ -23,7 +23,8 @@ services:
     network_mode: host
     volumes:
       - ./data:/app/data
-      - ./policy.toml:/app/policy.toml:ro
+      # Writable here only: the web app changes the mode through PUT /policy/mode.
+      - ./policy.toml:/app/policy.toml
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       # Loopback by default: host networking binds the port on every interface,
@@ -53,9 +54,38 @@ services:
       # Only what the web server needs from .env; the LLM and Discord secrets stay with the agent.
       API_KEY: ${API_KEY:-}
       API_PORT: ${API_PORT:-8000}
-      # Same loopback default as the API; the web app has no login of its own.
+      # The sign-in. Without the secret the web server refuses to start.
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-}
+      BETTER_AUTH_TRUSTED_ORIGINS: ${BETTER_AUTH_TRUSTED_ORIGINS:-}
+      # Loopback by default, like the API. Everything but the sign-in page needs a signed-in user.
       HOST: ${WEB_HOST:-127.0.0.1}
       PORT: ${WEB_PORT:-3000}
+    volumes:
+      # Users and sessions (auth.db).
+      - ./data/web:/app/data
     depends_on:
       api: {condition: service_healthy}
     restart: unless-stopped
+
+  # The power service (power/README.md): mains, battery and relays, on ctl only, so it
+  # starts only with the power profile: COMPOSE_PROFILES=power in ctl's .env, so the
+  # auto-deploy's `docker compose up -d --build` updates it too. Sim backend for now.
+  power:
+    container_name: power
+    image: power-aiops:latest
+    build: .
+    profiles: [power]
+    network_mode: host
+    # POWER_TOKEN lives in power.env, not .env: bot and api read .env, and the agent must
+    # not hold the token that switches the supply and relays.
+    env_file:
+      - {path: power.env, required: false}
+    volumes:
+      # Its own volume, not ./data: the injection log stays out of the agent's reach.
+      - power-data:/app/data
+    command: ["python", "-m", "power.service"]
+    restart: unless-stopped
+
+volumes:
+  power-data:

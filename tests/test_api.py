@@ -5,11 +5,13 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from agent import api
+from agent import api, policy
+from agent.tools import network
 from agent.watchlist.repository import add_watched_container, record_event
 
 CONTAINERS = [
-    {"Names": ["/lab-agent-bot"], "State": "running", "Status": "Up 2 hours", "Image": "agent-bot"},
+    {"Names": ["/lab-agent-bot"], "State": "running", "Status": "Up 2 hours", "Image": "agent-bot",
+     "Labels": {"power-aiops.criticality": "critical"}},
     {"Names": ["/loki"], "State": "exited", "Status": "Exited (1) 5m ago", "Image": "loki"},
 ]
 
@@ -22,6 +24,25 @@ def client(monkeypatch):
     monkeypatch.setattr(api.settings, "api_key", "")
     monkeypatch.setattr(api.settings, "docker_name_filter", "")
     return TestClient(api.app)
+
+
+def test_the_api_refuses_a_non_loopback_address_without_a_key(monkeypatch):
+    import uvicorn
+
+    from agent.__main__ import main
+
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port: started.append(host))
+    monkeypatch.setattr(api.settings, "api_key", "")
+    for host in ("0.0.0.0", "::", "192.168.88.10", "ctl"):
+        with pytest.raises(SystemExit) as refused:
+            main(["api", "--host", host])
+        assert "API_KEY" in str(refused.value.code)
+    for host in ("127.0.0.1", "::1", "localhost"):
+        main(["api", "--host", host])
+    monkeypatch.setattr(api.settings, "api_key", "k")
+    main(["api", "--host", "0.0.0.0"])
+    assert started == ["127.0.0.1", "::1", "localhost", "0.0.0.0"]
 
 
 def test_health_needs_no_key_and_states_read_only(client):
@@ -105,9 +126,10 @@ def test_api_key_gates_every_route_except_health(monkeypatch, client):
         ("post", "/investigate"), ("post", "/investigate/stream"), ("post", "/report"),
         ("post", "/watchlist"), ("delete", "/watchlist/loki"),
         ("get", "/threads"), ("get", "/threads/any"), ("get", "/tools"),
+        ("get", "/policy"), ("put", "/policy/mode"), ("get", "/audit"),
     ]
     for method, path in guarded:
-        kwargs = {"json": {}} if method == "post" else {}
+        kwargs = {"json": {}} if method in ("post", "put") else {}
         assert getattr(client, method)(path, **kwargs).status_code == 401, path
         wrong = getattr(client, method)(path, headers={"X-API-Key": "nope"}, **kwargs)
         assert wrong.status_code == 401, path
@@ -116,3 +138,67 @@ def test_api_key_gates_every_route_except_health(monkeypatch, client):
 def test_investigate_rejects_an_empty_question(client):
     assert client.post("/investigate", json={"question": ""}).status_code == 422
     assert client.post("/investigate", json={}).status_code == 422
+
+
+def test_containers_carry_their_criticality_label(client):
+    found = {c["name"]: c["criticality"] for c in client.get("/containers").json()["containers"]}
+    assert found == {"lab-agent-bot": "critical", "loki": None}
+    assert {c["name"]: c["criticality"] for c in client.get("/status").json()["containers"]} == found
+
+
+def test_policy_shows_the_rules_in_force_and_which_actions_can_be_undone(client):
+    policy.POLICY_PATH.write_text('mode = "confirm"\n[[rule]]\ntarget = "bot"\nmode = "observe"\n')
+    assert client.get("/policy").json() == {
+        "mode": "confirm",
+        "max_actions_per_incident": 3,
+        "rules": [{"action": "*", "target": "bot", "mode": "observe"}],
+        "ride_through_sec": 30,
+        "fallback": [],
+        "actions": policy.ACTIONS,
+    }
+
+
+def test_audit_is_newest_first_with_parsed_args_and_a_bounded_limit(client):
+    for i, event in enumerate(["asked", "approved", "started"]):
+        call = {"id": "c1", "name": "pause_container", "args": {"container": f"pi1/x{i}"}}
+        policy.record("t1", call, event, "recommend")
+    policy.record("t2", {"id": "c2", "name": "pause_container", "args": {"container": "y"}}, "refused")
+    entries = client.get("/audit?thread_id=t1").json()["entries"]
+    assert [e["event"] for e in entries] == ["started", "approved", "asked"]
+    assert entries[0]["args"] == {"container": "pi1/x2"} and entries[0]["thread_id"] == "t1"
+    assert [e["event"] for e in client.get("/audit?limit=2").json()["entries"]] == ["refused", "started"]
+    assert client.get("/audit?limit=0").status_code == 422
+    assert client.get("/audit?limit=1001").status_code == 422
+
+
+def test_tools_mark_whether_each_action_can_be_undone(client):
+    policy.POLICY_PATH.write_text('mode = "recommend"')
+    found = {t["name"]: t for t in client.get("/tools").json()["tools"]}
+    # Every action whose access level is configured (tools/network.py), with its flag.
+    offered = {n: t["reversible"] for n, t in found.items() if "reversible" in t}
+    assert offered == {n: r for n, r in policy.ACTIONS.items() if network.bound(n)}
+    assert "reversible" not in found["docker_status"]
+
+
+def test_the_mode_can_be_changed_at_once_and_the_change_is_logged(client):
+    policy.POLICY_PATH.write_text('mode = "observe"\n[[rule]]\ntarget = "bot"\nmode = "observe"\n')
+    tools = lambda: {t["name"] for t in client.get("/tools").json()["tools"]}
+    assert not tools() & set(policy.ACTIONS)
+
+    raised = client.put("/policy/mode", json={"mode": "recommend"})
+    assert raised.status_code == 200 and raised.json() == client.get("/policy").json()
+    assert raised.json()["mode"] == "recommend" and raised.json()["rules"][0]["mode"] == "observe"
+    assert {a for a in policy.ACTIONS if network.bound(a)} <= tools()
+    entry = client.get("/audit").json()["entries"][0]
+    assert (entry["event"], entry["detail"], entry["thread_id"]) == ("mode", "observe → recommend", "web")
+
+    assert client.put("/policy/mode", json={"mode": "observe"}).json()["mode"] == "observe"
+    assert not tools() & set(policy.ACTIONS)
+    assert client.put("/policy/mode", json={"mode": "yolo"}).status_code == 422
+
+
+def test_a_policy_file_that_does_not_parse_is_left_alone(client):
+    policy.POLICY_PATH.write_text('mode = "self-heal"\nmod = "x"')
+    refused = client.put("/policy/mode", json={"mode": "recommend"})
+    assert refused.status_code == 409 and "not changed" in refused.json()["detail"]
+    assert policy.POLICY_PATH.read_text() == 'mode = "self-heal"\nmod = "x"'

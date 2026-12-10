@@ -42,20 +42,23 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
 | `RANGE_MAX_HOURS` | `6` | Hard cap on the window of any range query. |
-| `POLICY_FILE` | `policy.toml` | The operating policy: which actions may run, on which containers, in which autonomy mode. Relative paths resolve against the repo root. Missing or invalid means observe, and no action runs. See [architecture.md](architecture.md#actions-and-the-operating-policy). |
+| `POLICY_FILE` | `policy.toml` | The operating policy: which actions may run, on which containers, in which autonomy mode, and the outage fallback (`[power]`). Relative paths resolve against the repo root. Missing or invalid means observe, and no action runs. See [architecture.md](architecture.md#actions-and-the-operating-policy). |
 
 ## Data sources
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `PROMETHEUS_URL` | blank | Blank leaves the four Prometheus tools out of the agent's tool set entirely. |
-| `LOKI_URL` | blank | Blank leaves the three Loki tools out. |
+| `LOKI_URL` | blank | Blank leaves the five Loki tools (`ssh_logins` and `privilege_events` among them) and the security rules out. |
 | `PROMETHEUS_TOKEN` | blank | Sent as `Authorization: Bearer` when set. |
 | `LOKI_TOKEN` | blank | Same, for Loki. |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Set `tcp://host:2375` for a remote daemon. Ignored when `NODES` is set. |
 | `NODES` | blank | One `name=target` pair per machine, space- or comma-separated, in the same form as the testbed's `hosts.env`. A target is a Docker URL (`unix://`, `tcp://`, `ssh://user@host`) or a bare host, reached as `ssh://NODE_SSH_USER@host`. Set, it turns on the node tools and node alerts, and container names become `node/container`. Blank: one Docker host, unqualified names. |
-| `NODE_SSH_USER` | blank | SSH user for bare-host targets in `NODES`. |
-| `NODE_SSH_KEY` | blank | Private key for those SSH connections. `known_hosts` is kept beside it, and new hosts are accepted on first contact. Blank uses ssh's own defaults (`~/.ssh`). |
+| `NODE_SSH_USER` | blank | SSH user for bare-host targets in `NODES`, and for the host reads (`node_inspect`, `node_journal`, `read_node_file`). Those reach a `unix://` node such as `ctl` at `127.0.0.1`, which works because the agent's containers use host networking. |
+| `NODE_SSH_KEY` | blank | Private key for those SSH connections. `known_hosts` is kept beside it, and new hosts are accepted on first contact. Blank uses ssh's own defaults (`~/.ssh`). Its fingerprint is read from it (or from the `.pub` beside it) so that `ssh_logins` counts the agent's own logins instead of listing them. |
+| `EXPECTED_CONTAINERS` | blank | Containers each node should run, for `unexpected_containers`: `node=name,name` groups separated by `;`, with `*` for every node and shell-style patterns allowed. For the testbed: `*=node-exporter,cadvisor,alloy;ctl=prometheus,loki,grafana,bot,api,web`. Without `NODES`, the local Docker host is checked against the `*` entry. Blank lists every container as not expected. |
+| `KNOWN_KEY_FINGERPRINTS` | blank | `SHA256:...` fingerprints of the operators' SSH keys (`ssh-keygen -lf key.pub`), any separator. A login by any other key, except the agent's, is flagged by `ssh_logins` and fires the `ssh_login_unknown_key` rule. |
+| `AGENT_SOURCE_ADDRESSES` | `127.0.0.1 192.168.88.10 192.168.88.20` | Where the agent's own SSH logins come from: `ctl` over loopback, cable and wifi. A login with the agent's key (`NODE_SSH_KEY`) from these addresses is counted, not listed; from any other address it is listed, flagged, and fires `ssh_login_unknown_key`, since someone else has a copy of the key. |
 
 ## Monitoring
 
@@ -63,9 +66,73 @@ through the environment; see [architecture.md](architecture.md#the-model).
 |---|---|---|
 | `DOCKER_MONITOR` | `false` | Poll containers and alert when one stops. |
 | `DOCKER_NAME_FILTER` | blank | Only track containers whose name contains this. Blank tracks every container. The watch list is added on top either way. |
-| `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. |
+| `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. `llm=https://llm.marconilab.org/health/liveliness` checks the model endpoint without a key. |
 | `MONITOR_INTERVAL_SECONDS` | `60` | Poll interval. Floored at 10s. |
-| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules evaluated each cycle. A rule fires when its query returns any series. Only the first `=` separates the name, so `up == 0` works. |
+| `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules, evaluated every 5 s in their own loop, apart from the poll above. A rule fires when its query returns any series. A rule opens at most one investigation every 10 minutes, however often it flaps. Only the first `=` separates the name, so `up == 0` works. A rule can't contain a comma. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
+
+Rules for the testbed's node health, one per line here but joined with commas in
+`.env`. A rule must not contain a comma itself, because the setting is split on
+them, so each uses a single label matcher and no `by (a, b)`:
+
+```
+node_disk_full=100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 90
+node_root_readonly=node_filesystem_readonly{mountpoint="/"} == 1
+node_clock_unsynced=node_timex_sync_status == 0
+node_oom_kill=increase(node_vmstat_oom_kill[1h]) > 0
+```
+
+`node_clock_unsynced` also fires for the minute or so after a Pi boots, before
+chrony has a source.
+
+## Network tools
+
+The router and tailnet tools are offered only at the access level the agent's credential grants; see [tool-plans/network.md](tool-plans/network.md#5-access-levels-to-the-router-and-the-tailnet) for what each level can do and how to create the credentials. An unknown level counts as `off`. `network_status` and `interface_status` need `PROMETHEUS_URL`; `path_check` needs `NODES`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ROUTER_ACCESS` | `off` | `read` adds `router_view`; `write` also adds `router_block_address` and `router_unblock_address`. Needs the three settings below. |
+| `ROUTER_HOST` | blank | The MikroTik's address (`192.168.88.1`). Also the `router` target of `path_check`. |
+| `ROUTER_USER` | blank | The agent's RouterOS user. |
+| `ROUTER_PASSWORD` | blank | Its password (ASCII only). Never logged or shown to the model. |
+| `PROTECTED_ADDRESSES` | blank | Addresses or networks (`192.168.88.96/28`), separated by commas or spaces, that `router_block_address` never blocks, besides the router, every node's cable and wifi address and the agent's own. An entry that does not parse turns the router write tools off and logs an error. |
+| `TAILNET_ACCESS` | `off` | `local` adds `tailnet_status` (needs `NODES`); `read` adds `tailnet_devices`; `write` also adds `tailnet_deauthorize_device` and `tailnet_authorize_device`. `read` and `write` need the OAuth client below. |
+| `TAILSCALE_TAILNET` | `-` | The tailnet's ID for the Tailscale API. `-` is the OAuth client's own tailnet. |
+| `TAILSCALE_CLIENT_ID` | blank | Tailscale OAuth client ID. |
+| `TAILSCALE_CLIENT_SECRET` | blank | Its secret. Never logged or shown to the model. |
+| `TAILNET_PROTECTED` | `ctl` | Device names, separated by commas or spaces, that the tailnet actions never touch, besides the host the agent runs on. Compared in lower case on the first label, so an FQDN works too. |
+
+## Power
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `POWER_URL` | blank | The power service ([power/README.md](../power/README.md)), e.g. `http://127.0.0.1:9300` on `ctl`. Set, it turns on `get_power_state` and `estimate_runtime`, the web's mains and battery panel, and the outage fallback in `policy.toml`'s `[power]` table. Blank leaves all three off. |
+
+The power service has its own settings (`POWER_HOST`, `POWER_PORT`, `POWER_TOKEN`,
+`POWER_DATA_DIR`, `POWER_CONFIG`), listed in its README. Keep `POWER_TOKEN` in `power.env`,
+not `.env`: `bot` and `api` read `.env`, and the agent must not hold the token that switches
+the supply and relays.
+
+Set `COMPOSE_PROFILES=power` in `ctl`'s `.env` so the auto-deploy's
+`docker compose up -d --build` also builds and restarts the power service.
+
+The power plan's alert rules, for a Prometheus that scrapes the power service (one line in
+`.env`, shown wrapped):
+
+```
+PROMETHEUS_ALERT_RULES=mains_off=power_mains_up == 0,
+  mains_off_sustained=max_over_time(power_mains_up[30s]) == 0,
+  brownout=power_supply_volts_min < 11.5 > 0,
+  battery_low=power_battery_soc_ratio < 0.4,
+  cut_soon=(power_shedding_next_start_timestamp_seconds - time()) < 1800 > 0,
+  case_hot=power_node_temp_celsius > 70
+```
+
+`case_hot` stays silent until the power board's DS18B20s are wired.
+
+The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while mains is off and the
+model can't be reached. It does only what the policy lets run without a person: listing a step
+doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. Its state is
+kept in `data/fallback.json`, beside the database.
 
 ## Scheduled digests and status
 
@@ -84,9 +151,24 @@ daily one, both at the same hour.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `API_HOST` | `0.0.0.0` | Interface `power-aiops api` binds. Compose overrides the default to `127.0.0.1`. |
+| `API_HOST` | `127.0.0.1` | Interface `power-aiops api` binds. Without `API_KEY` it refuses to start on anything but loopback. |
 | `API_PORT` | `8000` | Port `power-aiops api` binds. |
 | `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. |
+
+## The web app
+
+Compose passes these to `web` and nothing else from `.env` except `API_KEY` and
+`API_PORT`. See [web.md](web.md) for signing in and the two roles.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WEB_HOST` / `WEB_PORT` | `127.0.0.1` / `3000` | Where the web server listens. |
+| `BETTER_AUTH_SECRET` | unset | Signs the session cookies. Required: the production server refuses to start without it, or with one shorter than 32 characters. Make one with `openssl rand -base64 32`. Changing it signs everyone out. |
+| `BETTER_AUTH_URL` | unset | The address people usually open, for example `http://192.168.88.10:3000`. With an `http://` address the cookies work without HTTPS. Unset, each request's own address is used and accepted, which suits development. |
+| `BETTER_AUTH_TRUSTED_ORIGINS` | unset | Every other address the app is opened at, comma separated, for example `http://ctl:3000,http://100.69.79.54:3000`. With `BETTER_AUTH_URL` set, signing in from an address that is in neither fails with "Invalid origin". |
+
+Users and sessions are kept in `data/web/auth.db` (Compose mounts `./data/web`
+into the container as `/app/data`).
 
 ## Storage
 

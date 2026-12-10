@@ -2,6 +2,7 @@ import { Link, createFileRoute, notFound, stripSearchParams, useNavigate } from 
 import { DownloadIcon, MessagesSquareIcon } from 'lucide-react'
 import { z } from 'zod'
 import { MessageResponse } from '@/components/ai-elements/message'
+import { AuditTable } from '@/components/audit-table'
 import { PageHeader } from '@/components/page-header'
 import { Tool, ToolContent, ToolHeader, ToolInput, ToolOutput } from '@/components/ai-elements/tool'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -15,7 +16,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { formatDate } from '@/lib/format'
 import type { Turn } from '@/lib/transcript'
 import { formatMs, sourceOf, toolStats, turnsOf, wasDenied } from '@/lib/transcript'
-import { getThread } from '@/server/functions'
+import { getThread, listAudit } from '@/server/functions'
 
 const search = z.object({
   view: z.enum(['timeline', 'json']).default('timeline').catch('timeline'),
@@ -26,11 +27,14 @@ export const Route = createFileRoute('/transcripts/$threadId')({
   validateSearch: search,
   search: { middlewares: [stripSearchParams({ view: 'timeline' })] },
   loader: async ({ params }) => {
-    const thread = await getThread({ data: { threadId: params.threadId } })
+    const [thread, actions] = await Promise.all([
+      getThread({ data: { threadId: params.threadId } }),
+      listAudit({ data: { threadId: params.threadId } }).catch(() => []),
+    ])
     if (!thread) throw notFound()
-    return thread.messages
+    return { messages: thread.messages, actions }
   },
-  head: () => ({ meta: [{ title: 'power-aiops · Transcript' }] }),
+  head: () => ({ meta: [{ title: 'Power-Aware AIOps Agent · Transcript' }] }),
   component: Transcript,
 })
 
@@ -121,7 +125,7 @@ function TurnCard({ turn }: { turn: Turn }) {
 }
 
 function Transcript() {
-  const messages = Route.useLoaderData()
+  const { messages, actions } = Route.useLoaderData()
   const { threadId } = Route.useParams()
   const { view, turn } = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
@@ -203,6 +207,18 @@ function Transcript() {
                   ))}
                 </TableBody>
               </Table>
+            </CardContent>
+          </Card>
+        )}
+
+        {actions.length > 0 && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Actions</CardTitle>
+              <CardDescription>What the operating policy decided for each action in this conversation, newest first.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <AuditTable entries={actions} thread={false} />
             </CardContent>
           </Card>
         )}

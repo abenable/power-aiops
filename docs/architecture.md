@@ -111,15 +111,32 @@ read or delete a stored thread.
 
 ## Tools
 
-Ten read tools, plus two node tools on a multi-node cluster, grouped by backend, and four actions that run only as the policy allows (below). Each carries a description telling
+Thirteen read tools, plus five read-only node tools on a multi-node cluster, grouped by backend, and six actions that run only as the policy allows (below). Each carries a description telling
 the model when to reach for it and which discovery call to make first.
 
 | Backend | Tools |
 |---|---|
-| Docker | `list_services`, `docker_status`, `docker_logs` |
+| Docker | `list_services`, `docker_status`, `docker_logs`, `unexpected_containers` |
 | Prometheus | `list_metric_names`, `get_label_values`, `query_prometheus`, `query_prometheus_range` |
-| Loki | `get_loki_label_values`, `query_loki`, `query_loki_range` |
-| Nodes (only with `NODES` set) | `list_nodes`, `node_status` |
+| Loki | `get_loki_label_values`, `query_loki`, `query_loki_range`, `ssh_logins`, `privilege_events` |
+| Nodes (only with `NODES` set) | `list_nodes`, `node_status`, `node_inspect`, `node_journal`, `read_node_file` |
+
+**Security tools** (`agent/tools/security.py`). `ssh_logins` and
+`privilege_events` read sshd, sudo and the user and group tools from the nodes'
+journals in Loki and return parsed fields, never raw lines. `unexpected_containers`
+compares each node's containers with `EXPECTED_CONTAINERS`. See
+[tool-plans/security.md](tool-plans/security.md).
+
+**Scrubbing** (`agent/scrub.py`). One function replaces private keys, bearer
+tokens, `password=`/`token=`/`secret=` pairs, Discord, OpenAI-style and Google
+keys, JWTs, email addresses and the exact values of the agent's own secrets
+(every setting whose name ends in `token`, `key`, `password` or `secret`, except
+`NODE_SSH_KEY`, which holds a path), and hashes the text an SSH client chooses:
+the name in sshd's "invalid user" lines (`unknown#<6 hex>`) and a disconnect
+reason. A quoted value is redacted to its closing quote. It runs on
+every tool result before the model reads it, on the audit log's `args` and
+`detail` (except the detail of `approved`, `rejected` and `mode` events, which a
+person wrote), on answers and reports, and on transcripts served by `/threads`.
 
 **Nodes.** With `NODES` set, every machine has its own Docker endpoint and the
 Docker tools query all of them. Container names become `node/container`
@@ -133,6 +150,34 @@ node is down when Prometheus can't scrape its node-exporter, or, without
 Prometheus, when its Docker can't be reached. The monitor alerts on that
 separately from container alerts, since a node that goes down takes its
 containers out of the container poll with it.
+
+`list_nodes` also shows each node's root disk use, a read-only root, time since
+boot, clock sync, OOM kills in the last hour, failed units and whether a reboot
+is required, one PromQL query each (`QUERIES` in `agent/tools/nodes.py`). The
+clock offset is the node's `node_time_seconds` against Prometheus's scrape time
+on `ctl`, because `node_timex_offset_seconds` reads about 0 when chrony never
+synced. Failed units counts only the units node-exporter's systemd collector is
+told to watch (docker, containerd, chrony, power-metrics, unattended-upgrades).
+It and the reboot flag stay blank until that collector and a
+`node_reboot_required` textfile gauge are set up on the nodes.
+
+The other three node tools read the host under the containers.
+`node_inspect(node, check)` gives the Docker daemon (`docker`, from the Engine
+API `/info` and `/system/df`), systemd units, top processes, disks, clock sync,
+pending updates, or drift from what `bootstrap.sh` set up (`config`).
+`node_journal` reads the journal, including the previous boot; it is the
+fallback for when Loki or the node's Alloy is down, since journal lines are in
+Loki as `{node="pi1", job="journal"}`. `read_node_file` reads one file from a
+fixed list of config paths (unit files by name, since a unit's `Environment=`
+lines may hold secrets), 4000 characters at most. All three run fixed argv over
+SSH (`nodes.run_on_node`). A command that hangs past its timeout fails with the
+node's name, and in `node_inspect` it loses only its own part of the result.
+The tools take only an exact node name from `NODES` and check every argument in
+Python first: journal units against a unit-name pattern,
+`boot` 0 or -1, at most 200 lines, a syslog priority name, and file paths
+against the list both before the call and again after `realpath` on the node.
+The SSH login has a shell today, so the argv are the only limit until the
+forced-command wrapper in `docs/tool-plans/node.md` is installed.
 
 Discovery tools exist because the model otherwise invents metric and label
 names. `list_services` returns real container names; `list_metric_names` and
@@ -149,9 +194,9 @@ Range queries and log limits are clamped to `RANGE_MAX_HOURS` and
 
 ### Actions and the operating policy
 
-The agent has four actions in `tools/actions.py`: `restart_container`, which
-cannot be undone, and `pause_container`, `unpause_container` and
-`set_cpu_limit`, which can. `ACTIONS` records which is which, and a reversible
+The agent has six actions in `tools/actions.py`: `restart_container`,
+`stop_container` and `start_container` (it reruns the entrypoint), which cannot be undone,
+and `pause_container`, `unpause_container` and `set_cpu_limit`, which can. `ACTIONS` records which is which, and a reversible
 action's result says how to undo it. Actions take a container's exact name, as
 `list_services` gives it, because the policy matches its rules on that name.
 
@@ -173,7 +218,10 @@ agent database as `asked`, `approved`, `rejected`, `refused`, `started`, `done`
 or `failed`. Actions are never retried, because a retry could run one twice.
 
 At observe the acting tools are not offered and the system prompt is the
-read-only one. `docker.sock` is mounted `:ro` in Compose, but that only makes
+read-only one. The cached default agent is keyed on its tool set, so a change of
+mode reaches the bot's and the API's next run without a restart. The web app
+changes the mode through `PUT /policy/mode` (`set_mode`), which rewrites only the
+`mode` line, in place, and logs a `mode` event. `docker.sock` is mounted `:ro` in Compose, but that only makes
 the socket *file* read only. The Engine API behind it is writable and
 root-equivalent on the host, so the policy is the only limit on what the agent
 can change.

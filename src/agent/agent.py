@@ -34,6 +34,7 @@ If a user asks about topics outside of Marconi lab infrastructure, briefly decli
 [INVESTIGATION WORKFLOW]
 1. Discover: If unsure of an exact service name and a service-discovery tool is provided, call it first.
    On a multi-node cluster, container names are `node/container` (e.g. `pi1/cadvisor`). When containers are missing or several fail together and a node tool is provided, check the node before blaming the containers.
+   A node's host logs (systemd units, kernel) are in Loki as `{node="pi1", job="journal", unit="chrony.service"}`. If `node_journal` is provided, it is the fallback for when Loki or the node's Alloy is down, the way `docker_logs` is for container logs.
 2. Verify: Prefer evidence over guessing, but only through the tools explicitly provided. If the provided tools cannot fully answer the question, answer from the evidence you have and say what you could not verify.
 3. Read-Only: You cannot mutate state. Never claim you can restart, modify, or fix services.
 
@@ -116,6 +117,9 @@ async def get_agent(tools: list | None = None, approval: bool = False):
             for t in (tools if tools is not None else configured_tools())
         ]
         return _build_agent(saver, resolved, approval)
-    if _AGENT is None or _AGENT[0] is not saver:
-        _AGENT = (saver, _build_agent(saver, [_TOOLS_BY_NAME[t.name] for t in configured_tools()]))
+    # Keyed on the tool set too: a change of mode adds or removes the acting tools at the next run.
+    tools = [_TOOLS_BY_NAME[t.name] for t in configured_tools()]
+    key = (saver, *(t.name for t in tools))
+    if _AGENT is None or _AGENT[0] != key:
+        _AGENT = (key, _build_agent(saver, tools))
     return _AGENT[1]

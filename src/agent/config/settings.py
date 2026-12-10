@@ -92,7 +92,14 @@ class Settings(BaseSettings):
     node_ssh_user: str = ""
     node_ssh_key: str = ""
 
-    api_host: str = "0.0.0.0"
+    # Security tools (agent/tools/security.py). "node=name,name;..." with "*" for every node.
+    expected_containers: str = ""
+    # SHA256:... fingerprints of operators' SSH keys, besides the agent's own (NODE_SSH_KEY).
+    known_key_fingerprints: str = ""
+    # Where the agent's own SSH logins come from (ctl: loopback, cable, wifi). Its key from anywhere else is flagged.
+    agent_source_addresses: str = "127.0.0.1 192.168.88.10 192.168.88.20"
+
+    api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_key: str = Field(default="", validation_alias="API_KEY")
 
@@ -100,6 +107,25 @@ class Settings(BaseSettings):
 
     # The operating policy (agent/policy.py). Relative to the repo root; missing means observe-only.
     policy_file: str = "policy.toml"
+
+    # Network tools (agent/tools/network.py). An access level is the credential the agent
+    # holds, the hard limit: router off | read | write, tailnet off | local | read | write.
+    router_access: str = "off"
+    router_host: str = ""
+    router_user: str = ""
+    router_password: str = ""
+    # Addresses router_block_address never blocks, besides the router and the nodes.
+    protected_addresses: str = ""
+    tailnet_access: str = "off"
+    tailscale_tailnet: str = "-"
+    tailscale_client_id: str = ""
+    tailscale_client_secret: str = ""
+    # Device names tailnet_deauthorize_device never touches, besides the agent's own host.
+    tailnet_protected: str = "ctl"
+
+    # The power service (power/service.py). Blank leaves the power tools, the web's mains and
+    # battery panel and the outage fallback off.
+    power_url: str = ""
 
     @model_validator(mode="before")
     @classmethod

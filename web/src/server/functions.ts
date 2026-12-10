@@ -1,10 +1,31 @@
 import { createIsomorphicFn, createServerFn } from '@tanstack/react-start'
-import { getCookie } from '@tanstack/react-start/server'
+import { getCookie, getRequest, setResponseStatus } from '@tanstack/react-start/server'
+import { APIError } from 'better-auth/api'
 import { z } from 'zod'
 import type { AgentTool, Thread, TranscriptMessage } from '@/lib/transcript'
 import { sourceOf } from '@/lib/transcript'
 import type { AgentNode } from '@/components/node-table'
+import type { PowerState } from '@/components/power-card'
+import { MODES } from '@/lib/policy'
+import type { AgentEvent, AuditEntry, Policy } from '@/lib/policy'
+import { ROLES, can } from '@/lib/roles'
+import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
+import { auth, operator, signedInUser } from './auth.server'
+
+// The signed-in user if their role allows `permissions`; otherwise a 401 or 403 and the reason.
+async function allowed(permissions: Parameters<typeof can>[1]) {
+  const user = await signedInUser(getRequest().headers)
+  if (user && can(user.role, permissions)) return user
+  setResponseStatus(user ? 403 : 401)
+  throw new Error(user ? 'Only an admin can do that.' : 'Sign in first.')
+}
+
+// null on the sign-in page; the request middleware keeps everyone else out of the rest.
+export const getUser = createServerFn().handler(async () => {
+  const user = await signedInUser(getRequest().headers)
+  return user && { id: user.id, name: user.name, email: user.email, role: (user.role ?? 'operator') as Role }
+})
 
 export const listThreads = createServerFn()
   .validator(
@@ -66,7 +87,101 @@ export const listContainers = createServerFn().handler(
   async () => (await agentJson<{ containers: Array<{ name: string; state: string; status: string }> }>('/containers')).containers,
 )
 
+export type ClusterStatus = {
+  checked_at: string
+  nodes: Array<AgentNode>
+  nodes_down: Array<string>
+  containers: Array<{ name: string; node: string | null; state: string; status: string }>
+  containers_down: Array<string>
+  endpoints: Array<{ name: string; url: string; reachable: boolean }>
+  endpoints_down: Array<string>
+}
+
+export const getStatus = createServerFn().handler(async () => agentJson<ClusterStatus>('/status'))
+
+// Mains and battery from the power service, through the agent API.
+export const getPower = createServerFn().handler(async () => agentJson<PowerState>('/power'))
+
+export const getPolicy = createServerFn().handler(async () => agentJson<Policy>('/policy'))
+
+// Writes the mode into policy.toml; the agent uses it from its next step. Admins only.
+export const setPolicyMode = createServerFn({ method: 'POST' })
+  .validator(z.object({ mode: z.enum(MODES) }))
+  .handler(async ({ data }) => {
+    const user = await allowed({ policy: ['set-mode'] })
+    return agentJson<Policy>('/policy/mode', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+      headers: { 'X-Operator': operator(user) },
+    })
+  })
+
+// Newest first; one thread's entries when threadId is given.
+export const listAudit = createServerFn()
+  .validator(z.object({ threadId: z.string().min(1).max(100).optional(), limit: z.number().int().min(1).max(1000).default(500) }))
+  .handler(async ({ data }) => {
+    const query = new URLSearchParams({ limit: String(data.limit) })
+    if (data.threadId) query.set('thread_id', data.threadId)
+    return (await agentJson<{ entries: Array<AuditEntry> }>(`/audit?${query}`)).entries
+  })
+
+// Oldest first, as the API gives them.
+export const listEvents = createServerFn()
+  .validator(z.object({ hours: z.number().int().min(1).max(24 * 30).default(24) }))
+  .handler(async ({ data }) => (await agentJson<{ events: Array<AgentEvent> }>(`/events?hours=${data.hours}`)).events)
+
 // shadcn's sidebar remembers its state in this cookie; reading it here keeps a reload from reopening it.
 export const sidebarOpen = createIsomorphicFn()
   .server(() => getCookie('sidebar_state') !== 'false')
   .client(() => !document.cookie.includes('sidebar_state=false'))
+
+// --- Users: Better Auth's admin API, called as the signed-in admin. It checks the role again. ---
+
+async function asAdmin<T>(permission: 'list' | 'create' | 'set-role' | 'set-password' | 'delete', call: (headers: Headers) => Promise<T>) {
+  const user = await allowed({ user: [permission] })
+  try {
+    return { user, result: await call(getRequest().headers) }
+  } catch (error) {
+    if (!(error instanceof APIError)) throw error
+    setResponseStatus(error.statusCode)
+    throw new Error(error.message)
+  }
+}
+
+export type User = { id: string; name: string; email: string; role: Role; createdAt: string }
+
+export const listUsers = createServerFn().handler(async () => {
+  const { result } = await asAdmin('list', (headers) => auth.api.listUsers({ headers, query: { limit: 1000, sortBy: 'createdAt' } }))
+  return result.users.map((u): User => ({ id: u.id, name: u.name, email: u.email, role: (u.role ?? 'operator') as Role, createdAt: new Date(u.createdAt).toISOString() }))
+})
+
+const Password = z.string().min(8, 'Use at least 8 characters.').max(128)
+const UserId = z.string().min(1).max(100)
+
+export const createUser = createServerFn({ method: 'POST' })
+  .validator(z.object({ name: z.string().trim().min(1).max(100), email: z.email().max(200), password: Password, role: z.enum(ROLES) }))
+  .handler(async ({ data }) => {
+    await asAdmin('create', (headers) => auth.api.createUser({ headers, body: data }))
+  })
+
+export const setUserRole = createServerFn({ method: 'POST' })
+  .validator(z.object({ userId: UserId, role: z.enum(ROLES) }))
+  .handler(async ({ data }) => {
+    await asAdmin('set-role', (headers) => auth.api.setRole({ headers, body: data }))
+  })
+
+// Signs the person out everywhere, unless it is your own password.
+export const setUserPassword = createServerFn({ method: 'POST' })
+  .validator(z.object({ userId: UserId, newPassword: Password }))
+  .handler(async ({ data }) => {
+    const { user } = await asAdmin('set-password', (headers) => auth.api.setUserPassword({ headers, body: data }))
+    if (data.userId !== user.id) {
+      await auth.api.revokeUserSessions({ headers: getRequest().headers, body: { userId: data.userId } })
+    }
+  })
+
+export const removeUser = createServerFn({ method: 'POST' })
+  .validator(z.object({ userId: UserId }))
+  .handler(async ({ data }) => {
+    await asAdmin('delete', (headers) => auth.api.removeUser({ headers, body: data }))
+  })

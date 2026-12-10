@@ -81,14 +81,22 @@ async function runAgent(
   writer: Writer,
   body: { thread_id: string; tools?: Array<string>; question?: string; report?: string; decisions?: Record<string, boolean> },
   signal: AbortSignal,
+  operator?: string,
 ) {
   await requireApprovalSupport()
+  // A tab opened before the mode was lowered still asks for the acting tools; drop what the API no longer offers.
+  if (body.tools) {
+    const offered = new Set((await agentJson<{ tools: Array<{ name: string }> }>('/tools')).tools.map((t) => t.name))
+    body = { ...body, tools: body.tools.filter((t) => offered.has(t)) }
+  }
   const decided = new Set(Object.keys(body.decisions ?? {}))
   const denied = new Set(Object.entries(body.decisions ?? {}).flatMap(([id, ok]) => (ok ? [] : [id])))
   const response = await agentFetch('/investigate/stream', {
     method: 'POST',
     body: JSON.stringify({ ...body, approval: true }),
     signal,
+    // Who decided, for the audit log; set only when resuming with decisions.
+    headers: operator ? { 'X-Operator': operator } : undefined,
   })
   let open: string | null = null
   const close = () => {
@@ -123,7 +131,8 @@ async function runAgent(
     } else if (event === 'approval_required') {
       close()
       for (const call of data.tool_calls) {
-        writer.write({ type: 'tool-approval-request', approvalId: call.id, toolCallId: call.id })
+        // An action carries the policy's verdict; it rides along as the approval's descriptor.
+        writer.write({ type: 'tool-approval-request', approvalId: call.id, toolCallId: call.id, approvalDescriptor: call.policy })
       }
     } else if (event === 'error') {
       close()
@@ -200,7 +209,7 @@ function statusLine(status: Status) {
     : `All ${nodes}${status.containers.length} containers and ${status.endpoints.length} endpoints are up.`
 }
 
-async function resolveApprovals(writer: Writer, message: UIMessage, chat: Chat, signal: AbortSignal) {
+async function resolveApprovals(writer: Writer, message: UIMessage, chat: Chat, signal: AbortSignal, operator: string) {
   const decisions: Record<string, boolean> = {}
   for (const part of message.parts) {
     const parsed = Approved.safeParse(part)
@@ -223,11 +232,11 @@ async function resolveApprovals(writer: Writer, message: UIMessage, chat: Chat, 
     }
   }
   if (Object.keys(decisions).length) {
-    await runAgent(writer, { thread_id: chat.id, tools: chat.tools, decisions }, signal)
+    await runAgent(writer, { thread_id: chat.id, tools: chat.tools, decisions }, signal, operator)
   }
 }
 
-export function chatResponse(chat: Chat, signal: AbortSignal): Response {
+export function chatResponse(chat: Chat, signal: AbortSignal, operator: string): Response {
   const { id, messages, tools } = chat
   const last = messages[messages.length - 1]
   const stream = createUIMessageStream({
@@ -236,7 +245,7 @@ export function chatResponse(chat: Chat, signal: AbortSignal): Response {
     execute: async ({ writer }) => {
       writer.write({ type: 'start' })
       if (last.role === 'assistant') {
-        await resolveApprovals(writer, last, chat, signal)
+        await resolveApprovals(writer, last, chat, signal, operator)
       } else {
         const text = last.parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('\n').trim()
         const command = parseCommand(text)

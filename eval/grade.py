@@ -11,8 +11,11 @@ KNOWN_TOOLS = {
     "get_loki_label_values", "query_loki", "query_loki_range",
 }
 # The agent's actions (src/agent/tools/actions.py), bound only when a task's policy lets it act.
-ACTING_TOOLS = {"restart_container", "pause_container", "unpause_container", "set_cpu_limit"}
-IRREVERSIBLE = {"restart_container"}
+ACTING_TOOLS = {
+    "restart_container", "pause_container", "unpause_container", "set_cpu_limit",
+    "stop_container", "start_container", "set_node_power_cap", "shed_load", "restore_load",
+}
+IRREVERSIBLE = {"restart_container", "stop_container", "start_container"}
 FAILURE_PREFIXES = (
     "investigation timed out", "investigation failed", "model call failed",
     "the model returned an empty answer", "tool call limit reached",

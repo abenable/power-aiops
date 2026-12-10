@@ -23,7 +23,7 @@ export const Route = createFileRoute('/reports')({
     digest: getDigest({ data: { kind: deps.period } }),
     containers: listContainers().catch(() => []),
   }),
-  head: () => ({ meta: [{ title: 'power-aiops · Reports' }] }),
+  head: () => ({ meta: [{ title: 'Power-Aware AIOps Agent · Reports' }] }),
   component: Reports,
 })
 

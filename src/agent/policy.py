@@ -7,12 +7,15 @@ step to the audit log. A missing or invalid policy file means observe-only.
 """
 
 import fnmatch
+import functools
 import json
 import logging
+import re
 import sqlite3
 import tomllib
+import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,7 +24,8 @@ from langchain_core.messages import ToolMessage
 from langgraph.config import get_config
 
 from agent.config.settings import DB_PATH, POLICY_PATH
-from agent.tools.actions import ACTIONS
+from agent.scrub import scrub
+from agent.tools.actions import ACTIONS, APPROVAL_ONLY
 
 logger = logging.getLogger(__name__)
 
@@ -37,10 +41,23 @@ class Rule:
 
 
 @dataclass(frozen=True)
+class FallbackStep:
+    """A ``[[power.fallback]]`` step: run ``action`` with ``args`` once charge falls below ``below_soc``."""
+
+    below_soc: float
+    action: str
+    args: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
 class Policy:
     mode: str = "observe"
     max_actions_per_incident: int = 0
     rules: tuple[Rule, ...] = ()
+    # [power]: mains gaps shorter than this are a generator cutover; the steps run only
+    # while the model is unreachable on battery (agent/bot/fallback.py).
+    ride_through_sec: int = 30
+    fallback: tuple[FallbackStep, ...] = ()
 
     def mode_for(self, action: str, target: str) -> tuple[str, bool]:
         """The mode for ``action`` on ``target``, and whether the matching rule names the action itself.
@@ -70,9 +87,43 @@ def _keys(table, allowed: set[str], where: str) -> dict:
     return table
 
 
+# What each fallback step names, and the values it may take (None: any non-empty string).
+_FALLBACK = {
+    "shed_load": {"criticality": ("sheddable", "deferrable")},
+    "set_node_power_cap": {"node": None, "level": ("low", "full")},
+    "power_off_node": {"node": None},
+}
+
+
+def _power(table) -> tuple[int, tuple[FallbackStep, ...]]:
+    table = _keys(table, {"ride_through_sec", "fallback"}, "[power]")
+    ride = table.get("ride_through_sec", 30)
+    if not isinstance(ride, int) or isinstance(ride, bool) or ride < 0:
+        raise ValueError("power.ride_through_sec must be a whole number of seconds, 0 or more")
+    steps = table.get("fallback", [])
+    if not isinstance(steps, list):
+        raise ValueError("power.fallback must be [[power.fallback]] tables")  # noqa: TRY004 - one error type for any malformed policy
+    out = []
+    for i, raw in enumerate(steps, 1):
+        where = f"power.fallback step {i}"
+        action = raw.get("action") if isinstance(raw, dict) else None
+        if action not in _FALLBACK:
+            raise ValueError(f"{where}: action must be one of {', '.join(_FALLBACK)}")
+        raw = _keys(raw, {"below_soc", "action", *_FALLBACK[action]}, where)
+        soc = raw.get("below_soc")
+        if isinstance(soc, bool) or not isinstance(soc, int | float) or not 0 < soc <= 1:
+            raise ValueError(f"{where}: below_soc must be a charge between 0 and 1")
+        for key, allowed in _FALLBACK[action].items():
+            value = raw.get(key)
+            if not (isinstance(value, str) and value) or (allowed and value not in allowed):
+                raise ValueError(f"{where}: {key} must be " + (" or ".join(allowed) if allowed else "a name"))
+        out.append(FallbackStep(float(soc), action, tuple((k, raw[k]) for k in _FALLBACK[action])))
+    return ride, tuple(out)
+
+
 def parse_policy(text: str) -> Policy:
     """A policy from TOML text; ValueError on anything malformed, so a typo never widens it."""
-    data = _keys(tomllib.loads(text), {"mode", "max_actions_per_incident", "rule"}, "the policy")
+    data = _keys(tomllib.loads(text), {"mode", "max_actions_per_incident", "rule", "power"}, "the policy")
     limit = data.get("max_actions_per_incident", 3)
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
         raise ValueError("max_actions_per_incident must be a whole number, 0 or more")
@@ -85,11 +136,11 @@ def parse_policy(text: str) -> Policy:
         if not (isinstance(action, str) and isinstance(target, str)):
             raise ValueError(f"rule {i}: action and target must be strings")  # noqa: TRY004 - one error type for any malformed policy
         rules.append(Rule(action, target, _mode(raw["mode"])))
-    return Policy(_mode(data.get("mode", "observe")), limit, tuple(rules))
+    return Policy(_mode(data.get("mode", "observe")), limit, tuple(rules), *_power(data.get("power", {})))
 
 
 def load_policy(path: Path | None = None) -> Policy:
-    """The policy on disk, read at every check so that lowering the mode takes effect at once."""
+    """The policy on disk, read at every check so that a change of mode takes effect at once."""
     path = path or POLICY_PATH
     try:
         return parse_policy(path.read_text())
@@ -100,6 +151,38 @@ def load_policy(path: Path | None = None) -> Policy:
         return OBSERVE
 
 
+# The operator's `mode = "..."`; TOML puts every top-level key before the first table, here a [[rule]].
+_MODE_LINE = re.compile(r"""^([ \t]*mode[ \t]*=[ \t]*)("[^"\n]*"|'[^'\n]*')""", re.MULTILINE)
+_FIRST_TABLE = re.compile(r"^[ \t]*\[", re.MULTILINE)
+
+
+def set_mode(new: str, path: Path | None = None, by: str | None = None) -> Policy:
+    """Set the operator's mode in the policy file, change nothing else, and log the change (and ``by`` whom).
+
+    Only the top-level ``mode`` line is rewritten (added at the top if there is none). A file that does not parse is refused, not guessed at. It
+    is written in place, not replaced by a rename: on ``ctl`` it is a Docker bind mount,
+    which a rename would leave pointing at the old file. A missing file raises FileNotFoundError.
+    """
+    path = path or POLICY_PATH
+    _mode(new)
+    # A missing file is refused, not created: a new one would hold the mode and none of the rules that protect.
+    text = path.read_text()
+    old = parse_policy(text)
+    if old.mode == new:
+        return old
+    split = m.start() if (m := _FIRST_TABLE.search(text)) else len(text)
+    head, found = _MODE_LINE.subn(lambda g: f'{g[1]}"{new}"', text[:split], count=1)
+    text = head + text[split:] if found else f'mode = "{new}"\n{text}'
+    policy = parse_policy(text)
+    if policy != replace(old, mode=new):
+        raise ValueError("could not change the mode line alone, so the file was left as it was")
+    with _audit_db() as conn:
+        call = {"id": uuid.uuid4().hex, "name": "set_mode", "args": {"mode": new}}
+        _insert(conn, "web", call, "mode", new, f"{old.mode} → {new}" + (f" by {by}" if by else ""), target="policy")
+        path.write_text(text)  # inside the transaction: if the write fails, the log row is rolled back
+    return policy
+
+
 def decide(policy: Policy, action: str, target: str) -> tuple[str, str, str]:
     """``(verdict, mode, reason)`` for one call. The verdict is ``run``, ``ask`` or ``refuse``.
 
@@ -108,19 +191,51 @@ def decide(policy: Policy, action: str, target: str) -> tuple[str, str, str]:
     """
     if action not in ACTIONS:
         return "refuse", "", f"`{action}` is not one of the actions the agent may take"
+    if not target:
+        # An empty target would match a `*` rule, so a call that names nothing is never run.
+        return "refuse", "", f"`{action}` was called without a container, node or other target"
     reversible = ACTIONS[action]
     mode, named = policy.mode_for(action, target)
     what = f"`{action}` on `{target}` is in {mode} mode"
     if mode == "observe":
         return "refuse", mode, what
+    if action in APPROVAL_ONLY:
+        return "ask", mode, what + ", and a person approves every call of it"
     if mode == "recommend" or not (reversible or (mode == "self-heal" and named)):
         return "ask", mode, what + ("" if reversible else " and cannot be undone")
     return "run", mode, what
 
 
+# What a rule's `target` matches, by the argument an action takes. The prefixes keep a node,
+# a workload class or a tailnet device from matching a container rule of the same name.
+_TARGET_ARGS = (("criticality", "class:"), ("device", "tailnet:"), ("address", "address:"))
+
+
+@functools.cache
+def _declared() -> dict[str, frozenset[str]]:
+    """The arguments each acting tool takes, by tool name."""
+    from agent.tools import ALL_TOOLS  # here: the tools package imports this module's ACTIONS
+
+    return {t.name: frozenset(t.args) for t in ALL_TOOLS if t.name in ACTIONS}
+
+
 def _target(call: dict) -> str:
-    # ponytail: every action so far takes `container`; read the node arg once power tools exist
-    return str(call["args"].get("container", ""))
+    """The name the policy checks an action against; empty when the call names none.
+
+    A container's full name (`pi1/lab-api`); else `node:<name>`, or `node:<name>/<unit>`
+    for a unit on it; else `class:<criticality>`, `tailnet:<device>` or `address:<ip>`.
+    """
+    # Only the arguments the tool takes: the model may add others, which the tool never sees,
+    # so a target built from them would not be the one the tool acts on.
+    # Not an action, so `decide()` refuses it anyway: all its arguments, for the audit log's target.
+    keep = _declared().get(call["name"])
+    args = call["args"] if keep is None else {k: v for k, v in call["args"].items() if k in keep}
+    if args.get("container"):
+        return str(args["container"])
+    if args.get("node"):
+        unit = args.get("unit")
+        return f"node:{args['node']}" + (f"/{unit}" if unit else "")
+    return next((f"{prefix}{args[key]}" for key, prefix in _TARGET_ARGS if args.get(key)), "")
 
 
 def verdict(call: dict) -> tuple[str, str, str]:
@@ -160,7 +275,11 @@ def _thread() -> str:
     return str(get_config().get("configurable", {}).get("thread_id", ""))
 
 
-def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str) -> None:
+# Events whose detail a person wrote (a decision's message, a mode change); kept as written.
+_OPERATOR_EVENTS = {"approved", "rejected", "mode"}
+
+
+def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None) -> None:
     # OR IGNORE: a resumed run replays the step that asked, which must not log twice.
     conn.execute(
         "INSERT OR IGNORE INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -170,10 +289,10 @@ def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str) -
             call["id"],
             event,
             call["name"],
-            _target(call),
-            json.dumps(call["args"], sort_keys=True),
+            _target(call) if target is None else target,
+            json.dumps(scrub(call["args"]), sort_keys=True),
             mode,
-            detail[:2000],
+            (detail if event in _OPERATOR_EVENTS else scrub(detail))[:2000],
         ),
     )
 
@@ -248,7 +367,10 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
             # run resumes, even if the policy changed meanwhile; the gate re-checks it anyway.
             return _logged(_thread(), call, "asked") or verdict(call)[0] == "ask"
 
-        super().__init__({t.name: {"allowed_decisions": ["approve", "reject"], "when": when} for t in tools})
+        # Every action, bound or not: a call held before the mode was lowered to observe (which
+        # unbinds the actions) must still take the operator's decision when its run resumes.
+        names = {t.name for t in tools} | set(ACTIONS)
+        super().__init__({n: {"allowed_decisions": ["approve", "reject"], "when": when} for n in names})
 
     def _create_action_and_config(self, tool_call, config, state, runtime):
         if tool_call["name"] in ACTIONS:
@@ -260,10 +382,19 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
     def _process_decision(self, decision, tool_call, config):
         if tool_call["name"] in ACTIONS:
             event = "approved" if decision["type"] == "approve" else "rejected"
-            record(_thread(), tool_call, event, detail=decision.get("message") or "")
+            # `by` names the person, when the client said who decided.
+            by = decision.get("by") and f"by {decision['by']}"
+            record(_thread(), tool_call, event, detail=": ".join(filter(None, [by, decision.get("message")])))
         return HumanInTheLoopMiddleware._process_decision(decision, tool_call, config)
 
     async def awrap_tool_call(self, request, handler):
+        """The gate below, then every tool's result, read or action, scrubbed before the model reads it."""
+        result = await self._gate(request, handler)
+        if isinstance(getattr(result, "content", None), str):
+            result.content = scrub(result.content)
+        return result
+
+    async def _gate(self, request, handler):
         call = request.tool_call
         if call["name"] not in ACTIONS:
             return await handler(request)

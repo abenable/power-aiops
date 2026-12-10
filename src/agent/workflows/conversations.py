@@ -4,6 +4,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent.agent import get_agent
 from agent.memory import checkpointer, thread_config
+from agent.scrub import scrub
 from agent.workflows.investigate import _awaiting, _text
 
 
@@ -18,7 +19,7 @@ def _is_summary(message) -> bool:
 def _title(messages: list) -> str:
     for message in messages:
         if isinstance(message, HumanMessage) and not _is_summary(message):
-            return _text(message.content)[:200]
+            return scrub(_text(message.content))[:200]
     return ""
 
 
@@ -85,7 +86,8 @@ async def read_thread(thread_id: str) -> list[dict] | None:
         for message in _messages(item):
             if message.id and message.id not in first_seen:
                 first_seen[message.id] = (message, item.checkpoint["ts"])
-    return [_record(message, at) for message, at in first_seen.values()]
+    # Scrubbed here too: messages stored before scrubbing existed, and what people typed.
+    return [scrub(_record(message, at)) for message, at in first_seen.values()]
 
 
 async def awaiting_approval(thread_id: str) -> list[str]:

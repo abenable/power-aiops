@@ -1,5 +1,13 @@
 import { Link } from '@tanstack/react-router'
-import { ChevronRightIcon, ClipboardListIcon, HistoryIcon, MessageSquarePlusIcon, ServerIcon } from 'lucide-react'
+import {
+  ChevronRightIcon,
+  ClipboardListIcon,
+  HistoryIcon,
+  LayoutDashboardIcon,
+  MessageSquarePlusIcon,
+  ServerIcon,
+  ShieldCheckIcon,
+} from 'lucide-react'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import {
   SidebarGroup,
@@ -26,8 +34,16 @@ export function NavMain() {
       <SidebarGroupLabel>Agent</SidebarGroupLabel>
       <SidebarMenu>
         <SidebarMenuItem>
+          <SidebarMenuButton asChild tooltip="Overview">
+            <Link to="/" activeOptions={{ exact: true }} activeProps={{ 'data-active': true }}>
+              <LayoutDashboardIcon />
+              <span>Overview</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+        <SidebarMenuItem>
           <SidebarMenuButton asChild tooltip="New conversation">
-            <Link to="/">
+            <Link to="/chat">
               <MessageSquarePlusIcon />
               <span>New conversation</span>
             </Link>
@@ -67,6 +83,14 @@ export function NavMain() {
             <Link to="/nodes" activeProps={{ 'data-active': true }}>
               <ServerIcon />
               <span>Nodes</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+        <SidebarMenuItem>
+          <SidebarMenuButton asChild tooltip="Actions">
+            <Link to="/actions" activeProps={{ 'data-active': true }}>
+              <ShieldCheckIcon />
+              <span>Actions</span>
             </Link>
           </SidebarMenuButton>
         </SidebarMenuItem>

@@ -10,8 +10,8 @@
 #              if a rule below names that action (not a pattern)
 #
 # `mode` is the operator's setting. It applies to any action no rule covers, and no
-# rule can go above it. Lowering it takes effect at the next action. Raising it from
-# observe needs a restart, because the acting tools are given to the agent at start-up.
+# rule can go above it. A change takes effect at the agent's next step, with no restart.
+# The web app's Actions page can also change it; it rewrites only this line.
 mode = "observe"
 
 # The most actions the agent may start in one incident (one conversation thread).
@@ -19,10 +19,17 @@ max_actions_per_incident = 3
 
 # Rules are checked in order; the first match wins. `action` and `target` are shell
 # patterns and default to "*". A target is a container's full name as list_services
-# gives it: `node/container` on a multi-node cluster.
+# gives it (`node/container` on a multi-node cluster); for an action on a whole node,
+# `node:<name>` (a unit on it is `node:<name>/<unit>`); for a class of workloads,
+# `class:<criticality>`; for a tailnet device, `tailnet:<name>`; for an address,
+# `address:<ip>`. A call that names no target is always refused.
 #
-# Actions: restart_container (irreversible), pause_container, unpause_container and
-# set_cpu_limit (reversible).
+# Actions: restart_container, stop_container and start_container (irreversible);
+# pause_container, unpause_container and set_cpu_limit (reversible); set_node_power_cap
+# (target node:<name>), shed_load and restore_load (target class:<criticality>), all reversible.
+# Network actions, offered only at their access level, always ask a person whatever the
+# rules say: router_block_address and router_unblock_address (target `address:<ip>`),
+# tailnet_deauthorize_device and tailnet_authorize_device (target `tailnet:<device>`).
 
 # Never act on the agent itself (its containers bot, api and web, bare on one node and
 # node/name on a cluster) or on the monitoring it depends on.
@@ -50,6 +57,15 @@ mode = "observe"
 target = "*/web"
 mode = "observe"
 
+# The power service on ctl, which reports mains and the battery.
+[[rule]]
+target = "power"
+mode = "observe"
+
+[[rule]]
+target = "*/power"
+mode = "observe"
+
 [[rule]]
 target = "*prometheus"
 mode = "observe"
@@ -62,6 +78,38 @@ mode = "observe"
 target = "*grafana"
 mode = "observe"
 
+# Each node's metrics and log shippers: stopping one would blind the agent to that node.
+[[rule]]
+target = "*node-exporter"
+mode = "observe"
+
+[[rule]]
+target = "*cadvisor"
+mode = "observe"
+
+[[rule]]
+target = "*alloy"
+mode = "observe"
+
+[[rule]]
+target = "*blackbox"
+mode = "observe"
+
+# ctl's host runs the agent, Prometheus and Loki: no action on the node itself.
+[[rule]]
+target = "node:ctl"
+mode = "observe"
+
+[[rule]]
+target = "node:ctl/*"
+mode = "observe"
+
+# Deferrable work holds jobs in progress: a person approves shedding it.
+[[rule]]
+action = "shed_load"
+target = "class:deferrable"
+mode = "recommend"
+
 # Example: with mode = "self-heal" above, let the agent restart the lab's services on
 # its own, and only recommend anything else.
 # [[rule]]
@@ -71,3 +119,32 @@ mode = "observe"
 #
 # [[rule]]
 # mode = "recommend"
+
+# Power (agent/bot/fallback.py). While mains has been off for longer than ride_through_sec
+# and the model has failed two checks in a row, the bot runs these steps in order as the
+# battery's charge falls below each below_soc, each once per outage, and logs them to the
+# audit log under thread "fallback". Once mains has been back for ride_through_sec, it
+# undoes them in reverse, retrying any undo that fails until it works.
+# The fallback does only what the policy lets run without a person: listing a step doesn't
+# override observe, recommend or a protecting rule, and nothing runs on ctl. shed_load also
+# skips any container the rules above would not let it pause. Steps: shed_load (criticality),
+# set_node_power_cap (node, level), power_off_node (node; skipped until the relays are wired).
+[power]
+ride_through_sec = 30      # mains gaps shorter than this are a generator cutover
+
+[[power.fallback]]
+below_soc = 0.5
+action = "shed_load"
+criticality = "sheddable"
+
+# Skipped while the rule above keeps shedding deferrable work in recommend.
+[[power.fallback]]
+below_soc = 0.3
+action = "shed_load"
+criticality = "deferrable"
+
+# Unattended power-off is an open question (power plan, question 8).
+# [[power.fallback]]
+# below_soc = 0.15
+# action = "power_off_node"
+# node = "jetson"          # shed order from the Falstad model: jetson, pi2, pi1

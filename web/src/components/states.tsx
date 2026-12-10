@@ -42,7 +42,7 @@ export function NotFoundState() {
       </EmptyHeader>
       <EmptyContent>
         <Button asChild>
-          <Link to="/">Start a conversation</Link>
+          <Link to="/chat">Start a conversation</Link>
         </Button>
       </EmptyContent>
     </Empty>
