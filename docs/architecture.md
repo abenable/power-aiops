@@ -111,7 +111,7 @@ read or delete a stored thread.
 
 ## Tools
 
-Ten read tools, plus two node tools on a multi-node cluster, grouped by backend, and six actions that run only as the policy allows (below). Each carries a description telling
+Ten read tools, plus five read-only node tools on a multi-node cluster, grouped by backend, and six actions that run only as the policy allows (below). Each carries a description telling
 the model when to reach for it and which discovery call to make first.
 
 | Backend | Tools |
@@ -119,7 +119,7 @@ the model when to reach for it and which discovery call to make first.
 | Docker | `list_services`, `docker_status`, `docker_logs` |
 | Prometheus | `list_metric_names`, `get_label_values`, `query_prometheus`, `query_prometheus_range` |
 | Loki | `get_loki_label_values`, `query_loki`, `query_loki_range` |
-| Nodes (only with `NODES` set) | `list_nodes`, `node_status` |
+| Nodes (only with `NODES` set) | `list_nodes`, `node_status`, `node_inspect`, `node_journal`, `read_node_file` |
 
 **Nodes.** With `NODES` set, every machine has its own Docker endpoint and the
 Docker tools query all of them. Container names become `node/container`
@@ -133,6 +133,27 @@ node is down when Prometheus can't scrape its node-exporter, or, without
 Prometheus, when its Docker can't be reached. The monitor alerts on that
 separately from container alerts, since a node that goes down takes its
 containers out of the container poll with it.
+
+`list_nodes` also shows each node's root disk use, a read-only root, time since
+boot, clock sync and offset, OOM kills in the last hour, failed units and
+whether a reboot is required, one PromQL query each (`QUERIES` in
+`agent/tools/nodes.py`). The last two stay blank until node-exporter's systemd
+collector and a `node_reboot_required` textfile gauge are set up on the nodes.
+
+The other three node tools read the host under the containers.
+`node_inspect(node, check)` gives the Docker daemon (`docker`, from the Engine
+API `/info` and `/system/df`), systemd units, top processes, disks, clock sync,
+pending updates, or drift from what `bootstrap.sh` set up (`config`).
+`node_journal` reads the journal, including the previous boot; it is the
+fallback for when Loki or the node's Alloy is down, since journal lines are in
+Loki as `{node="pi1", job="journal"}`. `read_node_file` reads one file from a
+fixed list of config paths, 16 KB at most. All three run fixed argv over SSH
+(`nodes.run_on_node`), take only an exact node name from `NODES`, and check
+every argument in Python first: journal units against a unit-name pattern,
+`boot` 0 or -1, at most 200 lines, a syslog priority name, and file paths
+against the list both before the call and again after `realpath` on the node.
+The SSH login has a shell today, so the argv are the only limit until the
+forced-command wrapper in `docs/tool-plans/node.md` is installed.
 
 Discovery tools exist because the model otherwise invents metric and label
 names. `list_services` returns real container names; `list_metric_names` and

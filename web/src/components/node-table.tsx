@@ -15,6 +15,9 @@ export type AgentNode = {
   undervoltage?: number | null
   throttled?: number | null
   power_mw?: number | null
+  disk_percent?: number | null
+  root_readonly?: number | null
+  clock_synced?: number | null
 }
 
 const reading = (value: number | null | undefined, unit: string) => (value == null ? '–' : `${value}${unit}`)
@@ -40,6 +43,7 @@ export function NodeTable({ nodes }: { nodes: Array<AgentNode> }) {
           <TableHead scope="col">Containers</TableHead>
           <TableHead scope="col" className="text-right">CPU</TableHead>
           <TableHead scope="col" className="text-right">Memory</TableHead>
+          <TableHead scope="col" className="text-right">Disk</TableHead>
           <TableHead scope="col" className="text-right">Temp</TableHead>
           <TableHead scope="col" className="text-right">Power</TableHead>
         </TableRow>
@@ -53,11 +57,14 @@ export function NodeTable({ nodes }: { nodes: Array<AgentNode> }) {
                 <Badge variant={n.down ? 'destructive' : 'secondary'}>{n.down ? 'Down' : 'Up'}</Badge>
                 {n.undervoltage ? <Badge variant="destructive">Undervoltage</Badge> : null}
                 {n.throttled ? <Badge variant="destructive">Throttled</Badge> : null}
+                {n.root_readonly ? <Badge variant="destructive">Read-only disk</Badge> : null}
+                {n.clock_synced === 0 ? <Badge variant="destructive">Clock not synced</Badge> : null}
               </span>
             </TableCell>
             <TableCell>{containersCell(n)}</TableCell>
             <TableCell className="text-right tabular-nums">{reading(n.cpu_percent, '%')}</TableCell>
             <TableCell className="text-right tabular-nums">{reading(n.memory_percent, '%')}</TableCell>
+            <TableCell className="text-right tabular-nums">{reading(n.disk_percent, '%')}</TableCell>
             <TableCell className="text-right tabular-nums">{reading(n.temperature_c, ' °C')}</TableCell>
             <TableCell className="text-right tabular-nums">{reading(n.power_mw, ' mW')}</TableCell>
           </TableRow>

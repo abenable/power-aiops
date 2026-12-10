@@ -4,7 +4,7 @@ from agent.config.settings import settings
 from agent.tools.actions import ACTION_TOOLS
 from agent.tools.docker import docker_logs, docker_status, list_services
 from agent.tools.loki import get_loki_label_values, query_loki, query_loki_range
-from agent.tools.nodes import list_nodes, node_status
+from agent.tools.nodes import list_nodes, node_inspect, node_journal, node_status, read_node_file
 from agent.tools.prometheus import (
     get_label_values,
     list_metric_names,
@@ -15,7 +15,7 @@ from agent.tools.prometheus import (
 DOCKER_TOOLS = [list_services, docker_status, docker_logs]
 PROMETHEUS_TOOLS = [query_prometheus, list_metric_names, get_label_values, query_prometheus_range]
 LOKI_TOOLS = [get_loki_label_values, query_loki, query_loki_range]
-NODE_TOOLS = [list_nodes, node_status]
+NODE_TOOLS = [list_nodes, node_status, node_inspect, node_journal, read_node_file]
 
 ALL_TOOLS = [*DOCKER_TOOLS, *NODE_TOOLS, *PROMETHEUS_TOOLS, *LOKI_TOOLS, *ACTION_TOOLS]
 

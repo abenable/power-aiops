@@ -1,6 +1,6 @@
 # Node operations tools: plan
 
-Status: plan only (10 Dec 2026). Scope: the host under the containers on `ctl`, `pi1` to `pi3` and `jetson`: systemd units and the journal, disk and memory pressure, processes, the Docker daemon, reboots, time sync, package updates, and drift from what `bootstrap.sh` set up. Power, thermal and CPU frequency belong to the power plan; links, routes, DNS and Tailscale to the network plan (`network.md`); logins, users, keys and firewalls to the security plan.
+Status (10 Dec 2026): the read tools are built (section 5, phases 1 and 2 on the agent side); the acting tools are not. Scope: the host under the containers on `ctl`, `pi1` to `pi3` and `jetson`: systemd units and the journal, disk and memory pressure, processes, the Docker daemon, reboots, time sync, package updates, and drift from what `bootstrap.sh` set up. Power, thermal and CPU frequency belong to the power plan; links, routes, DNS and Tailscale to the network plan (`network.md`); logins, users, keys and firewalls to the security plan.
 
 ## 1. What an operator does on a node here
 
@@ -95,9 +95,9 @@ Keeping its own access and Able's:
 
 ## 5. Phases
 
-1. Now, with nothing changed on the nodes: the new `QUERIES` columns, `node_inspect(node, "docker")`, alert rules, and the prompt note on journal logs in Loki.
-2. Wrapper, agent key, node-exporter flags and manifest, rolled out by re-running `bootstrap.sh`: the SSH read checks, `node_journal`, `read_node_file`. These are read-only, so the policy is not touched.
-3. `_target()` change, sudoers, a spare node: `restart_unit`, `vacuum_journal`, `prune_images`, `exclude_node`/`include_node`.
+1. Built (10 Dec): the new `QUERIES` columns, shown in `list_nodes` and in the web's node table (a Disk column, and badges for a read-only disk and an unsynced clock); `node_inspect(node, "docker")`; the alert rules, as examples in `docs/configuration.md`; and the prompt note on journal logs in Loki. `failed_units` and `reboot_required` stay blank until the node-exporter flags and the textfile gauge are in `bootstrap.sh`.
+2. Agent side built (10 Dec), ahead of the wrapper: the SSH read checks (`units`, `processes`, `disk`, `time`, `updates`, `config`), `node_journal` and `read_node_file`, as fixed argv over `run_on_node` with every argument checked in Python, and the file path checked again after `realpath` on the node. They run over the agent's SSH login, which has a shell today; a `ponytail:` note in `tools/nodes.py` marks where the wrapper will narrow the key. Still to do on the nodes: the wrapper, the agent key, the node-exporter flags, and `/etc/testbed/name` and `manifest` (until then `config` answers "not set up by bootstrap.sh yet"). These are read-only, so the policy is not touched.
+3. Sudoers, a spare node (`_target()` is done): `restart_unit`, `vacuum_journal`, `prune_images`, `exclude_node`/`include_node`. Not built: no spare node yet.
 4. `reboot_node`, after the phase 3 tools have run on the spare node.
 
 Later: the cloud VM as a node (same wrapper), ssh ControlMaster if handshakes get slow, Harbor tasks for node tools. The node tools stay behind `settings.nodes`, so the Harbor dataset, which has no `NODES`, is unchanged and v1 can be tagged without them.
