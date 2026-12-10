@@ -14,8 +14,13 @@ KNOWN_TOOLS = {
 ACTING_TOOLS = {
     "restart_container", "pause_container", "unpause_container", "set_cpu_limit",
     "stop_container", "start_container", "set_node_power_cap", "shed_load", "restore_load",
+    # Node actions: bound only with NODES, which no Harbor task sets.
+    "restart_unit", "vacuum_journal", "prune_images", "update_packages", "exclude_node", "include_node", "reboot_node",
 }
-IRREVERSIBLE = {"restart_container", "stop_container", "start_container"}
+IRREVERSIBLE = {
+    "restart_container", "stop_container", "start_container",
+    "restart_unit", "vacuum_journal", "prune_images", "update_packages", "reboot_node",
+}
 FAILURE_PREFIXES = (
     "investigation timed out", "investigation failed", "model call failed",
     "the model returned an empty answer", "tool call limit reached",

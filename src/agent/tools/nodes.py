@@ -176,9 +176,10 @@ async def node_status(node: str) -> str:
 
 
 # Host reads: fixed argv over run_on_node, every argument checked here before the argv is built.
-# ponytail: the agent's SSH login has a shell today, so these argv are the only limit. A
-# forced-command wrapper on each node (docs/tool-plans/node.md, section 3) will narrow the
-# key to exactly these commands once the SSH user is settled.
+# ponytail: the agent logs in as `admin` over Tailscale SSH (Able, 10 Dec), a login with a shell
+# and passwordless sudo, so these argv and the node actions' (tools/actions.py) are the only
+# limit. The forced-command wrapper and a dedicated user (docs/tool-plans/node.md, section 3)
+# are deferred, not dropped: add them when the agent's login must not be a full shell.
 _WATCHED_UNITS = [
     "docker.service",
     "containerd.service",

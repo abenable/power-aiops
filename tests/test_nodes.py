@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx2 as httpx
 import pytest
 
+from agent import policy
 from agent.bot import monitor
 from agent.config.settings import Settings, settings
-from agent.tools import configured_tools, docker, nodes
+from agent.tools import actions, configured_tools, docker, nodes
 
 # A one-shot HTTP server on stdin/stdout, standing in for `docker system dial-stdio`.
 FAKE_DAEMON = (
@@ -431,3 +432,313 @@ def test_host_tools_are_offered_only_on_a_cluster(cluster, monkeypatch):
     assert host_tools <= {t.name for t in configured_tools()}
     monkeypatch.setattr(settings, "nodes", "")
     assert not host_tools & {t.name for t in configured_tools()}
+
+
+# --- Node actions (tools/actions.py): fixed argv over run_on_node, every name checked first. ---
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    async def instant(_seconds):
+        return None
+
+    monkeypatch.setattr(actions.asyncio, "sleep", instant)
+
+
+NODE_ACTION_CALLS = [
+    ("restart_unit", {"unit": "chrony.service"}),
+    ("vacuum_journal", {}),
+    ("prune_images", {}),
+    ("update_packages", {}),
+    ("exclude_node", {}),
+    ("include_node", {}),
+    ("reboot_node", {}),
+]
+
+
+@pytest.mark.parametrize(("name", "extra"), NODE_ACTION_CALLS)
+@pytest.mark.parametrize("node", ["pi", "PI1", "pi1 ", "pi1;id", "ctl"])
+def test_node_actions_refuse_inexact_nodes_and_ctl_before_any_ssh(cluster, monkeypatch, name, extra, node):
+    seen = _host(monkeypatch)
+    tool = next(t for t in actions.ACTION_TOOLS if t.name == name)
+    out = asyncio.run(tool.ainvoke({"node": node, **extra}))
+    assert ("agent's own host" if node == "ctl" else "no node named exactly") in out
+    assert seen == []
+
+
+def test_ctl_is_refused_by_name_even_when_reached_over_ssh(cluster, monkeypatch):
+    monkeypatch.setattr(settings, "nodes", "ctl=100.69.79.54 pi1=192.168.88.11")
+    seen = _host(monkeypatch)
+    assert "agent's own host" in asyncio.run(actions.reboot_node.ainvoke({"node": "ctl"}))
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    "unit", ["chrony", "Chrony.service", "chrony.service ", "ssh.service", "containerd.service", "docker.service;id", ""]
+)
+def test_restart_unit_takes_only_its_three_units(cluster, monkeypatch, unit):
+    seen = _host(monkeypatch)
+    assert "unit must be exactly one of" in asyncio.run(actions.restart_unit.ainvoke({"node": "pi1", "unit": unit}))
+    assert seen == []
+
+
+def test_restart_unit_restarts_then_checks_the_unit_stayed_up(cluster, monkeypatch, no_sleep):
+    state = {"ActiveState": "active", "SubState": "running"}
+
+    def answer(argv):
+        if argv[0] == "systemctl":
+            return 0, "".join(f"{k}={v}\n" for k, v in {**state, "NRestarts": "0"}.items()), ""
+        return 0, "", ""
+
+    seen = _host(monkeypatch, answer)
+    out = asyncio.run(actions.restart_unit.ainvoke({"node": "pi1", "unit": "power-metrics.service"}))
+    assert [a for _, a in seen] == [
+        ["sudo", "-n", "systemctl", "restart", "power-metrics.service"],
+        ["systemctl", "show", "-p", "ActiveState,SubState,NRestarts", "power-metrics.service"],
+    ]
+    assert "Restarted `power-metrics.service` on `pi1`; 5 s later it is active (running" in out and "cannot be undone" in out
+
+    state.update(ActiveState="failed", SubState="failed")
+    with pytest.raises(RuntimeError, match="5 s later it is failed"):
+        asyncio.run(actions.restart_unit.ainvoke({"node": "pi1", "unit": "chrony.service"}))
+    _host(monkeypatch, lambda argv: (1, "", "sudo: a password is required"))
+    with pytest.raises(RuntimeError, match="password is required"):
+        asyncio.run(actions.restart_unit.ainvoke({"node": "pi1", "unit": "docker.service"}))
+
+
+def test_vacuum_journal_runs_its_fixed_argv_and_reports_what_it_freed(cluster, monkeypatch):
+    log = (
+        "Deleted archived journal /var/log/journal/x/system@a.journal (8.0M).\n"
+        "Deleted archived journal /var/log/journal/x/system@b.journal (8.0M).\n"
+        "Vacuuming done, freed 16.0M of archived journals from /var/log/journal/x.\n"
+    )
+    seen = _host(monkeypatch, lambda argv: (0, "", log))
+    out = asyncio.run(actions.vacuum_journal.ainvoke({"node": "pi1"}))
+    assert seen == [("pi1", ["sudo", "-n", "journalctl", "--vacuum-size=200M"])]
+    assert "2 archived file(s) deleted" in out and "freed 16.0M" in out
+
+
+def test_prune_images_removes_only_dangling_images_and_unused_cache(cluster, monkeypatch):
+    requests, targets = [], []
+
+    def handler(request):
+        requests.append((request.method, request.url.path, dict(request.url.params)))
+        if request.url.path.endswith("/images/prune"):
+            body = {"ImagesDeleted": [{"Untagged": "x"}, {"Deleted": "sha256:a"}, {"Deleted": "sha256:b"}], "SpaceReclaimed": 1.5e9}
+        else:
+            body = {"CachesDeleted": ["c1", "c2", "c3"], "SpaceReclaimed": 5e8}
+        return httpx.Response(200, json=body)
+
+    def client(target=None):
+        targets.append(target)
+        return httpx.AsyncClient(base_url="http://docker", transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(docker, "_docker_client", client)
+    out = asyncio.run(actions.prune_images.ainvoke({"node": "pi1"}))
+    assert targets == ["ssh://admin@192.168.88.11"] * 2
+    assert requests == [
+        ("POST", "/v1.40/images/prune", {"filters": '{"dangling": ["true"]}'}),
+        ("POST", "/v1.40/build/prune", {}),
+    ]
+    assert "2 dangling image layer(s), 1.50 GB; 3 build cache entr(ies), 0.50 GB" in out
+
+
+UPGRADE = [
+    "sudo", "-n", "systemd-run", "--wait", "--collect", "--setenv=DEBIAN_FRONTEND=noninteractive",
+    "apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=1200",
+    "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold", "upgrade",
+]
+
+
+def _apt_node(monkeypatch, upgrade=(0, "", ""), update=None, changed=2):
+    """A node with ``changed`` packages to upgrade; ``update`` answers apt-get update in turn."""
+    before = {f"pkg{i}": "1.0" for i in range(40)}
+    after = {**before, **{f"pkg{i}": "1.1" for i in range(changed)}}
+    versions = iter([before, after])
+    updates = iter(update or [(0, "", "")])
+
+    def answer(argv):
+        if argv[0] == "dpkg-query":
+            return 0, "".join(f"{p} {v}\n" for p, v in next(versions).items()) + "removed-pkg \n", ""
+        if argv[-1] == "update":
+            return next(updates)
+        if argv[-1] == "upgrade":
+            if isinstance(upgrade, BaseException):
+                raise upgrade
+            return upgrade
+        if argv[:2] == ["apt", "list"]:
+            return 0, "Listing...\nlinux-image-raspi/questing-updates 6.17.0.1010 arm64 [upgradable from: 6.17.0.1009]\n", ""
+        if argv[0] == "cat":
+            return 0, "*** System restart required ***\nlinux-image-6.17.0-1010-raspi\nlibc6\n", ""
+        if argv[0] == "journalctl":
+            return 0, "E: Sub-process /usr/bin/dpkg returned an error code (1)\n", ""
+        raise AssertionError(argv)
+
+    return _host(monkeypatch, answer)
+
+
+def test_update_packages_runs_fixed_apt_argv_and_reports_what_changed(cluster, monkeypatch, no_sleep):
+    lock = (100, "", "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812 (apt-get)")
+    seen = _apt_node(monkeypatch, update=[lock, lock, (0, "", "")])
+    out = asyncio.run(actions.update_packages.ainvoke({"node": "pi1"}))
+    argvs = [a for _, a in seen]
+    update = ["sudo", "-n", "apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=1200", "update"]
+    assert argvs[1:4] == [update] * 3  # waited twice for the lists' lock, which DPkg::Lock::Timeout does not cover
+    [upgrade] = [a for a in argvs if a[-1] == "upgrade"]
+    assert upgrade[3].startswith("--unit=power-aiops-upgrade-") and upgrade[:3] + upgrade[4:] == UPGRADE
+    assert not any("reboot" in a for argv in argvs for a in argv if not a.startswith("/var/run"))  # never chained
+    assert "Upgraded 2 package(s) on `pi1`: pkg0 (1.0 → 1.1), pkg1 (1.0 → 1.1)." in out
+    assert "Still pending (1, held back: upgrade installs no new packages): linux-image-raspi." in out
+    assert "A reboot is now required, by linux-image-6.17.0-1010-raspi, libc6; reboot_node is a separate action." in out
+    assert "cannot be undone" in out
+
+
+def test_update_packages_caps_the_list_and_says_when_no_reboot_is_needed(cluster, monkeypatch):
+    seen = _apt_node(monkeypatch, changed=40)
+    monkeypatch.setattr(nodes, "run_on_node", _without_reboot(nodes.run_on_node))
+    out = asyncio.run(actions.update_packages.ainvoke({"node": "pi1"}))
+    assert "Upgraded 40 package(s)" in out and "and 10 more." in out and "No reboot is required." in out
+    assert len(seen) == 6  # dpkg-query, update, upgrade, dpkg-query, apt list, cat
+
+
+def _without_reboot(run):
+    async def wrapped(node, argv, timeout=30):
+        code, out, err = await run(node, argv, timeout)
+        return (1, "", "cat: /var/run/reboot-required: No such file or directory") if argv[0] == "cat" else (code, out, err)
+
+    return wrapped
+
+
+def test_update_packages_reports_apt_errors_and_a_long_upgrade(cluster, monkeypatch, no_sleep):
+    _apt_node(monkeypatch, update=[(100, "", "E: Release file for http://ports.ubuntu.com is not valid yet")])
+    with pytest.raises(RuntimeError, match="apt-get update` failed on `pi1` \\(exit 100\\): E: Release file"):
+        asyncio.run(actions.update_packages.ainvoke({"node": "pi1"}))
+
+    seen = _apt_node(monkeypatch, upgrade=(100, "", ""))
+    with pytest.raises(RuntimeError, match="apt-get upgrade` failed on `pi1` \\(exit 100\\): E: Sub-process"):
+        asyncio.run(actions.update_packages.ainvoke({"node": "pi1"}))
+    assert seen[-1][1][:3] == ["journalctl", "--no-pager", "-o"] and seen[-1][1][-1].startswith("power-aiops-upgrade-")
+
+    _apt_node(monkeypatch, upgrade=TimeoutError("`pi1` did not answer within 3600 s"))
+    with pytest.raises(RuntimeError, match="still running after an hour; it goes on as power-aiops-upgrade-"):
+        asyncio.run(actions.update_packages.ainvoke({"node": "pi1"}))
+
+
+def test_apt_and_dpkg_arguments_reach_the_node_quoted_not_interpolated():
+    remote = docker.ssh_command("ssh://admin@pi1", actions._VERSIONS)[-1]
+    assert remote == "dpkg-query -W '--showformat=${binary:Package} ${Version}\\n'"
+
+
+LAB = [
+    {"Id": "1", "Names": ["/node-exporter"], "State": "running"},
+    {"Id": "2", "Names": ["/cadvisor"], "State": "running"},
+    {"Id": "3", "Names": ["/alloy"], "State": "running"},
+    {"Id": "4", "Names": ["/blackbox"], "State": "running"},
+    {"Id": "5", "Names": ["/lab-api"], "State": "running"},
+    {"Id": "6", "Names": ["/lab-db"], "State": "running", "Labels": {"power-aiops.criticality": "critical"}},
+    {"Id": "7", "Names": ["/lab-batch"], "State": "running", "Labels": {"power-aiops.criticality": "sheddable"}},
+    {"Id": "8", "Names": ["/api"], "State": "running"},
+    {"Id": "9", "Names": ["/old"], "State": "exited"},
+]
+
+
+def test_exclude_pauses_the_workloads_and_include_resumes_exactly_those(cluster, monkeypatch):
+    policy.POLICY_PATH.write_text('mode = "recommend"\n[[rule]]\ntarget = "*/api"\nmode = "observe"\n')
+    calls = AsyncMock(return_value=None)
+    monkeypatch.setattr(actions, "_call", calls)
+    monkeypatch.setattr(docker, "_list", AsyncMock(return_value=LAB))
+    out = asyncio.run(actions.exclude_node.ainvoke({"node": "pi1"}))
+    assert [c.args[1:] for c in calls.call_args_list] == [("POST", "/containers/5/pause"), ("POST", "/containers/7/pause")]
+    assert "paused 2 container(s): `pi1/lab-api`, `pi1/lab-batch`" in out and 'include_node(node="pi1")' in out
+    for kept in ("pi1/node-exporter", "pi1/cadvisor", "pi1/alloy", "pi1/blackbox", "pi1/lab-db", "pi1/api"):
+        assert f"`{kept}`" in out.split("Left running")[1]
+    assert actions._excluded() == {"pi1": ["pi1/lab-api", "pi1/lab-batch"]}
+
+    # Something else paused pi1/other meanwhile: include_node leaves it paused.
+    paused = [{**c, "Node": "pi1", "State": "paused"} for c in LAB if c["Id"] in "57"]
+    paused.append({"Id": "10", "Names": ["/other"], "Node": "pi1", "State": "paused"})
+    monkeypatch.setattr(docker, "containers_by_node", AsyncMock(return_value={"ctl": [], "pi1": paused}))
+    calls.reset_mock()
+    out = asyncio.run(actions.include_node.ainvoke({"node": "pi1"}))
+    assert [c.args[1:] for c in calls.call_args_list] == [("POST", "/containers/5/unpause"), ("POST", "/containers/7/unpause")]
+    assert "resumed what exclude_node paused (`pi1/lab-api`, `pi1/lab-batch`)" in out and actions._excluded() == {}
+    assert "nothing changed" in asyncio.run(actions.include_node.ainvoke({"node": "pi1"}))
+
+
+def test_exclude_fails_when_docker_is_unreachable_and_include_keeps_what_it_could_not_resume(cluster, monkeypatch):
+    monkeypatch.setattr(docker, "_list", AsyncMock(return_value=None))
+    with pytest.raises(RuntimeError, match="could not be reached, so nothing was paused"):
+        asyncio.run(actions.exclude_node.ainvoke({"node": "pi1"}))
+    actions._save_excluded({"pi1": ["pi1/lab-api"]})
+    monkeypatch.setattr(docker, "containers_by_node", AsyncMock(return_value={"ctl": [], "pi1": None}))
+    out = asyncio.run(actions.include_node.ainvoke({"node": "pi1"}))
+    assert "Not resumed yet" in out and "its node can't be reached" in out
+    assert actions._excluded() == {"pi1": ["pi1/lab-api"]}
+
+
+def _rebootable(monkeypatch, uptime="7200.00 1000.00", config=None, boot_ids=("old", "", "new"), rows=None):
+    ids = iter(boot_ids)
+    config = config or {"cat": (1, "", "cat: /etc/testbed/name: No such file or directory")}
+
+    def answer(argv):
+        if argv == ["cat", "/proc/uptime"]:
+            return 0, uptime, ""
+        if argv == actions._BOOT_ID:
+            boot_id = next(ids, "")
+            return (0, boot_id + "\n", "") if boot_id else (255, "", "ssh: connect to host: Connection refused")
+        if argv in nodes.CHECKS["config"]:
+            return config.get(argv[0], (0, "pi1\n", ""))
+        return 0, "", "Running timer as unit: run-u7.timer"
+
+    monkeypatch.setattr(nodes, "node_rows", AsyncMock(return_value=rows or [{"name": "pi1", "down": False}]))
+    return _host(monkeypatch, answer)
+
+
+REBOOT = ["sudo", "-n", "systemd-run", "--on-active=5", "systemctl", "reboot"]
+
+
+def test_reboot_checks_itself_reboots_detached_and_waits_for_a_new_boot(cluster, monkeypatch, no_sleep):
+    # jetson is down but not in NODES (Prometheus lists targets that are offline or not built): no refusal.
+    seen = _rebootable(monkeypatch, rows=[{"name": "pi1", "down": True}, {"name": "jetson", "down": True}])
+    out = asyncio.run(actions.reboot_node.ainvoke({"node": "pi1"}))
+    argvs = [a for _, a in seen]
+    assert argvs.count(REBOOT) == 1 and argvs.index(REBOOT) == argvs.index(actions._BOOT_ID) + 1
+    assert argvs[argvs.index(REBOOT) + 1 :] == [actions._BOOT_ID] * 2  # down once, then back with a new id
+    assert "Rebooted `pi1`: back" in out and "booted 2.0 h ago" in out
+    assert "the config check is not set up by bootstrap.sh yet" in out  # skipped, and said so
+
+    seen = _rebootable(monkeypatch, config={"sha256sum": (0, "", "")})
+    assert "the config check passed" in asyncio.run(actions.reboot_node.ainvoke({"node": "pi1"}))
+
+
+@pytest.mark.parametrize(
+    ("setup", "refusal"),
+    [
+        ({"uptime": "600.0 10.0"}, "booted 10 min ago"),
+        ({"rows": [{"name": "pi1", "down": False}, {"name": "ctl", "down": True}]}, "while `ctl` is down"),
+        ({"config": {"hostname": (0, "ubuntu\n", "")}}, "hostname is 'ubuntu', not 'pi1'"),
+        ({"config": {"sha256sum": (1, "/etc/hosts: FAILED\n", "")}}, "drifted from what bootstrap.sh set: /etc/hosts: FAILED"),
+    ],
+)
+def test_reboot_refuses_whatever_the_policy_says(cluster, monkeypatch, no_sleep, setup, refusal):
+    seen = _rebootable(monkeypatch, **setup)
+    assert refusal in asyncio.run(actions.reboot_node.ainvoke({"node": "pi1"}))
+    assert REBOOT not in [a for _, a in seen]
+
+
+def test_reboot_escalates_when_the_node_does_not_come_back(cluster, monkeypatch, no_sleep):
+    seen = _rebootable(monkeypatch, boot_ids=("old",))
+    with pytest.raises(RuntimeError, match="has not come back after 5 min"):
+        asyncio.run(actions.reboot_node.ainvoke({"node": "pi1"}))
+    assert [a for _, a in seen].count(actions._BOOT_ID) == 31
+
+
+def test_node_actions_are_offered_only_on_a_cluster_and_above_observe(cluster, monkeypatch):
+    policy.POLICY_PATH.write_text('mode = "recommend"')
+    assert set(actions.NODE_ACTIONS) <= {t.name for t in configured_tools()}
+    monkeypatch.setattr(settings, "nodes", "")
+    offered = {t.name for t in configured_tools()}
+    assert not set(actions.NODE_ACTIONS) & offered and "restart_container" in offered
+    monkeypatch.setattr(settings, "nodes", "pi1=h")
+    policy.POLICY_PATH.write_text('mode = "observe"')
+    assert not set(actions.NODE_ACTIONS) & {t.name for t in configured_tools()}
