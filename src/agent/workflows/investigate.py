@@ -12,7 +12,7 @@ from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
 from agent.scrub import scrub
-from agent.tools.actions import ACTIONS
+from agent.tools.actions import ACTION_SECONDS, ACTIONS
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +147,8 @@ async def stream_investigation(
             raise _Refused("No tool calls are waiting for approval.")
         if decisions is None and waiting:
             raise _Refused("Approve or deny the pending tool calls first.")
+        # An approved node action that waits on its node (an upgrade, a reboot) gets that time too.
+        deadline += sum(ACTION_SECONDS.get(c["name"], 0) for c in waiting if (decisions or {}).get(c["id"]))
         payload = (
             Command(resume={"decisions": [
                 ({"type": "approve"} if decisions.get(c["id"]) else {"type": "reject", "message": _DENIED})
@@ -198,6 +200,7 @@ async def stream_investigation(
                             wrote_text = True
                             yield "token", {"id": message.id, "text": text}
                         for call in message.tool_calls:
+                            deadline += ACTION_SECONDS.get(call["name"], 0)  # one the policy runs unasked
                             yield "tool_call", {
                                 "id": call["id"],
                                 "name": call["name"],

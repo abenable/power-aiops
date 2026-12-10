@@ -200,6 +200,29 @@ and `pause_container`, `unpause_container` and `set_cpu_limit`, which can. `ACTI
 action's result says how to undo it. Actions take a container's exact name, as
 `list_services` gives it, because the policy matches its rules on that name.
 
+With `NODES` set, seven more act on a node's host (plan and results in
+[tool-plans/node.md](tool-plans/node.md)). `restart_unit(node, unit)` restarts
+exactly `docker.service`, `chrony.service` or `power-metrics.service` and checks
+the unit is still up 5 s later; `vacuum_journal` shrinks the journal to 200 MB;
+`prune_images` removes dangling images and unused build cache (Engine API);
+`update_packages` runs `apt-get update` and `apt-get -y upgrade`
+non-interactively (keeping changed config files; the upgrade runs in a transient
+systemd unit so a dropped SSH session cannot kill dpkg halfway) and reports what
+changed and whether a reboot is now required; `reboot_node` reboots detached and
+waits up to 5 min for a new boot id. These cannot be undone. `exclude_node`
+pauses a node's workloads (never its monitoring, anything labelled critical, or
+anything the policy protects) and `include_node` resumes exactly those, from
+`data/excluded-nodes.json`; both can be undone. Their targets are `node:<name>`
+and `node:<name>/<unit>`. Each takes only an exact name from `NODES`, refuses
+`ctl` (the agent's own host) in code as well as in the shipped policy, and runs
+fixed argv over SSH, root commands as `sudo -n`. `reboot_node` also refuses, whatever
+the policy says, while another node in `NODES` is down, within 30 min of the
+node's last boot, or when its config check finds drift. An upgrade or a reboot
+outlasts the investigation's 60 s limit, so the time in `ACTION_SECONDS` is
+added to a streamed run's deadline for each such call. Without acting tools the
+system prompt names the reason: the policy is in observe mode, and an admin can
+change it on the web app's Actions page; the agent names the action it would take.
+
 `policy.toml` (`POLICY_FILE`) sets the autonomy mode for each action and target.
 Observe refuses. Recommend asks the operator every time. Confirm runs reversible
 actions and asks before the rest. Self-heal runs them, but an irreversible

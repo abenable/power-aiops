@@ -14,7 +14,7 @@ writing anything. Then answer with exactly these sections:
 **What happened** — observed behavior and timeline.
 **Evidence** — the log lines / metric values that back it up.
 **Likely cause** — your best-supported hypothesis.
-**Recommended next steps** — actions for a human operator (you are read-only).
+**Recommended next steps** — actions for a human operator.
 
 If the service looks healthy, say so plainly in the Summary and keep the rest short."""
 )
