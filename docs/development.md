@@ -78,7 +78,7 @@ The dict exists for exactly that.
 |---|---|
 | `test_investigate.py` | Tool call then answer, no-tool answer, a raising tool fed back, the tool-call limit, LLM failure, the report template and its thread, thread isolation |
 | `test_runtime.py` | The supervisor: resuming a cut-off run while an approval stays parked, stopping runs in flight, a stream client leaving, the halt cancelling and refusing runs and surviving a restart, the API lifespan, the heartbeat on the goal thread, `stay_quiet` and where it is offered, `schedule_run`, the tick while halted, a resumed run keeping its kind, the ticker's two beats, that the bot builds no agent and that the API does not import discord.py |
-| `test_memory.py` | `thread_config`, and a thread surviving a closed connection |
+| `test_memory.py` | `thread_config`, a thread surviving a closed connection, the memory files (a note read from another thread, a hand edit kept, the audit row of each write, the read-only org file, one file per person and none on a run without one, notes reached only through `read_memory`), and the weekly dream (its schedule, its message, people's messages told apart from the runtime's, no post) |
 | `test_monitor.py` | Baseline vs transition, the state surviving a restart, scope, pruning, endpoint probes, event logging, alerts on the outbox |
 | `test_digest.py` | Daily/weekly bodies, downtime pairing, the weekly run's flap question, the digest schedules and their delivery, status snapshots |
 | `test_api.py` | Every HTTP route (the halt's included, with who set it), the API-key gate, and the 503-not-500 rule when Docker is down |

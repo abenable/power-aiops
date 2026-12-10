@@ -1,5 +1,7 @@
 """Stored conversations read back from agent memory, for browsing and transcript review."""
 
+from datetime import datetime
+
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent.agent import get_agent
@@ -89,6 +91,29 @@ async def read_thread(thread_id: str) -> list[dict] | None:
                 first_seen[message.id] = (message, item.checkpoint["ts"])
     # Scrubbed here too: messages stored before scrubbing existed, and what people typed.
     return [scrub(_record(message, at)) for message, at in first_seen.values()]
+
+
+async def corrections(since: datetime, prefixes: tuple[str, ...]) -> list[dict]:
+    """What people wrote since ``since`` on the threads whose ids start with ``prefixes``, oldest first.
+
+    The runtime's own messages (a goal check, an alert) arrive in checkpoints whose metadata carries the
+    run's kind; a person's message arrives in one without it.
+    """
+    # ponytail: deserializes every checkpoint, like list_threads; it runs once a week, from the dream
+    first_seen: dict[str, tuple] = {}
+    items = [item async for item in (await checkpointer()).alist(None)]
+    for item in reversed(items):  # newest first per thread, so oldest first once reversed
+        thread_id = item.config["configurable"]["thread_id"]
+        if not (_root(item) and thread_id.startswith(prefixes)):
+            continue
+        for message in _messages(item):
+            if message.id and message.id not in first_seen:
+                first_seen[message.id] = (thread_id, message, item.checkpoint["ts"], item.metadata.get("kind"))
+    return [
+        {"thread_id": thread_id, "at": at, "content": scrub(_text(message.content))}
+        for thread_id, message, at, kind in first_seen.values()
+        if isinstance(message, HumanMessage) and not _is_summary(message) and not kind and datetime.fromisoformat(at) >= since
+    ]
 
 
 async def awaiting_approval(thread_id: str) -> list[str]:
