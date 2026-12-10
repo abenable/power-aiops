@@ -8,7 +8,7 @@ from discord.ext import tasks
 
 from agent.alerting import discord as discord_alert
 from agent.config.settings import settings
-from agent.tools import docker, nodes, prometheus
+from agent.tools import docker, loki, nodes, prometheus, security
 from agent.watchlist.repository import list_watched_containers, record_event
 
 logger = logging.getLogger(__name__)
@@ -17,6 +17,7 @@ _container_state: dict[str, str] = {}
 _endpoint_state: dict[str, bool] = {}
 _node_state: dict[str, bool] = {}
 _rule_state: dict[str, bool] = {}
+_log_rule_state: dict[str, bool] = {}
 # ponytail: strong refs so the loop's own tasks are not garbage collected mid-run
 _incident_tasks: set[asyncio.Task] = set()
 
@@ -251,6 +252,44 @@ async def _poll_alert_rules(bot) -> None:
             del _rule_state[name]
 
 
+async def _poll_log_rules(bot) -> None:
+    """Evaluate the security LogQL rules (``security.log_rules``) over the last 5 minutes and alert on the transition into firing.
+
+    In code, not an env var like PROMETHEUS_ALERT_RULES: LogQL selectors contain commas.
+    """
+    if not settings.loki_url:
+        return
+    for name, logql in security.log_rules().items():
+        try:
+            firing = bool(((await loki.query_range(logql, 5)).get("data") or {}).get("result"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("log rule %s failed: %s", name, exc)
+            continue
+        prev = _log_rule_state.get(name)
+        _log_rule_state[name] = firing
+        if prev is None or prev == firing:
+            continue
+        logger.info("log rule %s: %s", name, "firing" if firing else "resolved")
+        record_event(name, "rule", "down" if firing else "up")
+        if firing and settings.discord_alert_channel_id:
+            await discord_alert.send_alert(
+                settings.discord_alert_channel_id,
+                f"Security rule `{name}` is firing:\n```\n{logql}\n```",
+                bot,
+                severity="critical",
+                title="Security rule firing",
+            )
+            _spawn_incident(bot, name, logql)
+        elif not firing and settings.discord_status_channel_id:
+            await discord_alert.send_alert(
+                settings.discord_status_channel_id,
+                f"Security rule `{name}` has resolved",
+                bot,
+                severity="info",
+                title="Security rule resolved",
+            )
+
+
 def _spawn_incident(bot, name: str, promql: str) -> None:
     """Run the investigation off the poll loop.
 
@@ -273,7 +312,7 @@ async def _open_incident(bot, name: str, promql: str) -> None:
 
     try:
         body = await investigator.investigate(
-            f"The PromQL alert rule `{name}` ({promql}) is firing. Check the affected "
+            f"The alert rule `{name}` ({promql}) is firing. Check the affected "
             "services' logs and metrics and give a short likely cause and next steps."
         )
     except Exception as exc:  # noqa: BLE001
@@ -292,6 +331,7 @@ def start_monitor(bot):
         await _poll_containers(bot)
         await _poll_endpoints(bot)
         await _poll_alert_rules(bot)
+        await _poll_log_rules(bot)
         logger.debug(
             "poll done: %d container(s), %d endpoint(s)",
             len(_container_state),

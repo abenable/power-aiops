@@ -1,6 +1,6 @@
 # Security tools: plan
 
-Draft, 10 Dec 2026. Nothing here is built yet. Today the agent has no security tools: it can read container, journal and metric data, and its four actions touch containers only. This plan adds tools that detect unauthorised access to the testbed's nodes and respond within the operating policy, and it narrows the agent's own access. The node operations, power and network plans sit beside this one; where they meet, this plan says so.
+Draft, 10 Dec 2026. Phase 1 (section 6) is built: `scrub()` in `agent/scrub.py`; `ssh_logins`, `privilege_events` and `unexpected_containers` in `agent/tools/security.py`; the three LogQL rules polled by the monitor; tests in `tests/test_security.py`. Phases 2 to 4 are not. Before phase 1 the agent had no security tools: it could read container, journal and metric data, and its actions touch containers only. This plan adds tools that detect unauthorised access to the testbed's nodes and respond within the operating policy, and it narrows the agent's own access. The node operations, power and network plans sit beside this one; where they meet, this plan says so.
 
 ## 1. Security jobs and threats on this testbed
 
@@ -89,7 +89,11 @@ Never, in any mode, enforced in code and again by the wrapper:
 
 ## 6. Phases
 
-1. Now, read-only, no node changes except the Alloy label: `scrub()`; `ssh_logins`, `privilege_events`, `unexpected_containers`; the LogQL alert rules; Able narrows `WEB_HOST` on `ctl` and adds the `ctl` input rule.
+1. Now, read-only, no node changes except the Alloy label: `scrub()`; `ssh_logins`, `privilege_events`, `unexpected_containers`; the LogQL alert rules; Able narrows `WEB_HOST` on `ctl` and adds the `ctl` input rule. Built on 10 Dec, except the parts on the testbed (the Alloy label, `WEB_HOST`, the input rule). As built:
+   - The tools work without the `ident` label. sshd's lines are selected by `unit=~"sshd?(@.+)?.service"`, which journald sets from the process's cgroup, so a local `logger -t sshd` cannot fake them; an `ident` label can be faked that way. Privilege events are matched by line filters across the whole journal, since sudo and `useradd` run in the user's session scope, not a unit of their own.
+   - `ssh_logins` leaves the agent's own logins out of its line query (`!= "<fingerprint>"`) and counts them with one metric query, so they cannot crowd out the rest of the `LOKI_MAX_LIMIT` lines. The fingerprint is read from `NODE_SSH_KEY` (the `.pub` beside it, or the public half an OpenSSH private key carries). Operators' keys go in `KNOWN_KEY_FINGERPRINTS`.
+   - The "known ranges" flag on `ssh_logins` waits for the protect list in phase 2, which holds those addresses.
+   - Expected containers are a setting, `EXPECTED_CONTAINERS`, until `protect.conf` exists. `unexpected_containers` lists what is not expected, with its risks (privileged, host PID, a mount of `/`, or of the Docker socket or the directory holding it), and expected containers that are absent.
 2. Next, still read-only: the `power-aiops` user, wrapper, sudoers line and `protect.conf` on every node; `node_access_inventory`; the agent switches to the forced-command key.
 3. Then the responses at recommend: `block_address`, `remove_authorized_key`, `lock_account`, `kill_session` and their rollbacks, each tested on the spare node first (proposal 3.9).
 4. Later: `isolate_node`, `lan_devices`, the Docker API filter, and a web login.

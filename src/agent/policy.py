@@ -23,6 +23,7 @@ from langchain_core.messages import ToolMessage
 from langgraph.config import get_config
 
 from agent.config.settings import DB_PATH, POLICY_PATH
+from agent.scrub import scrub
 from agent.tools.actions import ACTIONS, APPROVAL_ONLY
 
 logger = logging.getLogger(__name__)
@@ -217,6 +218,10 @@ def _thread() -> str:
     return str(get_config().get("configurable", {}).get("thread_id", ""))
 
 
+# Events whose detail a person wrote (a decision's message, a mode change); kept as written.
+_OPERATOR_EVENTS = {"approved", "rejected", "mode"}
+
+
 def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None) -> None:
     # OR IGNORE: a resumed run replays the step that asked, which must not log twice.
     conn.execute(
@@ -228,9 +233,9 @@ def _insert(conn, thread: str, call: dict, event: str, mode: str, detail: str, t
             event,
             call["name"],
             _target(call) if target is None else target,
-            json.dumps(call["args"], sort_keys=True),
+            json.dumps(scrub(call["args"]), sort_keys=True),
             mode,
-            detail[:2000],
+            (detail if event in _OPERATOR_EVENTS else scrub(detail))[:2000],
         ),
     )
 
@@ -324,6 +329,13 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         return HumanInTheLoopMiddleware._process_decision(decision, tool_call, config)
 
     async def awrap_tool_call(self, request, handler):
+        """The gate below, then every tool's result, read or action, scrubbed before the model reads it."""
+        result = await self._gate(request, handler)
+        if isinstance(getattr(result, "content", None), str):
+            result.content = scrub(result.content)
+        return result
+
+    async def _gate(self, request, handler):
         call = request.tool_call
         if call["name"] not in ACTIONS:
             return await handler(request)

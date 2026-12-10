@@ -7,6 +7,7 @@ import httpx2 as httpx
 from langchain_core.tools import tool
 
 from agent.config.settings import settings
+from agent.scrub import scrub
 
 _LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -45,9 +46,25 @@ async def query_range(logql: str, minutes: int, limit: int = 100) -> dict:
         return response.json()
 
 
+async def instant(logql: str) -> dict:
+    """Run a LogQL metric query at the current time, e.g. ``sum(count_over_time({...}[1h]))``."""
+    url = f"{settings.loki_url}/loki/api/v1/query"
+    async with httpx.AsyncClient(timeout=10.0, headers=_headers()) as client:
+        response = await client.get(url, params={"query": logql})
+        response.raise_for_status()
+        return response.json()
+
+
 async def query(logql: str, limit: int = 100) -> dict:
     """Run a LogQL query scoped to a short recent window."""
     return await query_range(logql, minutes=15, limit=limit)
+
+
+def _text(payload: dict) -> str:
+    """The payload as text, each log line scrubbed on its own, so one line's hashed username cannot swallow the next."""
+    for stream in (payload.get("data") or {}).get("result") or []:
+        stream["values"] = [[t, scrub(line)] for t, line in stream.get("values") or []]
+    return str(payload)[:4000]
 
 
 @tool
@@ -61,7 +78,7 @@ async def get_loki_label_values(label: str) -> str:
 async def query_loki(logql: str, limit: int = 100) -> str:
     """Run an instant LogQL query against Loki. Use this to pull logs the query scopes itself. Keep `limit` small; it is clamped to the configured maximum."""
     limit = max(1, min(limit, settings.loki_max_limit))
-    return str(await query(logql, limit))[:4000]
+    return _text(await query(logql, limit))
 
 
 @tool
@@ -69,4 +86,4 @@ async def query_loki_range(logql: str, minutes: int, limit: int = 100) -> str:
     """Run a LogQL range query over the last `minutes`. Prefer this when the user asks for logs over a recent window. The window and limit are clamped."""
     limit = max(1, min(limit, settings.loki_max_limit))
     minutes = max(1, min(minutes, settings.range_max_hours * 60))
-    return str(await query_range(logql, minutes, limit))[:4000]
+    return _text(await query_range(logql, minutes, limit))

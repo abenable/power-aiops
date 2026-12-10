@@ -49,13 +49,15 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | Variable | Default | Purpose |
 |---|---|---|
 | `PROMETHEUS_URL` | blank | Blank leaves the four Prometheus tools out of the agent's tool set entirely. |
-| `LOKI_URL` | blank | Blank leaves the three Loki tools out. |
+| `LOKI_URL` | blank | Blank leaves the five Loki tools (`ssh_logins` and `privilege_events` among them) and the security rules out. |
 | `PROMETHEUS_TOKEN` | blank | Sent as `Authorization: Bearer` when set. |
 | `LOKI_TOKEN` | blank | Same, for Loki. |
 | `DOCKER_HOST` | `unix:///var/run/docker.sock` | Set `tcp://host:2375` for a remote daemon. Ignored when `NODES` is set. |
 | `NODES` | blank | One `name=target` pair per machine, space- or comma-separated, in the same form as the testbed's `hosts.env`. A target is a Docker URL (`unix://`, `tcp://`, `ssh://user@host`) or a bare host, reached as `ssh://NODE_SSH_USER@host`. Set, it turns on the node tools and node alerts, and container names become `node/container`. Blank: one Docker host, unqualified names. |
 | `NODE_SSH_USER` | blank | SSH user for bare-host targets in `NODES`, and for the host reads (`node_inspect`, `node_journal`, `read_node_file`). Those reach a `unix://` node such as `ctl` at `127.0.0.1`, which works because the agent's containers use host networking. |
-| `NODE_SSH_KEY` | blank | Private key for those SSH connections. `known_hosts` is kept beside it, and new hosts are accepted on first contact. Blank uses ssh's own defaults (`~/.ssh`). |
+| `NODE_SSH_KEY` | blank | Private key for those SSH connections. `known_hosts` is kept beside it, and new hosts are accepted on first contact. Blank uses ssh's own defaults (`~/.ssh`). Its fingerprint is read from it (or from the `.pub` beside it) so that `ssh_logins` counts the agent's own logins instead of listing them. |
+| `EXPECTED_CONTAINERS` | blank | Containers each node should run, for `unexpected_containers`: `node=name,name` groups separated by `;`, with `*` for every node and shell-style patterns allowed. For the testbed: `*=node-exporter,cadvisor,alloy;ctl=prometheus,loki,grafana,bot,api,web`. Blank lists every container as not expected. |
+| `KNOWN_KEY_FINGERPRINTS` | blank | `SHA256:...` fingerprints of the operators' SSH keys (`ssh-keygen -lf key.pub`), any separator. A login by any other key, except the agent's, is flagged by `ssh_logins` and fires the `ssh_login_unknown_key` rule. |
 
 ## Monitoring
 
