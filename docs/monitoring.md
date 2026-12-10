@@ -65,6 +65,27 @@ A rule that starts firing alerts `DISCORD_ALERT_CHANNEL_ID` and, when
 resulting investigation there. That costs one agent run per firing edge, not per
 cycle. Unset the incident channel and no investigation runs.
 
+### Security rules (LogQL)
+
+With `LOKI_URL` set, three LogQL rules run each cycle over the last 5 minutes of
+the nodes' journals (`log_rules` in `agent/tools/security.py`). They live in code,
+not in an env var, because LogQL selectors contain commas.
+
+| Rule | Fires when |
+|---|---|
+| `ssh_failed_logins_burst` | One source address makes more than 20 failed SSH connections to a node (connections, not lines: each attempt logs two or three) |
+| `ssh_login_unknown_key` | sshd accepts a login whose key is neither the agent's (`NODE_SSH_KEY`) nor in `KNOWN_KEY_FINGERPRINTS`, or a login without a key |
+| `user_or_admin_group_change` | A user is created, or someone is added to or removed from the `sudo` or `docker` group |
+
+A rule fires when its query returns anything. The alert names the nodes, and
+for the burst rule the source address, from the result's labels. Unlike the
+PromQL rules there is no silent baseline: these rules match events, which age
+out of the window, so a rule already firing at startup alerts (a bot restart
+during an event may repeat an alert, but never drops one). Otherwise they
+behave the same: an alert on the edge, an incident when the incident channel is
+set, and a failed query is skipped, never read as resolved. Each query waits at
+most 5 seconds, and an unreachable Loki ends that cycle's rules at the first.
+
 ## The watch list
 
 `/watch <container>` adds a container to `watched_containers` in `data/agent.db`.

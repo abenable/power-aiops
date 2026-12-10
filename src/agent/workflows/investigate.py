@@ -11,6 +11,7 @@ from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
+from agent.scrub import scrub
 from agent.tools.actions import ACTIONS
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,8 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
     )
     if not answer:
         return "The model returned an empty answer."
-    return discordify(answer)
+    # Every answer posted to Discord, /investigate, /report and incidents comes through here.
+    return discordify(scrub(answer))
 
 
 class _Refused(Exception):

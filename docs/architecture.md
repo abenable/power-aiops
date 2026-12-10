@@ -111,15 +111,32 @@ read or delete a stored thread.
 
 ## Tools
 
-Ten read tools, plus five read-only node tools on a multi-node cluster, grouped by backend, and six actions that run only as the policy allows (below). Each carries a description telling
+Thirteen read tools, plus five read-only node tools on a multi-node cluster, grouped by backend, and six actions that run only as the policy allows (below). Each carries a description telling
 the model when to reach for it and which discovery call to make first.
 
 | Backend | Tools |
 |---|---|
-| Docker | `list_services`, `docker_status`, `docker_logs` |
+| Docker | `list_services`, `docker_status`, `docker_logs`, `unexpected_containers` |
 | Prometheus | `list_metric_names`, `get_label_values`, `query_prometheus`, `query_prometheus_range` |
-| Loki | `get_loki_label_values`, `query_loki`, `query_loki_range` |
+| Loki | `get_loki_label_values`, `query_loki`, `query_loki_range`, `ssh_logins`, `privilege_events` |
 | Nodes (only with `NODES` set) | `list_nodes`, `node_status`, `node_inspect`, `node_journal`, `read_node_file` |
+
+**Security tools** (`agent/tools/security.py`). `ssh_logins` and
+`privilege_events` read sshd, sudo and the user and group tools from the nodes'
+journals in Loki and return parsed fields, never raw lines. `unexpected_containers`
+compares each node's containers with `EXPECTED_CONTAINERS`. See
+[tool-plans/security.md](tool-plans/security.md).
+
+**Scrubbing** (`agent/scrub.py`). One function replaces private keys, bearer
+tokens, `password=`/`token=`/`secret=` pairs, Discord, OpenAI-style and Google
+keys, JWTs, email addresses and the exact values of the agent's own secrets
+(every setting whose name ends in `token`, `key`, `password` or `secret`, except
+`NODE_SSH_KEY`, which holds a path), and hashes the text an SSH client chooses:
+the name in sshd's "invalid user" lines (`unknown#<6 hex>`) and a disconnect
+reason. A quoted value is redacted to its closing quote. It runs on
+every tool result before the model reads it, on the audit log's `args` and
+`detail` (except the detail of `approved`, `rejected` and `mode` events, which a
+person wrote), on answers and reports, and on transcripts served by `/threads`.
 
 **Nodes.** With `NODES` set, every machine has its own Docker endpoint and the
 Docker tools query all of them. Container names become `node/container`

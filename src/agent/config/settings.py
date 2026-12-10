@@ -92,6 +92,13 @@ class Settings(BaseSettings):
     node_ssh_user: str = ""
     node_ssh_key: str = ""
 
+    # Security tools (agent/tools/security.py). "node=name,name;..." with "*" for every node.
+    expected_containers: str = ""
+    # SHA256:... fingerprints of operators' SSH keys, besides the agent's own (NODE_SSH_KEY).
+    known_key_fingerprints: str = ""
+    # Where the agent's own SSH logins come from (ctl: loopback, cable, wifi). Its key from anywhere else is flagged.
+    agent_source_addresses: str = "127.0.0.1 192.168.88.10 192.168.88.20"
+
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     api_key: str = Field(default="", validation_alias="API_KEY")

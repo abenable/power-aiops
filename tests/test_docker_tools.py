@@ -104,4 +104,5 @@ def test_unconfigured_backends_are_left_out_of_the_tool_set(monkeypatch):
         "list_services",
         "docker_status",
         "docker_logs",
+        "unexpected_containers",
     ]
