@@ -53,6 +53,8 @@ The same thing is available as slash commands:
 | `/digest [daily\|weekly]` | Render the scheduled infrastructure report on demand |
 | `/containers`, `/watching`, `/watchlist` | List what exists and what is being watched |
 | `/watch`, `/unwatch` | Manage the container watch list |
+| `/mode` | The autonomy mode now |
+| `/stop` | Kill switch: stop every agent action (sets observe mode) |
 | `/help` | The above, in Discord |
 
 It also runs unprompted: a background monitor alerts when a watched container

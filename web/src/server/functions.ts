@@ -8,7 +8,7 @@ import type { AgentNode } from '@/components/node-table'
 import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
 import type { AgentEvent, AuditEntry, Policy } from '@/lib/policy'
-import { ROLES, can } from '@/lib/roles'
+import { ROLES, can, modePermission } from '@/lib/roles'
 import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
 import { auth, operator, signedInUser } from './auth.server'
@@ -104,11 +104,11 @@ export const getPower = createServerFn().handler(async () => agentJson<PowerStat
 
 export const getPolicy = createServerFn().handler(async () => agentJson<Policy>('/policy'))
 
-// Writes the mode into policy.toml; the agent uses it from its next step. Admins only.
+// Writes the mode into policy.toml; the agent uses it from its next step. Admins only, but anyone may stop (observe).
 export const setPolicyMode = createServerFn({ method: 'POST' })
   .validator(z.object({ mode: z.enum(MODES) }))
   .handler(async ({ data }) => {
-    const user = await allowed({ policy: ['set-mode'] })
+    const user = await allowed(modePermission(data.mode))
     return agentJson<Policy>('/policy/mode', {
       method: 'PUT',
       body: JSON.stringify(data),

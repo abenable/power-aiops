@@ -48,7 +48,7 @@ export const Route = createFileRoute('/users')({
 const root = getRouteApi('__root__')
 
 const ROLE_INFO: Record<Role, string> = {
-  operator: 'Sees every page, chats with the agent, and approves or rejects held actions.',
+  operator: 'Sees every page, chats with the agent, approves or rejects held actions, and can stop every action.',
   admin: 'What an operator can do, and also changes the autonomy mode and manages users.',
 }
 

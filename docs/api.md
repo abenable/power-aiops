@@ -52,7 +52,8 @@ curl -s localhost:8000/status -H "X-API-Key: $API_KEY"
 ```
 
 Without a key the API listens only on loopback (`API_HOST` defaults to
-`127.0.0.1`), where the web server on the same host is its only client. Set
+`127.0.0.1`), where its only clients are the web server and the bot's `/stop`
+on the same host. Set
 `API_HOST` to anything else and leave `API_KEY` unset, and `power-aiops api`
 refuses to start.
 
@@ -63,7 +64,7 @@ an optional `X-Operator` header (up to 320 characters) naming the person, and
 the audit log records it: the `mode` event's detail ends in `by <operator>`, and
 an `approved` or `rejected` event's detail starts with it. The web app sends
 the signed-in user as `email (role)`, for example
-`able@example.com (admin)`.
+`able@example.com (admin)`; the bot's `/stop` sends `discord:<name> (<id>)`.
 
 The API cannot check the name. It reads the header only on routes that already
 passed the key check, so it is trusted exactly as far as the key is: when

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { can } from '../lib/roles.ts'
+import { can, modePermission } from '../lib/roles.ts'
+import { MODES } from '../lib/policy.ts'
 import { sameOriginPath } from '../lib/utils.ts'
 
 process.env.AUTH_DB = ':memory:'
@@ -53,10 +54,15 @@ test('after sign-in, only a path on this site is followed', () => {
   }
 })
 
-test('only an admin may change the mode', () => {
+test('only an admin may change the mode; anyone may stop', () => {
   assert.ok(can(adminUser.role, { policy: ['set-mode'] }))
   assert.ok(!can(opUser.role, { policy: ['set-mode'] }))
   assert.ok(!can('admin,operator', { policy: ['set-mode'] }))
+
+  for (const mode of MODES) {
+    assert.ok(can(adminUser.role, modePermission(mode)), mode)
+    assert.equal(can(opUser.role, modePermission(mode)), mode === 'observe', mode)
+  }
 })
 
 test('an operator gets 403 from every user-management route', async () => {
