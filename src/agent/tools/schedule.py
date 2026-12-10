@@ -124,6 +124,10 @@ async def schedule_run(
                 db.execute("UPDATE schedules SET message = ? WHERE id = ?", (message.strip(), schedule_id))
             if every_minutes:
                 db.execute("UPDATE schedules SET every_minutes = ? WHERE id = ?", (every_minutes, schedule_id))
+            # An edit from a shared channel narrows the row to that channel's tools: it fires with what its last
+            # editor had, never more. A row is never widened.
+            if configurable.get("surface") == "discord-channel":
+                db.execute("UPDATE schedules SET surface = 'discord-channel' WHERE id = ?", (schedule_id,))
         row = db.execute("SELECT next_at, every_minutes FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
     repeat = f", then every {row['every_minutes']} minutes" if row["every_minutes"] else ""
     return f"Schedule #{schedule_id}: next run at {row['next_at'][:16].replace('T', ' ')} UTC{repeat}."

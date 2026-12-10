@@ -36,7 +36,7 @@ from agent.tools.actions import (
 )
 from agent.runtime import supervisor
 from agent.workflows import investigate
-from tests.conftest import QueueLLM, ToolsSeenLLM, use_fake_llm
+from tests.conftest import QueueLLM, RecordingLLM, ToolsSeenLLM, use_fake_llm
 
 # (mode, reversible, a rule names the action) -> verdict
 EXPECTED = {
@@ -291,6 +291,19 @@ def test_a_shared_discord_channel_is_offered_no_action_and_no_network_tool(monke
     assert all(o == dm for o in others)  # the same tools as configured_tools() binds, and the policy decides
 
 
+def test_a_shared_discord_channel_gets_the_read_only_prompt(monkeypatch):
+    """The prompt follows the tools the run is offered, so a channel run is not told it can act."""
+    _set_policy('mode = "recommend"')
+    seen: list[str] = []
+    use_fake_llm(monkeypatch, RecordingLLM(seen, flat=True))
+    asyncio.run(investigate.investigate("status?", "t-chan", surface="discord-channel"))
+    channel = seen[0]
+    seen.clear()
+    asyncio.run(investigate.investigate("status?", "t-web", surface="web"))
+    assert "read-only infrastructure-operations" in channel
+    assert "read-only infrastructure-operations" not in seen[0]
+
+
 def test_a_tool_a_shared_channel_lacks_is_refused_if_the_model_calls_it_anyway(monkeypatch):
     """The graph would run any tool it holds, offered or not, so the gate refuses it, and never asks first."""
     _set_policy('mode = "recommend"')  # anywhere else it would wait for a person's approval
@@ -354,9 +367,25 @@ def test_the_audit_log_names_who_approved_rejected_or_changed_the_mode(monkeypat
     decided = {r["call_id"]: r["detail"] for r in policy.audit_log("who") if r["event"] in ("approved", "rejected")}
     assert decided["c1"] == "by able@example.com (admin)"
     assert decided["c2"].startswith("by op@example.com (operator): The person reviewing")
+    # The detail keeps what the web wrote; the actor is the person, as their own runs name them.
     actors = {r["call_id"]: r["actor"] for r in policy.audit_log("who") if r["event"] in ("approved", "rejected")}
-    assert actors == {"c1": "able@example.com (admin)", "c2": "op@example.com (operator)"}
-    assert policy.audit_log("web")[-1]["actor"] == "able@example.com (admin)"
+    assert actors == {"c1": "user:able@example.com", "c2": "user:op@example.com"}
+    assert policy.audit_log("web")[-1]["actor"] == "user:able@example.com"
+    with sqlite3.connect(policy.DB_PATH) as conn:  # stored that way, so a query on the column finds one person
+        assert {a for (a,) in conn.execute("SELECT actor FROM audit WHERE event IN ('mode', 'approved')")} == {
+            "user:able@example.com"}
+
+
+def test_an_actor_written_as_email_and_role_reads_as_the_same_person():
+    """Rows from before runs carried `user:<email>` named the web's person as `email (role)`."""
+    policy.record("t", _call(call_id="c1"), "done", actor="user:able@example.com")
+    with sqlite3.connect(policy.DB_PATH) as conn:
+        conn.execute("UPDATE audit SET actor = 'able@example.com (admin)'")
+    policy.record("t", _call(call_id="c2"), "done", actor="able@example.com (operator)")
+    policy.record("t", _call(call_id="c3"), "done", actor="user:discord:42")
+    policy.record("t", _call(call_id="c4"), "done", actor="service:power-aiops")
+    assert [r["actor"] for r in policy.audit_log("t")] == [
+        "user:able@example.com", "user:able@example.com", "user:discord:42", "service:power-aiops"]
 
 
 def test_lowering_the_mode_stops_an_action_already_approved(monkeypatch):
@@ -427,7 +456,7 @@ def test_an_audit_log_from_before_agent_id_and_actor_gains_both():
     policy.record("t", _call(call_id="c2"), "approved", actor="able@example.com (admin)")
     assert [(r["agent_id"], r["actor"]) for r in policy.audit_log("t")] == [
         ("power-aiops", ""),
-        ("power-aiops", "able@example.com (admin)"),
+        ("power-aiops", "user:able@example.com"),
     ]
 
 

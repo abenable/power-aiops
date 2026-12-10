@@ -68,6 +68,16 @@ def _config(thread_id: str, kind: str | None, actor: str = SERVICE, surface: str
     return config
 
 
+def delegated_by(thread_id: str) -> str | None:
+    """The run that delegated the background run on ``thread_id`` (``bg:...``), or None for any other thread."""
+    if not thread_id.startswith("bg:"):
+        return None
+    with _db() as db:
+        row = db.execute("SELECT parent FROM runs WHERE thread_id = ? AND parent IS NOT NULL ORDER BY at DESC, rowid DESC",
+                         (thread_id,)).fetchone()
+    return row[0] if row else None
+
+
 class Halted(Exception):
     """The agent is halted, so the supervisor refused the run."""
 

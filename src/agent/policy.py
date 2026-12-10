@@ -308,6 +308,14 @@ def off_surface(name: str) -> bool:
 # Events whose detail a person wrote (a decision's message, a mode change); kept as written.
 _OPERATOR_EVENTS = {"approved", "rejected", "mode", "halt", "unhalt"}
 
+# The web's X-Operator, `email (role)`, which the audit's actor column held before runs carried `user:<email>`.
+_WEB_OPERATOR = re.compile(r"^(\S+@\S+) \([^()]*\)$")
+
+
+def person(actor: str) -> str:
+    """One name for one person: the web's `email (role)` is `user:<email>`, the actor that person's runs carry."""
+    return f"user:{m[1]}" if (m := _WEB_OPERATOR.match(actor)) else actor
+
 
 def _insert(
     conn, thread: str, call: dict, event: str, mode: str, detail: str, target: str | None = None, actor: str = ""
@@ -329,7 +337,7 @@ def _insert(
             mode,
             (detail if event in _OPERATOR_EVENTS else scrub(detail))[:2000],
             AGENT_ID,
-            actor,
+            person(actor),
         ),
     )
 
@@ -362,14 +370,15 @@ def _start(thread: str, call: dict, mode: str, limit: int, actor: str = "") -> b
 
 
 def audit_log(thread_id: str | None = None) -> list[dict]:
-    """The audit log, oldest first; one thread's when ``thread_id`` is given."""
+    """The audit log, oldest first; one thread's when ``thread_id`` is given. A row written before the actor was
+    ``user:<email>`` reads as one now (``person``)."""
     with _audit_db() as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT * FROM audit WHERE ? IS NULL OR thread_id = ? ORDER BY rowid",
             (thread_id, thread_id),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [{**dict(r), "actor": person(r["actor"])} for r in rows]
 
 
 def _refusal(call: dict, reason: str) -> ToolMessage:

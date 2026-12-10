@@ -1,5 +1,6 @@
 """The HTTP API: the one process that runs the agent. Discord and the web app are its clients."""
 
+import ipaddress
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -7,7 +8,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -78,9 +79,24 @@ guarded = [Depends(require_key)]
 
 # Who a run is for and where it came from, as the client says: the bot (`user:discord:<id>`, a DM or a channel)
 # and the web server (`user:<email>` from the session, `web`). Trusted as far as the API key is, like X-Operator.
-# `local` is a caller that named no one; the service identity and the `schedule` surface are the tick's own.
-Actor = Field(default="local", pattern=r"^(local|user:\S{1,320})$")
+# A caller that names no one gets ``caller()``'s actor; the service identity and the `schedule` surface are the tick's own.
+Actor = Field(default=None, pattern=r"^user:\S{1,320}$")
 Surface = Literal["discord-dm", "discord-channel", "web", "api"]
+# A caller that named no one and is not ``local``: not a person, so it has no user memory.
+ANONYMOUS = "anonymous"
+
+
+def caller(request: Request) -> str:
+    """The actor of a run whose caller named no one: ``local`` for a loopback call while no API key is set
+    (someone at this machine), ``anonymous`` for any other."""
+    try:
+        loopback = ipaddress.ip_address(request.client.host if request.client else "").is_loopback
+    except ValueError:
+        loopback = False
+    return "local" if loopback and not settings.api_key else ANONYMOUS
+
+
+Caller = Depends(caller)
 
 
 class Question(BaseModel):
@@ -90,7 +106,7 @@ class Question(BaseModel):
     wait: bool = True
     # Stop the run already on the thread; this question goes next. Otherwise it waits its turn.
     interrupt: bool = False
-    actor: str = Actor
+    actor: str | None = Actor
     surface: Surface = "api"
 
     @model_validator(mode="after")
@@ -110,7 +126,7 @@ class StreamRequest(BaseModel):
     decisions: dict[str, bool] | None = None
     report: str | None = Field(default=None, min_length=1, max_length=200)
     interrupt: bool = False
-    actor: str = Actor
+    actor: str | None = Actor
     surface: Surface = "api"
 
     @model_validator(mode="after")
@@ -124,7 +140,7 @@ class StreamRequest(BaseModel):
 
 class ServiceRequest(BaseModel):
     service: str = Field(min_length=1, max_length=200)
-    actor: str = Actor
+    actor: str | None = Actor
     surface: Surface = "api"
 
 
@@ -241,13 +257,13 @@ async def events(hours: int = 24) -> dict:
 
 
 @app.post("/investigate", dependencies=guarded, response_model=Answer | Submitted, tags=["agent"])
-async def run_investigation(body: Question) -> Answer | Submitted:
+async def run_investigation(body: Question, unnamed: str = Caller) -> Answer | Submitted:
     """Put a free-form ops question to the agent, and wait for the answer.
 
     With ``wait: false`` the run is queued and this returns at once: 409 while halted, 429 when
     the thread already has too many waiting. The reply goes to the thread's Discord channel.
     """
-    who = {"actor": body.actor, "surface": body.surface}
+    who = {"actor": body.actor or unnamed, "surface": body.surface}
     if body.wait:
         return Answer(answer=await investigate(body.question, thread_id=body.thread_id, interrupt=body.interrupt, **who))
     try:
@@ -295,7 +311,7 @@ Operator = Header(default=None, alias="X-Operator", max_length=320)
 
 
 @app.post("/investigate/stream", dependencies=guarded, tags=["agent"])
-async def stream_investigate(body: StreamRequest, operator: str | None = Operator) -> StreamingResponse:
+async def stream_investigate(body: StreamRequest, operator: str | None = Operator, unnamed: str = Caller) -> StreamingResponse:
     """The same investigation as ``/investigate``, streamed as server-sent events.
 
     The run pauses where the policy holds an action for approval (event ``approval_required``);
@@ -312,7 +328,7 @@ async def stream_investigate(body: StreamRequest, operator: str | None = Operato
             decisions=body.decisions,
             by=operator,
             interrupt=body.interrupt,
-            actor=body.actor,
+            actor=body.actor or unnamed,
             surface=body.surface,
         ):
             yield f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
@@ -325,9 +341,9 @@ async def stream_investigate(body: StreamRequest, operator: str | None = Operato
 
 
 @app.post("/report", dependencies=guarded, response_model=Answer, tags=["agent"])
-async def run_report(body: ServiceRequest) -> Answer:
+async def run_report(body: ServiceRequest, unnamed: str = Caller) -> Answer:
     """Generate a structured incident report for one service."""
-    return Answer(answer=await report(body.service, actor=body.actor, surface=body.surface))
+    return Answer(answer=await report(body.service, actor=body.actor or unnamed, surface=body.surface))
 
 
 @app.get("/digest/{kind}", dependencies=guarded, tags=["agent"])
@@ -385,16 +401,23 @@ async def delete_halt(operator: str | None = Operator) -> dict:
     return _halt(set_halt(False, by=operator))
 
 
-@app.get("/audit", dependencies=guarded, tags=["policy"])
-async def audit(thread_id: str | None = None, limit: int = Query(500, ge=1, le=1000)) -> dict:
-    """The audit log of every action asked for, decided and taken, newest first."""
-    # ponytail: reads the whole log and slices; add LIMIT to audit_log's query if it grows large
-    entries = audit_log(thread_id)[::-1][:limit]
-    return {"entries": [{**e, "args": json.loads(e["args"])} for e in entries]}
-
-
 # Discord DMs are for an admin only; the web server, which knows the signed-in user's role, sets it for one.
 IncludeDM = Query(False, description="Include Discord DM threads (`list_threads`). The web server sets it for an admin.")
+
+
+@app.get("/audit", dependencies=guarded, tags=["policy"])
+async def audit(thread_id: str | None = None, limit: int = Query(500, ge=1, le=1000), include_dm: bool = IncludeDM) -> dict:
+    """The audit log of every action asked for, decided and taken, newest first.
+
+    The rows of Discord DM runs (their actions, and the notes they wrote to memory) only with ``include_dm``,
+    as for the transcripts.
+    """
+    # ponytail: reads the whole log and slices; add LIMIT to audit_log's query if it grows large
+    entries = audit_log(thread_id)[::-1]
+    if not include_dm:
+        hidden = admin_only({e["thread_id"] for e in entries})
+        entries = [e for e in entries if e["thread_id"] not in hidden]
+    return {"entries": [{**e, "args": json.loads(e["args"])} for e in entries[:limit]]}
 
 
 @app.get("/threads", dependencies=guarded, tags=["conversations"])

@@ -77,12 +77,31 @@ def test_investigate_passes_the_question_and_who_asked_through(client, monkeypat
     discord = {"actor": "user:discord:42", "surface": "discord-channel"}
     assert client.post("/investigate", json={"question": "and now?", "thread_id": "t1", **discord}).status_code == 200
     assert seen == [
-        ("what is down?", "t1", {"actor": "local", "surface": "api"}),  # a caller that named no one
+        ("what is down?", "t1", {"actor": "anonymous", "surface": "api"}),  # a caller that named no one
         ("and now?", "t1", discord),
     ]
-    # The service identity and the schedule surface are the tick's own; a client cannot claim them.
-    for claim in ({"actor": "service:power-aiops"}, {"actor": "able"}, {"surface": "schedule"}):
+    # The service identity, `local` and the schedule surface are the server's to give; a client cannot claim them.
+    for claim in ({"actor": "service:power-aiops"}, {"actor": "able"}, {"actor": "local"}, {"surface": "schedule"}):
         assert client.post("/investigate", json={"question": "q", **claim}).status_code == 422
+
+
+def test_only_a_loopback_call_with_no_api_key_set_is_local(client, monkeypatch):
+    seen = []
+
+    async def _fake(question, thread_id=None, interrupt=False, **who):
+        seen.append(who["actor"])
+        return "ok"
+
+    monkeypatch.setattr(api, "investigate", _fake)
+    monkeypatch.setattr(api, "report", AsyncMock(return_value="ok"))
+    for host in ("127.0.0.1", "::1"):
+        TestClient(api.app, client=(host, 5000)).post("/investigate", json={"question": "q"})
+    TestClient(api.app, client=("192.168.88.10", 5000)).post("/investigate", json={"question": "q"})
+    monkeypatch.setattr(api.settings, "api_key", "k")
+    TestClient(api.app, client=("127.0.0.1", 5000)).post("/investigate", json={"question": "q"}, headers={"X-API-Key": "k"})
+    assert seen == ["local", "local", "anonymous", "anonymous"]
+    TestClient(api.app, client=("127.0.0.1", 5000)).post("/report", json={"service": "loki"}, headers={"X-API-Key": "k"})
+    assert api.report.await_args.kwargs["actor"] == "anonymous"
 
 
 def test_report_passes_the_service_through(client, monkeypatch):
@@ -225,8 +244,8 @@ def test_the_halt_is_persisted_and_logged_with_who_set_it(client):
     assert client.delete("/halt", headers=who).json() == {"halted": False}
     entries = client.get("/audit").json()["entries"][::-1]
     assert [(e["event"], e["actor"], e["agent_id"], e["target"]) for e in entries] == [
-        ("halt", "able@example.com (admin)", "power-aiops", "agent"),
-        ("unhalt", "able@example.com (admin)", "power-aiops", "agent"),
+        ("halt", "user:able@example.com", "power-aiops", "agent"),
+        ("unhalt", "user:able@example.com", "power-aiops", "agent"),
     ]
 
 

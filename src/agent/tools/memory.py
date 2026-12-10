@@ -12,6 +12,7 @@ import os
 import re
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import quote
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolCallId, tool
@@ -29,10 +30,16 @@ _HEADING = re.compile(r"^## (.+?)[ \t]*$", re.MULTILINE)
 def _file(scope: str, config: RunnableConfig) -> Path | str:
     """The scope's file, created empty on first use, or why this run has none."""
     if scope == "user":
-        actor = str(config.get("configurable", {}).get("actor", ""))
-        if not actor or actor.startswith("service:"):
+        configurable = config.get("configurable", {})
+        actor = str(configurable.get("actor", ""))
+        # A person (`user:...`, or `local` at the machine), not the service or a caller who named no one.
+        if not (actor.startswith("user:") or actor == "local"):
             return "This run has no person on it, so there is no user memory to use."
-        path = MEMORY_DIR / "users" / f"{re.sub(r'[^\w@.:+-]', '_', actor)}.md"
+        # Notes may come from the person's DMs, and a channel's reply is posted for everyone there.
+        if configurable.get("surface") == "discord-channel":
+            return "User memory is not used in a shared Discord channel; ask in a DM or the web chat."
+        # Percent-encoded, so two actors never share a file (`a/b` and `a_b` stay apart).
+        path = MEMORY_DIR / "users" / f"{quote(actor, safe='@:+')}.md"
     elif scope in ("agent", "org"):
         path = MEMORY_DIR / f"{scope}.md"
     else:
