@@ -152,6 +152,11 @@ class WatchRequest(BaseModel):
     container: str = Field(min_length=1, max_length=200)
 
 
+class Post(BaseModel):
+    channel_id: int
+    body: str = Field(min_length=1, max_length=100_000)
+
+
 class Answer(BaseModel):
     answer: str
 
@@ -517,6 +522,14 @@ async def remove_from_watchlist(container: str) -> dict:
 async def get_outbox() -> dict:
     """What the API has for Discord that is not posted yet, oldest first: alerts, status, digests, replies."""
     return {"rows": outbox.pending()}
+
+
+@app.post("/outbox", dependencies=guarded, status_code=201, tags=["discord"])
+async def put_outbox(body: Post) -> dict:
+    """Queue plain text for a channel: a slash command's answer that came back after Discord's 15-minute
+    follow-up window, so the bot can no longer reply to the command itself."""
+    outbox.put(body.channel_id, body.body)
+    return {"channel_id": body.channel_id}
 
 
 @app.post("/outbox/{row_id}/delivered", dependencies=guarded, tags=["discord"])

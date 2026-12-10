@@ -245,8 +245,9 @@ channel's own thread back to that channel (a `chat` reply as plain text, the
 rest as embeds). The dream posts nothing. A heartbeat or follow-up run that
 called `stay_quiet` posts nothing. A run that raised posts the error instead. A
 run that pauses for approval posts where to approve it; the web's later
-decision answers in the web only. Any other run answers whoever waits on it,
-or the clients following its thread.
+decision answers in the web only. A halt that stops `chat` runs, in flight or
+queued, posts the halt sentence once in each of their channels. Any other run
+answers whoever waits on it, or the clients following its thread.
 
 ### Delegated runs
 

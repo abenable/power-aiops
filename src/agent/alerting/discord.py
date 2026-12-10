@@ -1,6 +1,7 @@
 """Send alert and report messages to a Discord channel, and post the outbox the API process fills."""
 
 import logging
+from datetime import UTC, datetime, timedelta
 
 import discord
 
@@ -9,6 +10,9 @@ from agent.bot.utils import api_request
 logger = logging.getLogger(__name__)
 
 _COLORS = {"info": 0x3498DB, "warning": 0xE67E22, "critical": 0xE74C3C}
+# The bot polls every 2 s, so a row this old waited for the bot, the API or Discord to come back.
+LATE = timedelta(minutes=1)
+_posted: set[int] = set()  # rows posted whose delivered mark has not reached the API yet
 
 
 def _for_good(exc: discord.DiscordException) -> bool:
@@ -98,14 +102,30 @@ async def post_text(channel_id: int, body: str, bot: discord.Client) -> bool:
     return True
 
 
+def _body(row: dict) -> str:
+    """A row's text. Discord shows when a message was posted, so a row posted late first says when it was written."""
+    at = datetime.fromisoformat(row["at"]).replace(tzinfo=UTC)  # SQLite's datetime('now'), in UTC
+    if discord.utils.utcnow() - at < LATE:
+        return row["body"]
+    return f"*From <t:{int(at.timestamp())}:f>, posted late.*\n{row['body']}"
+
+
 async def post_outbox(bot: discord.Client) -> None:
     """Post every row the API put on the outbox (``GET /outbox``). A row whose post fails stays for the next
     round, unless its channel is gone or closed to the bot, at the fetch or at the send: retrying that
-    would only fill the log channel."""
+    would only fill the log channel.
+
+    Delivery is at least once. A row is marked delivered after its post; when that mark fails (the API is
+    restarting), the bot keeps the row's id and marks it again before it fetches the outbox, so a failed
+    mark does not post the row twice. Only a bot restart between a post and its mark posts it again."""
 
     async def delivered(row_id: int) -> None:
-        await api_request("POST", f"/outbox/{row_id}/delivered")
+        _posted.add(row_id)
+        await api_request("POST", f"/outbox/{row_id}/delivered")  # raises: the next round marks it first
+        _posted.discard(row_id)
 
+    for row_id in sorted(_posted):
+        await delivered(row_id)
     for row in (await api_request("GET", "/outbox")).json()["rows"]:
         if bot.get_channel(row["channel_id"]) is None:
             try:
@@ -116,12 +136,12 @@ async def post_outbox(bot: discord.Client) -> None:
                 continue
             except discord.DiscordException:
                 continue
+        body = _body(row)
         if row["severity"]:
-            sent = await send_alert(row["channel_id"], row["body"], bot, severity=row["severity"], title=row["title"])
+            sent = await send_alert(row["channel_id"], body, bot, severity=row["severity"], title=row["title"])
         elif not row["title"]:
-            sent = await post_text(row["channel_id"], row["body"], bot)
+            sent = await post_text(row["channel_id"], body, bot)
         else:
-            body = row["body"]
             chunks = [body[i : i + 3900] for i in range(0, len(body), 3900)] or [body]
             sent = await post_report(row["channel_id"], row["title"], chunks, bot)
         if sent:
