@@ -78,6 +78,13 @@ def delegated_by(thread_id: str) -> str | None:
     return row[0] if row else None
 
 
+def paused_as(thread_id: str) -> tuple[str | None, str, str] | None:
+    """The kind, actor and surface of the last run on ``thread_id``: the one a decision resumes. None when it has none."""
+    with _db() as db:
+        return db.execute("SELECT kind, actor, surface FROM runs WHERE thread_id = ? ORDER BY at DESC, rowid DESC",
+                          (thread_id,)).fetchone()
+
+
 class Halted(Exception):
     """The agent is halted, so the supervisor refused the run."""
 

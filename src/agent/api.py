@@ -316,9 +316,14 @@ async def tools() -> dict:
 # guarded routes, so it is trusted as far as the API key is: whoever holds the key, or anyone without one.
 Operator = Header(default=None, alias="X-Operator", max_length=320)
 
+# Discord DMs are for an admin only; the web server, which knows the signed-in user's role, sets it for one.
+IncludeDM = Query(False, description="Include Discord DM threads (`list_threads`). The web server sets it for an admin.")
+
 
 @app.post("/investigate/stream", dependencies=guarded, tags=["agent"])
-async def stream_investigate(body: StreamRequest, operator: str | None = Operator, unnamed: str = Caller) -> StreamingResponse:
+async def stream_investigate(
+    body: StreamRequest, operator: str | None = Operator, unnamed: str = Caller, include_dm: bool = IncludeDM
+) -> StreamingResponse:
     """The same investigation as ``/investigate``, streamed as server-sent events.
 
     The run pauses where the policy holds an action for approval (event ``approval_required``);
@@ -326,7 +331,12 @@ async def stream_investigate(body: StreamRequest, operator: str | None = Operato
     incident-report question instead. The run waits behind one already on the thread, unless
     ``interrupt`` stops that one. A client that disconnects ends this response only;
     ``GET /threads/{thread_id}/stream`` follows the run again.
+
+    Decisions are taken on any thread, not only a web chat's: an incident, a goal check or a Discord DM
+    holds its actions for the web too. A Discord DM is a 404 without ``include_dm``, as for the transcript.
     """
+    if body.thread_id and not include_dm and admin_only([body.thread_id]):
+        raise HTTPException(status_code=404, detail=f"no conversation '{body.thread_id}'")
 
     async def events():
         async for event, data in stream_investigation(
@@ -408,10 +418,6 @@ async def delete_halt(operator: str | None = Operator) -> dict:
     return _halt(set_halt(False, by=operator))
 
 
-# Discord DMs are for an admin only; the web server, which knows the signed-in user's role, sets it for one.
-IncludeDM = Query(False, description="Include Discord DM threads (`list_threads`). The web server sets it for an admin.")
-
-
 @app.get("/audit", dependencies=guarded, tags=["policy"])
 async def audit(thread_id: str | None = None, limit: int = Query(500, ge=1, le=1000), include_dm: bool = IncludeDM) -> dict:
     """The audit log of every action asked for, decided and taken, newest first.
@@ -434,25 +440,10 @@ async def threads(include_dm: bool = IncludeDM) -> dict:
     return {"count": len(found), "threads": found}
 
 
-@app.get("/threads/{thread_id}", dependencies=guarded, tags=["conversations"])
-async def thread(thread_id: str, include_dm: bool = IncludeDM) -> dict:
-    """The full transcript of one conversation, and any tool calls still awaiting approval.
-
-    A Discord DM is a 404 without ``include_dm``, as if it did not exist.
-    """
-    messages = None if not include_dm and admin_only([thread_id]) else await read_thread(thread_id)
-    if messages is None:
-        raise HTTPException(status_code=404, detail=f"no conversation '{thread_id}'")
-    return {
-        "thread_id": thread_id,
-        "messages": messages,
-        "awaiting_approval": await awaiting_approval(thread_id),
-        # In flight, not only waiting: a queued run's question is not in the transcript yet (the web trims after it).
-        "running": thread_id in supervisor.active,
-    }
-
-
-@app.get("/threads/{thread_id}/stream", dependencies=guarded, tags=["conversations"])
+# `:path`: an incident on a node's container is `incident:<node>/<name>`, and the server decodes `%2F` before routing.
+# The routes with a suffix come first, or the bare route would take `<id>/stream` as an id.
+# ponytail: a thread id that itself ends in `/stream` reads as that route; route on raw_path if a container is named so.
+@app.get("/threads/{thread_id:path}/stream", dependencies=guarded, tags=["conversations"])
 async def thread_stream(thread_id: str, after: int | None = Query(None, ge=0), include_dm: bool = IncludeDM) -> Response:
     """Replay the thread's stream events after ``after`` (each frame's ``id``), then follow new ones until
     no run is in flight or waiting on the thread. The events are those of ``/investigate/stream``.
@@ -477,10 +468,28 @@ async def thread_stream(thread_id: str, after: int | None = Query(None, ge=0), i
     )
 
 
-@app.delete("/threads/{thread_id}/run", dependencies=guarded, tags=["conversations"])
+@app.delete("/threads/{thread_id:path}/run", dependencies=guarded, tags=["conversations"])
 async def stop_run(thread_id: str) -> dict:
     """Stop the run in flight on the thread and drop those waiting. The thread keeps its last checkpoint."""
     return {"thread_id": thread_id, "stopped": supervisor.cancel(thread_id)}
+
+
+@app.get("/threads/{thread_id:path}", dependencies=guarded, tags=["conversations"])
+async def thread(thread_id: str, include_dm: bool = IncludeDM) -> dict:
+    """The full transcript of one conversation, and any tool calls still awaiting approval.
+
+    A Discord DM is a 404 without ``include_dm``, as if it did not exist.
+    """
+    messages = None if not include_dm and admin_only([thread_id]) else await read_thread(thread_id)
+    if messages is None:
+        raise HTTPException(status_code=404, detail=f"no conversation '{thread_id}'")
+    return {
+        "thread_id": thread_id,
+        "messages": messages,
+        "awaiting_approval": await awaiting_approval(thread_id),
+        # In flight, not only waiting: a queued run's question is not in the transcript yet (the web trims after it).
+        "running": thread_id in supervisor.active,
+    }
 
 
 @app.get("/watchlist", dependencies=guarded, tags=["watchlist"])

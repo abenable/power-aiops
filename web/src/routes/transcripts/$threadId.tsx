@@ -1,5 +1,6 @@
-import { Link, createFileRoute, notFound, stripSearchParams, useNavigate } from '@tanstack/react-router'
+import { Link, createFileRoute, notFound, stripSearchParams, useNavigate, useRouter } from '@tanstack/react-router'
 import { DownloadIcon, MessagesSquareIcon } from 'lucide-react'
+import { useState } from 'react'
 import { z } from 'zod'
 import { MessageResponse } from '@/components/ai-elements/message'
 import { AuditTable } from '@/components/audit-table'
@@ -14,9 +15,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { formatDate } from '@/lib/format'
-import type { Turn } from '@/lib/transcript'
-import { formatMs, sourceOf, toolStats, turnsOf, wasDenied } from '@/lib/transcript'
-import { getThread, listAudit } from '@/server/functions'
+import type { ToolCall, Turn } from '@/lib/transcript'
+import { formatMs, heldCalls, sourceOf, toolStats, turnsOf, wasDenied } from '@/lib/transcript'
+import { decideHeld, getThread, listAudit } from '@/server/functions'
 
 const search = z.object({
   view: z.enum(['timeline', 'json']).default('timeline').catch('timeline'),
@@ -32,7 +33,7 @@ export const Route = createFileRoute('/transcripts/$threadId')({
       listAudit({ data: { threadId: params.threadId } }).catch(() => []),
     ])
     if (!thread) throw notFound()
-    return { messages: thread.messages, actions }
+    return { messages: thread.messages, actions, awaiting: thread.awaiting_approval }
   },
   head: () => ({ meta: [{ title: 'Power-Aware AIOps Agent · Transcript' }] }),
   component: Transcript,
@@ -57,7 +58,71 @@ function Stat({ label, value, detail }: { label: string; value: string; detail?:
   )
 }
 
-function TurnCard({ turn }: { turn: Turn }) {
+// What a paused run holds. The chat decides for a web chat; every other thread (an incident, a goal check, a report,
+// a Discord DM) is decided here, by the same request. The page reloads once the run stops again.
+function Held({ threadId, calls }: { threadId: string; calls: Array<ToolCall> }) {
+  const router = useRouter()
+  const [decided, setDecided] = useState<Record<string, boolean>>({})
+  const [sending, setSending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  // Every held call is sent at once, as the chat does: a call left out would be rejected.
+  const decide = async (id: string, approved: boolean) => {
+    const decisions = { ...decided, [id]: approved }
+    setDecided(decisions)
+    if (calls.some((c) => !(c.id in decisions))) return
+    setSending(true)
+    setError(null)
+    try {
+      setError((await decideHeld({ data: { threadId, decisions } })).error)
+    } catch (e) {
+      setError((e as Error).message)
+    }
+    setDecided({})
+    setSending(false)
+    await router.invalidate()
+  }
+  return (
+    <Card className="border-primary/50">
+      <CardHeader>
+        <CardTitle>Waiting for approval</CardTitle>
+        <CardDescription>
+          The run is paused until someone decides. The policy checks an approved action again before it runs.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        {calls.map((call) => (
+          <div key={call.id} className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/40 p-3">
+            <code className="font-mono text-sm">{call.name}</code>
+            <code className="min-w-0 truncate font-mono text-xs text-muted-foreground">{JSON.stringify(call.args)}</code>
+            <div className="ml-auto flex shrink-0 gap-2">
+              {call.id in decided ? (
+                <Badge variant="secondary">{decided[call.id] ? 'Approve' : 'Deny'}</Badge>
+              ) : (
+                <>
+                  <Button size="sm" variant="outline" disabled={sending} onClick={() => decide(call.id, false)}>
+                    Deny
+                  </Button>
+                  <Button size="sm" disabled={sending} onClick={() => decide(call.id, true)}>
+                    Approve
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        ))}
+        {sending && <p className="text-sm text-muted-foreground">Sent. The run is going on; this page reloads when it stops.</p>}
+        {error && (
+          <Alert variant="destructive">
+            <AlertTitle>The decision did not go through</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+function TurnCard({ turn, awaiting }: { turn: Turn; awaiting: Array<string> }) {
   const results = new Map(turn.steps.map((s) => [s.call.id, s]))
   return (
     <Card id={`turn-${turn.index}`}>
@@ -92,19 +157,20 @@ function TurnCard({ turn }: { turn: Turn }) {
               {message.tool_calls?.map((call) => {
                 const step = results.get(call.id)
                 const denied = wasDenied(step?.result)
-                const failed = !step?.result || step.result.status === 'error'
+                const held = awaiting.includes(call.id)
+                const failed = !held && (!step?.result || step.result.status === 'error')
                 return (
                   <Tool key={call.id} className="mb-0">
                     <ToolHeader
                       type="dynamic-tool"
                       toolName={call.name}
-                      state={denied ? 'output-denied' : failed ? 'output-error' : 'output-available'}
+                      state={held ? 'approval-requested' : denied ? 'output-denied' : failed ? 'output-error' : 'output-available'}
                       title={`${call.name} · ${formatMs(step?.latencyMs ?? null)}`}
                     />
                     <ToolContent>
                       <ToolInput input={call.args} />
                       <ToolOutput
-                        output={failed ? undefined : <pre className="p-3 font-mono whitespace-pre-wrap">{step?.result?.content}</pre>}
+                        output={failed || held ? undefined : <pre className="p-3 font-mono whitespace-pre-wrap">{step?.result?.content}</pre>}
                         errorText={failed ? (step?.result?.content ?? 'No result was recorded.') : undefined}
                       />
                     </ToolContent>
@@ -116,7 +182,7 @@ function TurnCard({ turn }: { turn: Turn }) {
         })}
         {turn.outcome === 'no answer' && (
           <p className="text-sm text-muted-foreground">
-            No final answer was recorded. The run timed out, failed before answering, or was stopped.
+            No final answer was recorded. The run timed out, failed before answering, was stopped, or waits for approval.
           </p>
         )}
       </CardContent>
@@ -125,7 +191,7 @@ function TurnCard({ turn }: { turn: Turn }) {
 }
 
 function Transcript() {
-  const { messages, actions } = Route.useLoaderData()
+  const { messages, actions, awaiting } = Route.useLoaderData()
   const { threadId } = Route.useParams()
   const { view, turn } = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
@@ -141,6 +207,7 @@ function Transcript() {
   const shown = turn ? turns.filter((t) => t.index === turn) : turns
   const origin = sourceOf(threadId)
   const json = JSON.stringify({ thread_id: threadId, messages }, null, 2)
+  const held = heldCalls(messages, awaiting)
 
   return (
     <div className="flex min-h-dvh flex-col">
@@ -172,6 +239,8 @@ function Transcript() {
             </span>
           </p>
         </div>
+
+        {held.length > 0 && <Held threadId={threadId} calls={held} />}
 
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
           <Stat label="Turns" value={String(turns.length)} detail={`${answered} answered · ${failed} failed · ${turns.length - answered - failed} no answer`} />
@@ -250,7 +319,7 @@ function Transcript() {
           </div>
           <TabsContent value="timeline" className="flex flex-col gap-4 pt-4">
             {shown.map((t) => (
-              <TurnCard key={t.index} turn={t} />
+              <TurnCard key={t.index} turn={t} awaiting={awaiting} />
             ))}
           </TabsContent>
           <TabsContent value="json" className="pt-4">

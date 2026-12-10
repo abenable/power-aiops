@@ -11,7 +11,7 @@ from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
 from agent.memory import thread_config
-from agent.runtime import STOPPED, Busy, Halted, delegated_by, supervisor
+from agent.runtime import STOPPED, Busy, Halted, delegated_by, paused_as, supervisor
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS
 
@@ -98,11 +98,11 @@ def reply(state, thread_id: str) -> str:
     scheduled and incident runs that the runtime puts on the outbox.
     """
     if waiting := _awaiting(state):
-        # Only the web chat can approve, and it lists every thread, this one included.
+        # Only the web can approve: in the chat for its own threads, on the transcript page for every other.
         held = ", ".join(f"`{c['name']}` on `{c['args'].get('container', '?')}`" for c in waiting)
         return discordify(
-            f"Waiting for the operator's approval: {held}. Approve or reject it in the web chat, "
-            f"conversation `{thread_id}`."
+            f"Waiting for the operator's approval: {held}. Approve or reject it in the web app, "
+            f"conversation `{thread_id}` (History)."
         )
     answer = _text(state.values["messages"][-1].content)
     return discordify(scrub(answer)) if answer else "The model returned an empty answer."
@@ -204,15 +204,20 @@ async def stream_investigation(
     The run pauses where the policy holds an action for a person's approval. To resume it, pass
     ``decisions`` (tool call id -> approved) instead of a question; a call left out is rejected.
     ``by`` names who decided, for the audit log; ``actor`` and ``surface`` who the run is for and where.
+    A decision carries on the run it paused as that run: its kind, actor and surface, so an incident's
+    reply still goes to the incident channel and a DM's to the DM. The person who decided is ``by``.
 
     The run belongs to the thread, not to this stream: a client that leaves ends the stream and
     the run goes on (``GET /threads/{id}/stream`` follows it again). On a Discord channel's thread
     the reply also goes to that channel.
     """
+    kind = None
+    if decisions is not None and thread_id and (paused := paused_as(thread_id)):
+        kind, actor, surface = paused
     config = thread_config(thread_id, actor=actor, surface=surface)
     thread = config["configurable"]["thread_id"]
-    if thread.isdigit():
-        config["configurable"]["kind"] = "chat"
+    if kind or thread.isdigit():
+        config["configurable"]["kind"] = kind or "chat"
     logger.info("streaming investigation [thread=%s]: %s", thread, (question or "resuming")[:200])
     try:
         state = await (await get_agent()).aget_state(config)

@@ -3,9 +3,10 @@
 import asyncio
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 
 from agent import agent as agent_mod
@@ -234,3 +235,59 @@ def test_the_audit_rows_of_discord_dm_runs_are_for_an_admin_only(monkeypatch):
     assert threads("?include_dm=true") == ["web-9", "222", "bg:111:1", "111"]
     assert threads("?thread_id=111") == []
     assert threads("?thread_id=111&include_dm=true") == ["111"]
+
+
+def test_a_thread_whose_id_has_a_slash_is_served_followed_and_stopped(monkeypatch):
+    """An incident on a node's container is `incident:<node>/<name>`, and the server decodes `%2F` before routing."""
+    monkeypatch.setattr(api.settings, "api_key", "")
+    use_fake_llm(monkeypatch, FlatLLM("nginx is back."))
+    asyncio.run(investigate.investigate("is nginx up?", "incident:pi1/nginx"))
+    client = TestClient(api.app)
+    path = "/threads/incident:pi1%2Fnginx"
+
+    shown = client.get(path).json()
+    assert shown["thread_id"] == "incident:pi1/nginx" and shown["messages"][-1]["content"] == "nginx is back."
+    with client.stream("GET", f"{path}/stream?after=0") as r:
+        assert r.status_code == 200 and "nginx is back." in r.read().decode()
+    assert client.delete(f"{path}/run").json() == {"thread_id": "incident:pi1/nginx", "stopped": 0}
+
+
+@pytest.mark.parametrize(
+    ("thread", "kind", "actor", "surface", "channel"),
+    [
+        ("incident:loki", "incident", "service:power-aiops", "schedule", 20),
+        ("111222333444555666", None, "user:discord:42", "discord-dm", 111222333444555666),
+    ],
+)
+def test_the_web_decides_on_an_action_held_on_a_thread_it_opens_read_only(monkeypatch, thread, kind, actor, surface, channel):
+    """An incident or a Discord DM holds its action for the web. The decision resumes the run as the run it
+    paused (its kind, actor and surface), so the reply goes where that run's would; the audit names who decided.
+    A DM stays for an admin: without `include_dm` it does not exist."""
+    from agent import outbox, policy
+
+    monkeypatch.setattr(api.settings, "api_key", "")
+    monkeypatch.setattr(runtime.settings, "discord_incident_channel_id", 20)
+    calls: list[str] = []
+    _held_restart(monkeypatch, calls, "Restarted `api`.")
+
+    async def paused():
+        await runtime.supervisor.submit({"messages": [HumanMessage(content="restart the api")]},
+                                        runtime._config(thread, kind, actor, surface))
+
+    asyncio.run(paused())
+    client = TestClient(api.app, headers={"X-Operator": "op@example.com (operator)"})
+    decide = {"thread_id": thread, "decisions": {"call-1": True}, "actor": "user:op@example.com", "surface": "web"}
+    query = "?include_dm=true" if surface == "discord-dm" else ""
+    if query:
+        assert client.post("/investigate/stream", json=decide).status_code == 404
+        assert calls == []
+    with client.stream("POST", f"/investigate/stream{query}", json=decide) as r:
+        names = [f.split("\n")[0].removeprefix("event: ") for f in r.read().decode().split("\n\n") if f]
+
+    assert names == ["tool_result", "token", "done"] and calls == ["api"]
+    assert [(r["event"], r["actor"]) for r in policy.audit_log(thread)] == [
+        ("asked", actor), ("approved", "user:op@example.com"), ("started", actor), ("done", actor)]
+    with runtime._db() as db:
+        assert db.execute("SELECT kind, actor, surface FROM runs WHERE thread_id = ? ORDER BY at, rowid",
+                          (thread,)).fetchall() == [(kind, actor, surface), (kind or "chat", actor, surface)]
+    assert (outbox.pending()[-1]["channel_id"], outbox.pending()[-1]["body"]) == (channel, "Restarted `api`.")
