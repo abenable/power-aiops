@@ -1,4 +1,4 @@
-"""LangChain tools the LLM can call, grouped by backend: docker, nodes, prometheus, loki, network, and the acting tools the policy gates."""
+"""LangChain tools the LLM can call, grouped by backend: docker, nodes, prometheus, loki, network, the acting tools the policy gates, and the agent's own schedule tools."""
 
 from agent.config.settings import settings
 from agent.tools import network
@@ -13,6 +13,7 @@ from agent.tools.prometheus import (
     query_prometheus,
     query_prometheus_range,
 )
+from agent.tools.schedule import SCHEDULE_TOOLS
 from agent.tools.security import privilege_events, ssh_logins, unexpected_containers
 
 # The security tools join the backend they read: the journal in Loki, or Docker.
@@ -23,7 +24,7 @@ NODE_TOOLS = [list_nodes, node_status, node_inspect, node_journal, read_node_fil
 NETWORK_TOOLS = network.NETWORK_TOOLS
 POWER_TOOLS = [get_power_state, estimate_runtime]
 
-ALL_TOOLS = [*DOCKER_TOOLS, *NODE_TOOLS, *PROMETHEUS_TOOLS, *LOKI_TOOLS, *NETWORK_TOOLS, *ACTION_TOOLS, *POWER_TOOLS]
+ALL_TOOLS = [*DOCKER_TOOLS, *NODE_TOOLS, *PROMETHEUS_TOOLS, *LOKI_TOOLS, *NETWORK_TOOLS, *ACTION_TOOLS, *POWER_TOOLS, *SCHEDULE_TOOLS]
 
 
 def configured_tools() -> list:
@@ -43,6 +44,7 @@ def configured_tools() -> list:
         *NETWORK_TOOLS,
         *(ACTION_TOOLS if load_policy().mode != "observe" else []),
         *(POWER_TOOLS if settings.power_url else []),
+        *SCHEDULE_TOOLS,
     ]
     # Network tools come only at the access level (and with the settings) each needs.
     return [t for t in tools if network.bound(t.name)]
@@ -56,6 +58,7 @@ __all__ = [
     "NODE_TOOLS",
     "POWER_TOOLS",
     "PROMETHEUS_TOOLS",
+    "SCHEDULE_TOOLS",
     "configured_tools",
     "docker_logs",
     "docker_status",

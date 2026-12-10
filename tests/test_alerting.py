@@ -11,7 +11,7 @@ def test_send_alert_uses_embed():
     bot = MagicMock()
     bot.get_channel.return_value = channel
 
-    asyncio.run(send_alert(123, "the message", bot, severity="critical", title="Down"))
+    assert asyncio.run(send_alert(123, "the message", bot, severity="critical", title="Down")) is True
 
     bot.get_channel.assert_called_once_with(123)
     channel.send.assert_awaited_once()
@@ -44,7 +44,7 @@ def test_send_alert_never_raises_on_bad_channel():
         side_effect=discord.HTTPException(MagicMock(), "unknown channel")
     )
 
-    asyncio.run(send_alert(999, "msg", bot))  # must not raise
+    assert asyncio.run(send_alert(999, "msg", bot)) is False  # must not raise
 
 
 def test_send_alert_swallows_send_failure():
@@ -55,7 +55,7 @@ def test_send_alert_swallows_send_failure():
     bot = MagicMock()
     bot.get_channel.return_value = channel
 
-    asyncio.run(send_alert(123, "msg", bot))  # must not raise
+    assert asyncio.run(send_alert(123, "msg", bot)) is False  # must not raise
 
 
 def test_post_report_forum_channel_opens_one_thread_with_all_chunks():
@@ -100,3 +100,41 @@ def test_post_report_never_raises_on_send_failure():
     bot.get_channel.return_value = channel
 
     asyncio.run(post_report(123, "Daily report", ["chunk"], bot))  # must not raise
+
+
+def test_the_outbox_is_posted_once_and_a_failed_post_waits_for_the_next_round():
+    """The API writes alerts and reports to the outbox; the bot posts them and marks them delivered."""
+    import discord
+
+    from agent import outbox
+    from agent.alerting.discord import post_outbox
+
+    outbox.put(1, "Container `loki` is now exited", title="Container down", severity="critical")
+    outbox.put(2, "x" * 5000, title="Daily report")
+    channel = AsyncMock()
+    channel.send.side_effect = [discord.HTTPException(MagicMock(), "gateway down"), None, None, None]
+    bot = MagicMock()
+    bot.get_channel.return_value = channel
+
+    asyncio.run(post_outbox(bot))  # the alert fails, the report (two chunks) goes
+    assert [r["title"] for r in outbox.pending()] == ["Container down"]
+    asyncio.run(post_outbox(bot))
+    assert outbox.pending() == []
+    assert channel.send.await_count == 4
+    assert channel.send.call_args.kwargs["embed"].title == "Container down"
+
+
+def test_an_outbox_row_for_a_missing_channel_is_dropped_and_an_unreachable_one_kept():
+    import discord
+
+    from agent import outbox
+    from agent.alerting.discord import post_outbox
+
+    outbox.put(1, "gone", title="Status")
+    outbox.put(2, "later", title="Daily report")
+    bot = MagicMock()
+    bot.get_channel.return_value = None
+    bot.fetch_channel = AsyncMock(side_effect=[discord.NotFound(MagicMock(), "unknown channel"),
+                                               discord.HTTPException(MagicMock(), "gateway down")])
+    asyncio.run(post_outbox(bot))
+    assert [r["title"] for r in outbox.pending()] == ["Daily report"]

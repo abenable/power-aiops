@@ -15,8 +15,8 @@ Blank is treated as unset for string settings, so a placeholder like
 | `DISCORD_GUILD_ID` | unset | Sync slash commands to one guild (instant) instead of globally (up to an hour). |
 | `DISCORD_ALERT_CHANNEL_ID` | unset | Where down-alerts go. Unset disables them. |
 | `DISCORD_STATUS_CHANNEL_ID` | unset | Where recovery notices and the periodic status snapshot go. Unset disables the snapshot. |
-| `DISCORD_REPORTS_CHANNEL_ID` | unset | Where scheduled digests go. Unset disables them. A forum channel works, and each digest opens its own thread. |
-| `DISCORD_INCIDENT_CHANNEL_ID` | unset | Where an agent investigation is posted when a PromQL rule starts firing. Unset skips the investigation entirely. |
+| `DISCORD_REPORTS_CHANNEL_ID` | unset | Where scheduled digests go, and the replies of the heartbeat and of the agent's own schedules on threads that are not a Discord channel. Unset disables the digests. A forum channel works, and each digest opens its own thread. |
+| `DISCORD_INCIDENT_CHANNEL_ID` | unset | Where the agent's run on an incident is posted when a container, node or endpoint goes down or a rule starts firing. Unset skips the run entirely; the alert still goes out. |
 | `DISCORD_LOG_CHANNEL_ID` | unset | Mirror INFO+ logs into Discord, batched into one message per second. |
 
 ## LLM
@@ -68,7 +68,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `DOCKER_MONITOR` | `false` | Poll containers and alert when one stops. |
 | `DOCKER_NAME_FILTER` | blank | Only track containers whose name contains this. Blank tracks every container. The watch list is added on top either way. |
 | `MONITORED_ENDPOINTS` | blank | Comma-separated `name=url` pairs polled each cycle. Blank disables endpoint probes. `llm=https://llm.marconilab.org/health/liveliness` checks the model endpoint without a key. |
-| `MONITOR_INTERVAL_SECONDS` | `60` | Poll interval. Floored at 10s. |
+| `MONITOR_INTERVAL_SECONDS` | `60` | Interval of the node, container, endpoint and log-rule polls and of the schedule check. Floored at 10s. The PromQL rules and the outage fallback run every 5s regardless. |
 | `PROMETHEUS_ALERT_RULES` | blank | Comma-separated `name=promql` rules, evaluated every 5 s in their own loop, apart from the poll above. A rule fires when its query returns any series. A rule opens at most one investigation every 10 minutes, however often it flaps. Only the first `=` separates the name, so `up == 0` works. A rule can't contain a comma. Rules for the router and internet paths are in [tool-plans/network.md](tool-plans/network.md#probes-and-alert-rules). |
 
 Rules for the testbed's node health, one per line here but joined with commas in
@@ -132,8 +132,9 @@ PROMETHEUS_ALERT_RULES=mains_off=power_mains_up == 0,
 
 The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while mains is off and the
 model can't be reached. It does only what the policy lets run without a person: listing a step
-doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. Its state is
-kept in `data/fallback.json`, beside the database.
+doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. It runs in
+the API process. Its state (the steps fired and the undos owed) is a checkpoint on the thread
+`fallback` in `data/memory.db`.
 
 ## Scheduled digests and status
 
@@ -143,6 +144,11 @@ kept in `data/fallback.json`, beside the database.
 | `WEEKLY_REPORT_WEEKDAY` | `0` (Monday) | Weekday the weekly digest also posts. |
 | `DIGEST_LOOKBACK_DAYS` | `7` | Window the weekly digest covers, and the window of the downtime figure on the goal thread. |
 | `STATUS_INTERVAL_HOURS` | `2` | How often the status snapshot posts. Floored at 1h. |
+
+These are rows in the `schedules` table, with the heartbeat (every 30 minutes);
+see [monitoring.md](monitoring.md#schedules). Each row's next time is worked
+out from these settings when it fires, so a change applies from the fire after
+the next one.
 
 The digest hour is expressed in UTC, not local time, so a deployment in another
 zone has to convert. The weekly digest posts on its weekday in addition to the

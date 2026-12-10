@@ -7,14 +7,17 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
     ToolErrorMiddleware,
     ToolRetryMiddleware,
+    wrap_model_call,
 )
 from langchain.chat_models import init_chat_model
+from langgraph.config import get_config
 
 from agent.config.settings import settings
 from agent.memory import checkpointer
 from agent.policy import PolicyMiddleware, brake
 from agent.tools import ALL_TOOLS, configured_tools
 from agent.tools.actions import ACTIONS
+from agent.tools.schedule import QUIET_KINDS
 
 _LLM_TIMEOUT = 30.0
 
@@ -76,6 +79,15 @@ async def _tool_error(exc: Exception, request) -> str:
     return f"(tool '{request.tool_call['name']}' failed: {exc})"
 
 
+@wrap_model_call
+async def bind_by_kind(request, handler):
+    """Offer ``stay_quiet`` only on heartbeat runs and runs the agent scheduled, from the kind the runtime
+    puts in the run's config. Incident and digest runs, and every run a person started, always answer."""
+    if get_config().get("configurable", {}).get("kind") not in QUIET_KINDS:
+        request = request.override(tools=[t for t in request.tools if getattr(t, "name", "") != "stay_quiet"])
+    return await handler(request)
+
+
 def _build_agent(saver, tools: list, approval: bool = False):
     # The policy pauses the run before an action it sends for confirmation; ``approval``
     # pauses it before every tool call. Either way a person approves or rejects each call.
@@ -92,6 +104,7 @@ def _build_agent(saver, tools: list, approval: bool = False):
             ),
             # Before every model call: the halt and the hourly cap end the run.
             brake,
+            bind_by_kind,
             # Reads only: retrying an action could run it twice.
             ToolRetryMiddleware(max_retries=1, tools=[t for t in tools if t.name not in ACTIONS]),
             ToolErrorMiddleware(aon_error=_tool_error),

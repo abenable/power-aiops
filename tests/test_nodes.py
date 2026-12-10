@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import httpx2 as httpx
 import pytest
@@ -145,21 +145,22 @@ def test_node_tools_are_offered_only_on_a_cluster(cluster, monkeypatch):
 
 
 def test_monitor_alerts_once_when_a_node_goes_down(monkeypatch):
+    from agent import outbox
+
     monkeypatch.setattr(
         monitor, "settings", Settings(_env_file=None, nodes="pi1=h", discord_alert_channel_id=1, discord_status_channel_id=2)
     )
-    send = AsyncMock()
-    monkeypatch.setattr(monitor.discord_alert, "send_alert", send)
     events = []
     monkeypatch.setattr(monitor, "record_event", lambda *a: events.append(a))
-    monitor._node_state.clear()
 
+    downs = []
     for down in (False, True, True, False):
         monkeypatch.setattr(monitor.nodes, "node_rows", AsyncMock(return_value=[{"name": "pi1", "down": down}]))
-        asyncio.run(monitor._poll_nodes(MagicMock()))
+        downs += asyncio.run(monitor._poll_nodes())
 
     assert events == [("pi1", "node", "down"), ("pi1", "node", "up")]
-    assert [c.kwargs["title"] for c in send.call_args_list] == ["Node down", "Node up"]
+    assert [(r["channel_id"], r["title"]) for r in outbox.pending()] == [(1, "Node down"), (2, "Node up")]
+    assert [name for name, _ in downs] == ["pi1"]
 
 
 HOST_COLUMNS = (

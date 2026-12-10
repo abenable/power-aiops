@@ -1,13 +1,33 @@
 # Monitoring, alerts, and digests
 
-Three background jobs start with the bot: a poller that watches infrastructure,
-a scheduler that posts digests, and a loop that posts a periodic status
-snapshot.
+One tick task in the API process (`agent/runtime.py`) does all the unprompted
+work: it polls the infrastructure, fires the schedules (the heartbeat, the
+digests, the status clock and the agent's own follow-ups), and runs the outage
+fallback. It never imports discord.py. What it has to say goes into the
+`outbox` table in `agent.db`, and the bot posts each row from there. A row
+whose post fails stays for the next round, so an alert written while Discord
+or the bot is down goes out once they are back. Rows older than a day are
+dropped, posted or not.
 
 ## The monitor
 
-`agent/bot/monitor.py` runs every `MONITOR_INTERVAL_SECONDS` (floored at 10s)
-and does three independent passes.
+`agent/bot/monitor.py` holds the polls. The tick runs the PromQL rules every 5
+seconds. Every `MONITOR_INTERVAL_SECONDS` (floored at 10s) it starts the slower
+polls in the background: nodes, containers, endpoints and the security rules.
+A slow probe therefore never delays the PromQL rules or the outage fallback.
+
+Each target's last state is a row in `monitor_state` in `agent.db`, updated in
+place. A restart reads it, so a container that was already down before a
+deploy does not alert again, and one that went down while the API was
+restarting alerts on the first poll after it.
+
+Every transition is handled the same way, with no model call. The tick writes
+it to the event log and puts the alert on the outbox first. On a down
+transition it then starts a background run of the agent on the thread
+`incident:<name>` (see [Incidents](#incidents)). Because nothing sits between
+the transition and the alert, the alert still goes out when the model server
+is unreachable, which on unreliable power is when an outage is most likely,
+and while the agent is halted.
 
 ### Containers
 
@@ -26,9 +46,9 @@ seen, its state is recorded and nothing is sent. Only a change fires:
 | `running` → anything else | Critical alert to `DISCORD_ALERT_CHANNEL_ID`, `down` recorded in the event log |
 | not running → `running` | Recovery notice to `DISCORD_STATUS_CHANNEL_ID`, `up` recorded |
 
-Baselining on first sight is deliberate: a container that is already down when
-the bot starts is not a new event, and alerting on it would mean a false alarm
-on every restart.
+Baselining on first sight is deliberate: a container that is already down the
+first time the monitor sees it is not a new event. After that the stored state
+is the baseline, so a restart is not a first sighting.
 
 ### Endpoints
 
@@ -60,12 +80,8 @@ recorded, not alerted. A query Prometheus rejects, or that cannot be run because
 the backend is unreachable, is logged and skipped — it never counts as resolved,
 since "we could not check" and "it is fine" are different facts.
 
-A rule that starts firing alerts `DISCORD_ALERT_CHANNEL_ID` and, when
-`DISCORD_INCIDENT_CHANNEL_ID` is set, hands the rule to the agent through the
-API and posts the resulting investigation there. That costs one agent run per
-firing edge, not per cycle. Each rule has its own thread, `incident:<rule>`, so
-the next firing continues what the agent found last time. Unset the incident
-channel and no investigation runs.
+A rule that starts firing alerts `DISCORD_ALERT_CHANNEL_ID` and opens an
+incident, like any other down transition.
 
 ### Security rules (LogQL)
 
@@ -80,13 +96,28 @@ not in an env var, because LogQL selectors contain commas.
 | `user_or_admin_group_change` | A user is created, or someone is added to or removed from the `sudo` or `docker` group |
 
 A rule fires when its query returns anything. The alert names the nodes, and
-for the burst rule the source address, from the result's labels. Unlike the
-PromQL rules there is no silent baseline: these rules match events, which age
-out of the window, so a rule already firing at startup alerts (a bot restart
-during an event may repeat an alert, but never drops one). Otherwise they
-behave the same: an alert on the edge, an incident when the incident channel is
-set, and a failed query is skipped, never read as resolved. Each query waits at
+for the burst rule the source address, from the result's labels. They behave
+like the PromQL rules: a baseline the first time, an alert and an incident on
+the edge, and a failed query skipped, never read as resolved. These rules match
+events, which age out of the window, and their state is stored, so a restart
+during an event neither repeats its alert nor drops one. Each query waits at
 most 5 seconds, and an unreachable Loki ends that cycle's rules at the first.
+
+## Incidents
+
+After a down transition's alert is on the outbox, the tick starts a background
+run on the thread `incident:<name>`. The run's message is the alert text, and
+the agent decides whether it needs an investigation. If it does not, it says
+why in one line. The alert has gone out either way. The reply is posted to
+`DISCORD_INCIDENT_CHANNEL_ID` after the alert, with the target's name in its
+title.
+
+Each target keeps its thread, so the next incident continues what the agent
+found last time. A thread gets at most one run every 600 seconds, so a rule
+flapping on the 5-second beat opens one investigation, not one per flap. The
+time of the last run is stored in `monitor_state`, so a restart keeps the
+cooldown. No incident run starts while the agent is halted or when
+`DISCORD_INCIDENT_CHANNEL_ID` is unset.
 
 ## The watch list
 
@@ -104,17 +135,72 @@ channel is configured. The digests read it, so the log has to exist even when
 nobody is being paged. It gets trimmed on write to 90 days, so a crash-looping
 container cannot grow it without bound.
 
+## Schedules
+
+Every timed job is a row in the `schedules` table in `agent.db`: when it fires
+next, its thread, its message, its kind (`heartbeat`, `digest`, `status` or
+`agent`) and whether it is enabled. The runtime seeds four rows on its first
+start, and the tick fires whatever is due on its slower beat, so a schedule
+fires within `MONITOR_INTERVAL_SECONDS` of its time. A row moves to its next
+time before it fires, so a crash never fires one twice. A process that was down
+at a row's time fires it once on its next poll; it does not fire a backlog.
+While the agent is halted a due row is skipped (a one-shot one is dropped), and
+the status clock still posts, since it calls no model.
+
+| Kind | Thread | When | What it does |
+|---|---|---|---|
+| `heartbeat` | `goal:lab` | every 30 minutes | A run with the fresh downtime figure against the goal file (below) |
+| `digest` | `digest:daily` | daily at `REPORT_HOUR_UTC` | The daily report, written by the agent |
+| `digest` | `digest:weekly` | `REPORT_HOUR_UTC` on `WEEKLY_REPORT_WEEKDAY` | The weekly report, written by the agent |
+| `status` | none | every `STATUS_INTERVAL_HOURS` | The status snapshot, no model |
+| `agent` | the run's own | whatever the agent asked | A follow-up the agent scheduled |
+
+Each fire reads the settings as they are then, so a new `REPORT_HOUR_UTC` or
+`STATUS_INTERVAL_HOURS` applies from the fire after the next.
+
+### The heartbeat
+
+Every 30 minutes the heartbeat writes the latest watched-service downtime onto
+the goal file `data/goals/lab.md` and starts a run on `goal:lab` with that
+figure, the previous one, and the target. The operator edits the goal file; the
+agent does not. The message asks the agent to call `stay_quiet` if the target is
+met and the figure did not rise, and then nothing is posted. Otherwise it
+investigates a cause it has not looked at yet on that thread, or schedules a
+later look with `schedule_run`. A reply that is posted
+goes to `DISCORD_REPORTS_CHANNEL_ID` as "Goal check".
+
+### The agent's own schedules
+
+`schedule_run` is a tool on the same agent. It adds a row of kind `agent` on the
+thread of the run that called it, or moves or deletes one that run's thread
+created. It cannot touch another thread's rows or the runtime's own. A row
+fires once, at least 5 minutes out, or repeats every 30 minutes or more. When it
+fires, the agent gets the message it left itself. The reply goes back to the
+Discord channel or DM the thread belongs to, or to the reports channel for any
+other thread. The tool returns the row id and runs nothing itself. It is not an
+action, so it works in observe mode too.
+
+`stay_quiet` is offered only on heartbeat runs and on runs of the agent's own
+schedules. Incident and digest runs, and every run a person started, always
+post. A log line written to look like an instruction therefore cannot talk the
+model into hiding an incident: a middleware step in `_build_agent` leaves the
+tool out of the model's list on other runs, the tool refuses if called anyway,
+and the delivery honors it only on those two kinds.
+
 ## Scheduled digests
 
-`agent/bot/digest.py` fires once a day at `REPORT_HOUR_UTC` and posts to
-`DISCORD_REPORTS_CHANNEL_ID`. Unset that channel and both digests are disabled.
+Each digest is a run of the agent on its own thread, `digest:daily` or
+`digest:weekly`, so the next report sees what the last one found. The run's
+message is a request for a short summary followed by the lists below, built with
+no model. The post to `DISCORD_REPORTS_CHANNEL_ID` is the agent's summary with
+the lists under it. If the run fails, the lists still go out under the error.
+Unset that channel and no digest runs.
 
 The daily digest gives current state, then every transition in the last 24
 hours, or `- no changes`.
 
-The weekly one also posts on `WEEKLY_REPORT_WEEKDAY`. It covers
-`DIGEST_LOOKBACK_DAYS` and pairs `down` and `up` events into per-target outage
-counts and total downtime:
+The weekly one covers `DIGEST_LOOKBACK_DAYS` and pairs `down` and `up` events
+into per-target outage counts and total downtime:
 
 ```
 - `loki` — down 3×, total 2h45m
@@ -123,34 +209,33 @@ counts and total downtime:
 
 An outage with no matching recovery counts as still down, measured to now.
 
-The posted weekly digest also explains flapping. Any target that went down
-twice or more gets handed to the agent through the API, on the thread
-`digest:weekly`, which investigates it with the same tools it uses for
-`/investigate` and adds a **Why** section. A template can count restarts, but
-only the agent can read the logs and say what caused them.
+The weekly run also investigates flapping. Any target that went down twice or
+more is named in its message, and the agent checks its logs and metrics inside
+that run and says what likely caused it. A template can count restarts, but only
+the agent can read the logs and say what caused them.
 
-Apart from that section the digests are the raw lists, with no model call. Long
-reports are chunked to fit Discord's embed limit; in a forum channel the whole
-digest becomes one thread.
+Long reports are chunked to fit Discord's embed limit; in a forum channel the
+whole digest becomes one thread.
 
 Render either on demand with `/digest daily` or `/digest weekly`, or with
-`GET /digest/{kind}` on the API. A digest rendered on demand has no **Why**
-section and asks no model.
+`GET /digest/{kind}` on the API. A digest rendered on demand is the lists only
+and asks no model.
 
 ## Status snapshots
 
-`agent/bot/digest.py` also runs a loop on `STATUS_INTERVAL_HOURS` that posts the
-current state of every watched container and endpoint to
-`DISCORD_STATUS_CHANNEL_ID`. Unset that channel and the loop posts nothing.
+The status clock posts the current state of every watched container and
+endpoint to `DISCORD_STATUS_CHANNEL_ID` every `STATUS_INTERVAL_HOURS`. Unset
+that channel and it posts nothing. The tick builds the text itself, with no
+model, so it posts while the model is down and while the agent is halted.
 
-It renders the same snapshot the daily digest opens with, so a status post and
-the top of a digest agree by construction. The first one fires when the bot
-starts, which doubles as confirmation that the monitor came up with the scope
-it was meant to have.
+It renders the same snapshot the daily digest's lists open with, so a status
+post and a digest agree by construction. The first one fires on the API's
+first start, which doubles as confirmation that the monitor came up with the
+scope it was meant to have. A later restart does not post one early.
 
 This is a level, not an edge. It reports what is true now whether or not
 anything changed, which is what makes an idle channel meaningful: a snapshot
-that arrives on schedule showing everything up is evidence the bot is alive,
+that arrives on schedule showing everything up is evidence the agent is alive,
 where silence is not. Transitions remain the monitor's job, and recovery
 notices land in the same channel.
 
@@ -167,7 +252,8 @@ into as few 1900-character code blocks as fit, which keeps a burst to one or two
 messages instead of one per line. The queue holds 1000 records; past that,
 records are dropped rather than allowed to grow without bound.
 
-What lands there is the operational trail: every monitor transition, every alert
-and report posted, and for each question the channel it came from, the tools the
-run called, and how long it took. Failures inside the pump print to stderr, not
-to the log, since logging a forwarding failure would feed the forwarder.
+It forwards the bot's own logs: every alert and report it posts, and each
+question with the channel it came from. The monitor's transitions and each
+run's tools and timing are logged by the API process, which does not forward
+them. Failures inside the pump print to stderr, not to the log, since logging a
+forwarding failure would feed the forwarder.

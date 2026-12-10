@@ -33,7 +33,7 @@ Interactive docs are at `/docs`, the schema at `/openapi.json`.
 | `DELETE` | `/halt` | Lifts the halt, logged as event `unhalt`. A run the halt cancelled is not resumed; the next message on its thread continues it. |
 | `GET` | `/audit?thread_id=&limit=500` | The audit log of actions, newest first: every request for approval, decision, refusal, start and result, and each change of mode or halt. Each entry has `agent_id` (`power-aiops`) and `actor`: the person who acted on the rows a person wrote, empty on the agent's own. `thread_id` narrows it to one conversation; `limit` is 1–1000. |
 | `POST` | `/report` | `{"service": "..."}` → a structured incident report, on the thread `report:<service>`. |
-| `GET` | `/digest/{daily\|weekly}` | Render a digest without waiting for its scheduled hour. |
+| `GET` | `/digest/{daily\|weekly}` | Render a digest's lists without waiting for its scheduled hour, with no model call. The scheduled digest is a run of the agent that adds a summary. |
 | `GET` | `/watchlist` | Containers pinned into monitoring scope. |
 | `POST` | `/watchlist` | `{"container": "..."}` pins one. |
 | `DELETE` | `/watchlist/{name}` | Unpins one. Matching is separator-agnostic. |
@@ -97,10 +97,14 @@ acting tools, and only as the operating policy allows; at `observe` it has none.
 ## Running it alongside the bot
 
 Only the API opens `memory.db`. Conversations are keyed by `thread_id`. The bot
-uses Discord channel ids, `incident:<rule>`, `report:<service>` and
-`digest:weekly`, and the runtime uses `goal:lab`, so pass API thread ids that
-cannot collide with those if you do not want to share their history.
+uses Discord channel ids and `report:<service>`, and the runtime uses
+`incident:<name>`, `digest:daily`, `digest:weekly`, `goal:lab` and `fallback`,
+so pass API thread ids that cannot collide with those if you do not want to
+share their history. `GET /threads` leaves out `fallback`, which holds the
+outage fallback's state, not a conversation.
 
-Compose runs both by default. The bot needs the API for anything that asks the
-agent: without it, mentions and `/investigate` reply with the error. Its alerts,
-status posts and digests do not need the API.
+Compose runs both by default. The API runs the monitor, the schedules and the
+outage fallback, and puts alerts, status posts, digests and incident replies on
+the outbox; the bot posts them. Without the bot nothing reaches Discord, and the
+outbox keeps a day of it. Without the API there are no alerts, and mentions and
+`/investigate` reply with the error.

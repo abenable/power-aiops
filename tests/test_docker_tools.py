@@ -108,4 +108,6 @@ def test_unconfigured_backends_are_left_out_of_the_tool_set(monkeypatch):
         "docker_status",
         "docker_logs",
         "unexpected_containers",
+        "schedule_run",  # the agent's own schedule tools need no backend
+        "stay_quiet",
     ]

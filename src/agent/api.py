@@ -22,6 +22,7 @@ from agent.tools import (
     NODE_TOOLS,
     POWER_TOOLS,
     PROMETHEUS_TOOLS,
+    SCHEDULE_TOOLS,
     configured_tools,
     docker,
     nodes,
@@ -50,7 +51,7 @@ async def require_key(x_api_key: str | None = Header(default=None)) -> None:
 
 @asynccontextmanager
 async def lifespan(_app):
-    """Run the supervisor for the life of the API: it resumes cut-off runs on start."""
+    """Run the supervisor for the life of the API: it resumes cut-off runs and starts the tick."""
     await supervisor.start()
     try:
         yield
@@ -222,6 +223,8 @@ async def tools() -> dict:
             return "network"
         if tool in POWER_TOOLS:
             return "power"
+        if tool in SCHEDULE_TOOLS:
+            return "agent"
         return "docker" if tool in DOCKER_TOOLS else "prometheus" if tool in PROMETHEUS_TOOLS else "loki"
 
     return {

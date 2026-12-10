@@ -5,10 +5,11 @@ import httpx2 as httpx
 from discord import app_commands
 from discord.ext import commands
 
+from agent import outbox
 from agent.bot.digest import build_daily, build_weekly
-from agent.bot.digest import post as post_digest
 from agent.bot.monitor import get_monitored_endpoints
 from agent.bot.utils import api_request, ask, format_container_list, split_discord_text
+from agent.config.settings import settings
 from agent.normalize import AmbiguousName
 from agent.policy import load_policy
 from agent.tools import docker
@@ -88,11 +89,15 @@ def setup_slash_commands(bot: commands.Bot) -> None:
         interaction: discord.Interaction, period: str = "daily", post_to_reports: bool = False
     ):
         await interaction.response.defer()
-        if post_to_reports:
-            await post_digest(interaction.client, period)
-            await interaction.followup.send(f"Posted the {period} report to the reports channel.")
-            return
         body = await (build_weekly() if period == "weekly" else build_daily())
+        if post_to_reports:
+            # The lists only, like the preview; the scheduled run adds the agent's summary.
+            if not settings.discord_reports_channel_id:
+                await interaction.followup.send("No reports channel is set (DISCORD_REPORTS_CHANNEL_ID).")
+                return
+            outbox.put(settings.discord_reports_channel_id, body, title=f"{period.capitalize()} report")
+            await interaction.followup.send(f"Posting the {period} report to the reports channel.")
+            return
         await _send_chunks(interaction, f"**{period.capitalize()} report**\n\n{body}")
 
     @bot.tree.command(name="containers", description="List Docker containers grouped by status")

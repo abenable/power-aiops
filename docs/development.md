@@ -25,7 +25,9 @@ src/agent/
   policy.py         the operating policy: verdicts, PolicyMiddleware, audit log
   workflows/        investigate, report, nl: question in, answer out
   api.py            the HTTP API (optional second entry point)
-  bot/              slash commands, mentions, monitor, digests, status, client
+  runtime.py        the run supervisor and the tick: monitor, schedules, fallback, delivery
+  outbox.py         what the API has for Discord; the bot posts it
+  bot/              slash commands, mentions, client; the monitor, digest and fallback the tick runs
   alerting/         Discord embeds for alerts and reports
   watchlist/        SQLite repository: watch list + event log
 tests/              pytest suite
@@ -75,14 +77,14 @@ The dict exists for exactly that.
 | File | Covers |
 |---|---|
 | `test_investigate.py` | Tool call then answer, no-tool answer, a raising tool fed back, the tool-call limit, LLM failure, the report template and its thread, thread isolation |
-| `test_runtime.py` | The supervisor: resuming a cut-off run while an approval stays parked, stopping runs in flight, a stream client leaving, the halt cancelling and refusing runs and surviving a restart, the API lifespan, the goal thread, and that the bot builds no agent |
+| `test_runtime.py` | The supervisor: resuming a cut-off run while an approval stays parked, stopping runs in flight, a stream client leaving, the halt cancelling and refusing runs and surviving a restart, the API lifespan, the heartbeat on the goal thread, `stay_quiet` and where it is offered, `schedule_run`, the tick while halted, a resumed run keeping its kind, the ticker's two beats, that the bot builds no agent and that the API does not import discord.py |
 | `test_memory.py` | `thread_config`, and a thread surviving a closed connection |
-| `test_monitor.py` | Baseline vs transition, scope, pruning, endpoint probes, event logging |
-| `test_digest.py` | Daily/weekly bodies, downtime pairing, the posted weekly's flap narrative and its thread, scheduling, status snapshots |
+| `test_monitor.py` | Baseline vs transition, the state surviving a restart, scope, pruning, endpoint probes, event logging, alerts on the outbox |
+| `test_digest.py` | Daily/weekly bodies, downtime pairing, the weekly run's flap question, the digest schedules and their delivery, status snapshots |
 | `test_api.py` | Every HTTP route (the halt's included, with who set it), the API-key gate, and the 503-not-500 rule when Docker is down |
-| `test_alert_rules.py` | PromQL rule parsing, firing checks, and the poll loop |
+| `test_alert_rules.py` | PromQL rule parsing, firing checks, the alert before the incident run, the stored cooldown |
 | `test_docker_tools.py`, `test_services.py`, `test_normalize.py` | Tool behaviour, HTTP clients, name matching |
-| `test_summarize.py`, `test_alerting.py`, `test_bot.py`, `test_nl.py`, `test_watchlist.py` | Discord formatting, embeds, command wiring, mentions sent through the API, the watch list |
+| `test_summarize.py`, `test_alerting.py`, `test_bot.py`, `test_nl.py`, `test_watchlist.py` | Discord formatting, embeds, posting the outbox, command wiring, mentions sent through the API, the watch list |
 
 ## Conventions
 

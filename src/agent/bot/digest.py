@@ -1,18 +1,15 @@
-"""Scheduled daily/weekly digests of the watched infrastructure."""
+"""The daily and weekly digests and the status snapshot of the watched infrastructure, with no model call.
 
-import logging
-from datetime import UTC, datetime, time, timedelta
+The runtime's schedules (``agent/runtime.py``) post them: the status snapshot as it is, and each
+digest as a run on ``digest:daily`` or ``digest:weekly`` that starts from ``question()``.
+"""
 
-from discord.ext import tasks
+from datetime import UTC, datetime, timedelta
 
-from agent.alerting import discord as discord_alert
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
-from agent.bot.utils import ask
 from agent.config.settings import settings
 from agent.tools import docker
 from agent.watchlist.repository import events_since, list_watched_containers
-
-logger = logging.getLogger(__name__)
 
 _FLAP_THRESHOLD = 2
 
@@ -112,90 +109,23 @@ async def build_weekly(now: datetime | None = None) -> str:
     return "\n".join(lines)
 
 
-async def _explain(now: datetime) -> str:
-    """The agent's take on whatever flapped, as a ``**Why**`` section; empty when nothing did.
+async def question(kind: str, now: datetime | None = None) -> str:
+    """The message a digest run starts from: what to write, in one paragraph, then the facts.
 
-    Only the posted weekly report asks, on the thread ``digest:weekly``, so the next week's
-    run sees what it found before. Rendering a digest on request stays model-free.
+    A weekly run also investigates whatever went down repeatedly, inside that run.
     """
-    days = settings.digest_lookback_days
-    stats = _downtime(events_since(now - timedelta(days=days)))
-    flapping = sorted(t for t, s in stats.items() if s["outages"] >= _FLAP_THRESHOLD)
-    if not flapping:
-        return ""
-    names = ", ".join(f"`{t}`" for t in flapping)
-    try:
-        why = await ask(
-            f"These targets went down repeatedly in the last {days} days: {names}. "
-            "Check their logs and metrics and give one short paragraph on the likely "
-            "cause and what an operator should do.",
-            thread_id="digest:weekly",
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("weekly narrative failed: %s", exc)
-        why = f"(could not investigate {names}: {exc})"
-    return f"\n\n**Why**\n{why}"
-
-
-async def post(bot, kind: str = "daily", now: datetime | None = None) -> None:
-    """Render one digest and post it to the reports channel."""
-    channel_id = settings.discord_reports_channel_id
-    if not channel_id:
-        logger.info("skipping %s digest: DISCORD_REPORTS_CHANNEL_ID is unset", kind)
-        return
     now = now or datetime.now(UTC)
     if kind == "weekly":
-        body = await build_weekly(now) + await _explain(now)
-        title = f"Weekly report — week ending {now:%Y-%m-%d}"
+        days = settings.digest_lookback_days
+        ask = f"Write the summary of the weekly report, week ending {now:%Y-%m-%d}: a few lines on how the last {days} days went."
+        stats = _downtime(events_since(now - timedelta(days=days)))
+        if flapping := sorted(t for t, s in stats.items() if s["outages"] >= _FLAP_THRESHOLD):
+            names = ", ".join(f"`{t}`" for t in flapping)
+            ask += (f" These went down repeatedly: {names}. Check their logs and metrics and say what likely "
+                    "caused it and what an operator should do.")
+        facts = await build_weekly(now)
     else:
-        body = await build_daily(now)
-        title = f"Daily report — {now:%Y-%m-%d}"
-    chunks = [body[i : i + 3900] for i in range(0, len(body), 3900)] or [body]
-    logger.info("posting %s digest (%d chars) to channel %s", kind, len(body), channel_id)
-    await discord_alert.post_report(channel_id, title, chunks, bot)
-
-
-async def run_tick(bot, now: datetime | None = None) -> None:
-    """One scheduled firing: the daily always, the weekly on its weekday."""
-    now = now or datetime.now(UTC)
-    await post(bot, "daily", now)
-    if now.weekday() == settings.weekly_report_weekday:
-        await post(bot, "weekly", now)
-
-
-def start_digests(bot):
-    """Start the once-a-day digest task."""
-
-    @tasks.loop(time=time(hour=settings.report_hour_utc, tzinfo=UTC))
-    async def _digest():
-        await run_tick(bot)
-
-    _digest.start()
-
-
-async def post_status(bot, now: datetime | None = None) -> None:
-    """Post the current snapshot to the status channel."""
-    channel_id = settings.discord_status_channel_id
-    if not channel_id:
-        logger.info("skipping status update: DISCORD_STATUS_CHANNEL_ID is unset")
-        return
-    now = now or datetime.now(UTC)
-    body = "\n".join(await _snapshot())
-    logger.info("posting status update to channel %s", channel_id)
-    await discord_alert.send_alert(
-        channel_id,
-        body,
-        bot,
-        severity="info",
-        title=f"Status \u2014 {now:%Y-%m-%d %H:%M} UTC",
-    )
-
-
-def start_status(bot):
-    """Start the periodic status snapshot; the first one fires on startup."""
-
-    @tasks.loop(hours=max(settings.status_interval_hours, 1))
-    async def _status():
-        await post_status(bot)
-
-    _status.start()
+        ask = f"Write the summary of the daily report for {now:%Y-%m-%d}: a few lines on what changed and what an operator should look at."
+        facts = await build_daily(now)
+    return (f"{ask} Use the tools only for what the facts below leave open. The lists are posted under "
+            f"your summary as they are, so do not repeat them.\n\n{facts}")

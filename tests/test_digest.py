@@ -1,4 +1,4 @@
-"""Tests for the scheduled daily/weekly infrastructure digests."""
+"""Tests for the daily and weekly digests and the status snapshot, and the schedules that post them."""
 
 import asyncio
 from datetime import UTC, datetime, timedelta
@@ -6,8 +6,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from agent import outbox, policy, runtime
 from agent.bot import digest
+from agent.tools import schedule
 from agent.watchlist.repository import events_since, record_event
+from tests.conftest import RecordingLLM, use_fake_llm
 
 _MONDAY = datetime(2026, 8, 17, 5, 0, tzinfo=UTC)
 
@@ -21,16 +24,31 @@ def quiet_infra(monkeypatch):
 
 
 @pytest.fixture
-def sent(monkeypatch):
-    """Capture (title, chunks) of every report posted."""
-    posted: list[tuple[str, list[str]]] = []
+def reports(monkeypatch):
+    """A reports and a status channel, and the seeded schedules."""
+    monkeypatch.setattr(runtime.settings, "discord_reports_channel_id", 123)
+    monkeypatch.setattr(runtime.settings, "discord_status_channel_id", 456)
+    monkeypatch.setattr(runtime.settings, "report_hour_utc", 5)
+    monkeypatch.setattr(runtime.settings, "weekly_report_weekday", 0)
+    before = _MONDAY - timedelta(hours=1)
+    for kind, thread in (("digest", runtime.DAILY), ("digest", runtime.WEEKLY), ("status", "status")):
+        schedule.seed(kind, thread, runtime._next_digest(thread, before) if kind == "digest" else before)
 
-    async def _capture(_channel, title, chunks, _bot):
-        posted.append((title, chunks))
 
-    monkeypatch.setattr(digest.discord_alert, "post_report", _capture)
-    monkeypatch.setattr(digest.settings, "discord_reports_channel_id", 123)
-    return posted
+def _no_run(*_a, **_kw):
+    raise AssertionError("no run")
+
+
+def _fire(now):
+    async def run():
+        await runtime.fire_due(now)
+        await asyncio.gather(*runtime.supervisor.runs)
+
+    asyncio.run(run())
+
+
+def _posted():
+    return [(r["channel_id"], r["title"], r["body"]) for r in outbox.pending()]
 
 
 def test_daily_reports_no_changes_when_nothing_happened(quiet_infra):
@@ -74,54 +92,68 @@ def test_weekly_counts_an_unclosed_outage_as_still_down():
     assert stats["web"]["downtime"] >= timedelta(hours=2)
 
 
-def test_the_posted_weekly_asks_the_agent_about_a_flapping_target_on_its_thread(quiet_infra, sent, monkeypatch):
+def test_the_weekly_run_is_asked_to_investigate_what_flapped(quiet_infra):
+    asked = asyncio.run(digest.question("weekly", _MONDAY))
+    assert "repeatedly" not in asked and "- no transitions recorded" in asked
     for _ in range(digest._FLAP_THRESHOLD):
         record_event("lab-agent-api", "container", "down")
         record_event("lab-agent-api", "container", "up")
-
-    asked: list[tuple] = []
-
-    async def _fake_ask(question, thread_id=None):
-        asked.append((question, thread_id))
-        return "It runs out of memory."
-
-    monkeypatch.setattr(digest, "ask", _fake_ask)
-    assert "**Why**" not in asyncio.run(digest.build_weekly())  # rendering on request asks no model
-    assert asked == []
-
-    asyncio.run(digest.post(None, "weekly"))
-    body = sent[0][1][0]
-    assert "**Why**\nIt runs out of memory." in body
-    assert "lab-agent-api" in asked[0][0] and asked[0][1] == "digest:weekly"
+    asked = asyncio.run(digest.question("weekly"))
+    first, facts = asked.split("\n\n", 1)
+    assert "These went down repeatedly: `lab-agent-api`. Check their logs and metrics" in first
+    assert "down 2×" in facts
 
 
-def test_weekly_skips_the_narrative_when_nothing_flapped(quiet_infra, sent, monkeypatch):
-    monkeypatch.setattr(digest, "ask", AsyncMock(side_effect=AssertionError("nothing flapped")))
-    record_event("lab-agent-api", "container", "down")
-    asyncio.run(digest.post(None, "weekly"))
-    body = sent[0][1][0]
-    assert "**Why**" not in body
-    assert "down 1×" in body
+def test_the_digests_fire_at_the_report_hour_the_weekly_only_on_its_weekday(quiet_infra, reports, monkeypatch):
+    seen: list[str] = []
+    use_fake_llm(monkeypatch, RecordingLLM(seen, reply="Quiet day.", flat=True))
+
+    def reported():
+        return [t.split(" \u2014")[0] for c, t, _ in _posted() if c == 123]
+
+    _fire(_MONDAY - timedelta(minutes=1))
+    assert reported() == []
+    _fire(_MONDAY)
+    assert sorted(reported()) == ["Daily report", "Weekly report"]
+    # The agent wrote the summary on each digest's own thread; the lists follow it, model-free.
+    body = next(b for _, t, b in _posted() if t.startswith("Daily report"))
+    assert body.startswith("Quiet day.\n\n**Containers**") and "- no changes" in body
+    assert any(s.startswith("Write the summary of the daily report for 2026-08-17") for s in seen)
+
+    _fire(_MONDAY + timedelta(days=1))
+    assert sorted(reported()) == ["Daily report", "Daily report", "Weekly report"]
 
 
-def test_tick_posts_weekly_only_on_the_configured_weekday(quiet_infra, sent, monkeypatch):
-    monkeypatch.setattr(digest.settings, "weekly_report_weekday", 0)
+def test_a_digest_still_posts_its_lists_when_the_run_fails(quiet_infra, reports):
+    from agent.agent import get_agent
 
-    asyncio.run(digest.run_tick(None, _MONDAY))
-    assert [t.split(" —")[0] for t in (title for title, _ in sent)] == [
-        "Daily report",
-        "Weekly report",
-    ]
+    async def run():
+        await runtime._deliver(await get_agent(), runtime._config(runtime.DAILY, "digest"), RuntimeError("model down"))
 
-    sent.clear()
-    asyncio.run(digest.run_tick(None, _MONDAY + timedelta(days=1)))
-    assert [title.split(" —")[0] for title, _ in sent] == ["Daily report"]
+    asyncio.run(run())
+    ((channel_id, title, body),) = _posted()
+    assert channel_id == 123 and title.startswith("Daily report")
+    assert body.startswith("(could not finish this run: model down)\n\n**Containers**") and "- no changes" in body
 
 
-def test_nothing_is_posted_without_a_reports_channel(quiet_infra, sent, monkeypatch):
-    monkeypatch.setattr(digest.settings, "discord_reports_channel_id", None)
-    asyncio.run(digest.run_tick(None, _MONDAY))
-    assert sent == []
+def test_no_digest_runs_without_a_reports_channel_or_while_halted(quiet_infra, reports, monkeypatch):
+    monkeypatch.setattr(runtime.supervisor, "submit", _no_run)
+    monkeypatch.setattr(runtime.settings, "discord_reports_channel_id", None)
+    _fire(_MONDAY)
+    monkeypatch.setattr(runtime.settings, "discord_reports_channel_id", 123)
+    policy.set_halt(True)
+    _fire(_MONDAY + timedelta(days=1))
+    policy.set_halt(False)
+    # Each skipped digest moved on to its next time, so a lifted halt does not fire a backlog.
+    assert all(row["next_at"] > (_MONDAY + timedelta(days=1)).isoformat() for row in schedule.due(_MONDAY + timedelta(days=9)))
+
+
+def test_the_next_digest_follows_the_settings(monkeypatch):
+    monkeypatch.setattr(runtime.settings, "report_hour_utc", 5)
+    monkeypatch.setattr(runtime.settings, "weekly_report_weekday", 2)  # Wednesday
+    assert runtime._next_digest(runtime.DAILY, _MONDAY - timedelta(minutes=1)) == _MONDAY
+    assert runtime._next_digest(runtime.DAILY, _MONDAY) == _MONDAY + timedelta(days=1)
+    assert runtime._next_digest(runtime.WEEKLY, _MONDAY) == _MONDAY + timedelta(days=2)
 
 
 def test_events_since_ignores_anything_before_the_cutoff():
@@ -130,33 +162,20 @@ def test_events_since_ignores_anything_before_the_cutoff():
     assert events_since(datetime.now(UTC) + timedelta(minutes=5)) == []
 
 
-def test_posting_a_report_sends_its_body_to_the_reports_channel(quiet_infra, sent):
-    asyncio.run(digest.post(None, "daily", _MONDAY))
-    assert sent and "no changes" in sent[0][1][0]
-
-
-def test_status_post_carries_the_snapshot(quiet_infra, monkeypatch):
-    """The 2-hourly status update reuses the digest snapshot."""
-    sent: list[tuple[int, str, str]] = []
-
-    async def _capture(channel_id, message, _bot, **kwargs):
-        sent.append((channel_id, message, kwargs.get("title", "")))
-
-    monkeypatch.setattr(digest.discord_alert, "send_alert", _capture)
-    monkeypatch.setattr(digest.settings, "discord_status_channel_id", 456)
-
-    asyncio.run(digest.post_status(None, _MONDAY))
-
-    assert len(sent) == 1
-    channel_id, body, title = sent[0]
-    assert channel_id == 456
+def test_the_status_clock_posts_the_snapshot_with_no_model_even_while_halted(quiet_infra, reports, monkeypatch):
+    """The 2-hourly status update is the digest snapshot as it is."""
+    monkeypatch.setattr(runtime.supervisor, "submit", _no_run)
+    policy.set_halt(True)
+    _fire(_MONDAY - timedelta(minutes=1))
+    ((channel_id, title, body),) = _posted()
+    assert channel_id == 456 and title == "Status \u2014 2026-08-17 04:59 UTC"
     assert "**Containers**" in body and "**Endpoints**" in body
-    assert "2026-08-17 05:00" in title
+    assert outbox.pending()[0]["severity"] == "info"
+    _fire(_MONDAY + timedelta(minutes=30))  # not due again for two hours
+    assert len(_posted()) == 1
 
 
-def test_status_post_skipped_without_a_channel(quiet_infra, monkeypatch):
-    sent = []
-    monkeypatch.setattr(digest.discord_alert, "send_alert", AsyncMock(side_effect=sent.append))
-    monkeypatch.setattr(digest.settings, "discord_status_channel_id", None)
-    asyncio.run(digest.post_status(None, _MONDAY))
-    assert sent == []
+def test_status_post_skipped_without_a_channel(quiet_infra, reports, monkeypatch):
+    monkeypatch.setattr(runtime.settings, "discord_status_channel_id", None)
+    _fire(_MONDAY - timedelta(minutes=1))
+    assert _posted() == []

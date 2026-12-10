@@ -57,7 +57,6 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
     try:
         await supervisor.submit({"messages": [HumanMessage(content=question)]}, config)
         state = await (await get_agent()).aget_state(config)
-        waiting = _awaiting(state)
     except Halted as exc:
         return str(exc)
     except asyncio.CancelledError:
@@ -67,26 +66,32 @@ async def investigate(question: str, thread_id: str | None = None) -> str:
     except Exception as exc:
         logger.exception("investigation failed")
         return f"Investigation failed: {exc}"
-    if waiting:
-        # Only the web chat can approve, and it lists every thread, this one included.
-        held = ", ".join(f"`{c['name']}` on `{c['args'].get('container', '?')}`" for c in waiting)
-        return discordify(
-            f"Waiting for the operator's approval: {held}. Approve or reject it in the web chat, "
-            f"conversation `{config['configurable']['thread_id']}`."
-        )
-    messages = state.values["messages"]
-    answer = _text(messages[-1].content)
+    answer = reply(state, config["configurable"]["thread_id"])
     logger.info(
         "investigation done in %.1fs [thread=%s] tools=%s answer=%d chars",
         time.monotonic() - started,
         thread_id or "-",
-        _tools_used(messages),
+        _tools_used(state.values["messages"]),
         len(answer),
     )
-    if not answer:
-        return "The model returned an empty answer."
-    # Every answer posted to Discord, /investigate, /report and incidents comes through here.
-    return discordify(scrub(answer))
+    return answer
+
+
+def reply(state, thread_id: str) -> str:
+    """What a finished run says to a person: its last message, or the calls it holds for approval.
+
+    Every answer posted to Discord comes through here: /investigate, /report, and the replies of
+    scheduled and incident runs that the runtime puts on the outbox.
+    """
+    if waiting := _awaiting(state):
+        # Only the web chat can approve, and it lists every thread, this one included.
+        held = ", ".join(f"`{c['name']}` on `{c['args'].get('container', '?')}`" for c in waiting)
+        return discordify(
+            f"Waiting for the operator's approval: {held}. Approve or reject it in the web chat, "
+            f"conversation `{thread_id}`."
+        )
+    answer = _text(state.values["messages"][-1].content)
+    return discordify(scrub(answer)) if answer else "The model returned an empty answer."
 
 
 def _halted_run() -> bool:
