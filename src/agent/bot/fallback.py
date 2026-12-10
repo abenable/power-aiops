@@ -21,9 +21,11 @@ neither runs a step again nor loses an undo: a run cut off mid-step is not conti
 next check starts from the last checkpoint.
 """
 
+import json
 import logging
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import TypedDict
 
 import httpx2 as httpx
@@ -187,6 +189,24 @@ async def owed() -> State:
     """The steps fired this outage and the undos still owed, from the last checkpoint."""
     graph = _graph(load_policy).compile(checkpointer=await checkpointer())
     return (await graph.aget_state(thread_config(THREAD))).values
+
+
+async def migrate(path: Path) -> None:
+    """Carry what the fallback kept in ``fallback.json`` before it was a graph (the steps fired, the undos owed)
+    into the graph's state, once, at startup; the file is then renamed ``fallback.json.migrated``."""
+    if not path.exists():
+        return
+    old = json.loads(path.read_text())
+    graph = _graph(load_policy).compile(checkpointer=await checkpointer())
+    config, now = thread_config(THREAD), await owed()
+    fired = now.get("fired", [])
+    state = {"fired": [*fired, *(k for k in old.get("fired", []) if k not in fired)],
+             "undo": [*now.get("undo", []), *old.get("undo", [])]}
+    # As the last node's write: the next check starts a run of its own, as after any check.
+    await graph.aupdate_state(config, state, as_node="restore")
+    path.rename(path.with_name(path.name + ".migrated"))
+    logger.warning("fallback: carried %d fired step(s) and %d undo(s) over from %s",
+                   len(old.get("fired", [])), len(old.get("undo", [])), path.name)
 
 
 async def step(power: dict, policy_now: Callable[[], Policy] = load_policy) -> None:

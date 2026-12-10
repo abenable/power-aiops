@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     max_concurrent_runs: int = 2
     # Model calls allowed across every run in the last hour; the hook in agent/policy.py ends a run at the cap.
     max_model_calls_per_hour: int = 120
+    # Follow-ups one conversation may have waiting at once (schedule_run's rows on its thread).
+    max_follow_ups_per_thread: int = 5
     max_context_tokens: int = 12000
     # Stored on every run, so the runs of a lab and of production are told apart in one log.
     agent_env: str = "production"

@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage
 from agent import api, outbox, policy
 from agent.runtime import supervisor
 from agent.workflows import conversations, nl
-from tests.conftest import QueueLLM, use_fake_llm
+from tests.conftest import QueueLLM, SlowLLM, use_fake_llm
 
 
 class _FakeChannel:
@@ -149,3 +149,18 @@ def test_a_dm_while_halted_is_told_why(monkeypatch):
     asyncio.run(nl.handle_message(_FakeBot(), message))
 
     assert message.replies == [f"Something went wrong answering that: {policy.HALTED}"]
+
+
+def test_a_halt_that_stops_a_dms_runs_says_so_once_in_the_channel(monkeypatch):
+    """The person has only the eyes reaction: without a line from the halt, they would wait for an answer that never comes."""
+    _through_the_api(monkeypatch)
+    use_fake_llm(monkeypatch, SlowLLM())
+
+    async def scenario():
+        await nl.handle_message(_FakeBot(), _FakeMessage("why is loki down?"))
+        await nl.handle_message(_FakeBot(), _FakeMessage("and grafana?"))  # waits behind the first
+        await asyncio.sleep(0.2)
+        await supervisor.halt(by="able@example.com (admin)")
+
+    asyncio.run(scenario())
+    assert [(r["channel_id"], r["title"], r["body"]) for r in outbox.pending()] == [(999, "", policy.HALTED)]

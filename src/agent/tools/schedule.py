@@ -13,7 +13,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from agent.config.settings import DB_PATH
+from agent.config.settings import DB_PATH, settings
 
 KINDS = ("heartbeat", "digest", "status", "agent", "dream")
 # The runs that may stay quiet. Incident and digest runs always post, so a log line written to
@@ -103,6 +103,12 @@ async def schedule_run(
         if not schedule_id:
             if not (message.strip() and in_minutes):
                 return "A new schedule needs `message` and `in_minutes`."
+            waiting = db.execute("SELECT id, next_at, message FROM schedules WHERE kind = 'agent' AND thread_id = ? "
+                                 "ORDER BY next_at", (thread,)).fetchall()
+            if len(waiting) >= settings.max_follow_ups_per_thread:
+                listed = "".join(f"\n- #{r['id']} at {r['next_at'][:16].replace('T', ' ')} UTC: {r['message'][:80]}" for r in waiting)
+                return (f"This conversation already has {len(waiting)} follow-up(s) waiting, the most it may have "
+                        f"(MAX_FOLLOW_UPS_PER_THREAD). Move or delete one first.{listed}")
             cursor = db.execute(
                 "INSERT INTO schedules (next_at, every_minutes, thread_id, message, kind, actor, surface) "
                 "VALUES (?, ?, ?, ?, 'agent', ?, ?)",
