@@ -221,10 +221,15 @@ def test_the_cap_helper_caps_and_lifts_a_pi_clock_and_prints_the_old_setting(tmp
     policy0.mkdir()
     for name, khz in (("scaling_max_freq", 1800000), ("cpuinfo_min_freq", 600000), ("cpuinfo_max_freq", 1800000)):
         (policy0 / name).write_text(f"{khz}\n")
-    env = {"PATH": "/usr/bin:/bin", "POWER_AIOPS_CAP_CPUFREQ": str(tmp_path)}
+    # A copy pointed at the fake tree: the installed helper takes no path from outside.
+    script = (ROOT / "power/power-aiops-cap").read_text()
+    script = script.replace("/sys/devices/system/cpu/cpufreq", str(tmp_path))
+    script = script.replace("/etc/default/power-aiops-cap", str(tmp_path / "none"))
+    copy = tmp_path / "power-aiops-cap"
+    copy.write_text(script)
 
     def cap(level):
-        return subprocess.run([ROOT / "power/power-aiops-cap", level], env=env, capture_output=True, text=True)
+        return subprocess.run(["sh", copy, level], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
 
     assert cap("low").stdout == "max MHz 1800\n" and (policy0 / "scaling_max_freq").read_text() == "600000\n"
     assert cap("full").stdout == "max MHz 600\n" and (policy0 / "scaling_max_freq").read_text() == "1800000\n"

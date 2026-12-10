@@ -12,8 +12,6 @@ JETSON_LOW_MODE=1
 JETSON_FULL_MODE=0
 CPUFREQ=/sys/devices/system/cpu/cpufreq
 [ -r /etc/default/power-aiops-cap ] && . /etc/default/power-aiops-cap
-# Tests only: sudo resets the environment, so this cannot be set through the agent.
-CPUFREQ=${POWER_AIOPS_CAP_CPUFREQ:-$CPUFREQ}
 
 case "${1:-}" in
   low | full) ;;

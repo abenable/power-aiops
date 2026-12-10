@@ -112,6 +112,9 @@ The power service has its own settings (`POWER_HOST`, `POWER_PORT`, `POWER_TOKEN
 not `.env`: `bot` and `api` read `.env`, and the agent must not hold the token that switches
 the supply and relays.
 
+Set `COMPOSE_PROFILES=power` in `ctl`'s `.env` so the auto-deploy's
+`docker compose up -d --build` also builds and restarts the power service.
+
 The power plan's alert rules, for a Prometheus that scrapes the power service (one line in
 `.env`, shown wrapped):
 

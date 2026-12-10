@@ -62,7 +62,8 @@ services:
     restart: unless-stopped
 
   # The power service (power/README.md): mains, battery and relays, on ctl only, so it
-  # starts only with `docker compose --profile power up -d`. Sim backend for now.
+  # starts only with the power profile: COMPOSE_PROFILES=power in ctl's .env, so the
+  # auto-deploy's `docker compose up -d --build` updates it too. Sim backend for now.
   power:
     container_name: power
     image: power-aiops:latest
@@ -73,9 +74,6 @@ services:
     # not hold the token that switches the supply and relays.
     env_file:
       - {path: power.env, required: false}
-    environment:
-      POWER_HOST: ${POWER_HOST:-127.0.0.1}
-      POWER_PORT: ${POWER_PORT:-9300}
     volumes:
       # Its own volume, not ./data: the injection log stays out of the agent's reach.
       - power-data:/app/data

@@ -8,16 +8,21 @@ relays, the supply over Modbus) comes once the power board is wired.
 
 ## Run it
 
-On `ctl`, with Compose (the service has its own profile, so a plain `docker compose up`
-leaves it out):
+On `ctl`, with Compose. The service has its own profile, so a plain `docker compose up`
+leaves it out; `COMPOSE_PROFILES=power` in `ctl`'s `.env` turns it on, so the auto-deploy's
+`docker compose up -d --build` also rebuilds and restarts it.
 
 ```bash
 echo "POWER_TOKEN=$(openssl rand -hex 16)" > power.env   # the operator's token; never in .env
-docker compose --profile power up -d power
+chmod 600 power.env
+echo "COMPOSE_PROFILES=power" >> .env
+docker compose up -d power
 ```
 
 Then set `POWER_URL=http://127.0.0.1:9300` in the agent's `.env` and recreate `bot` and
 `api`. Without Docker: `POWER_TOKEN=... uv run python -m power.service`.
+
+Under Compose, these go in `power.env`.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -109,3 +114,15 @@ a falling voltage can shorten the estimate. Every answer names its source, for e
 `sudo -n /usr/local/sbin/power-aiops-cap low|full`. It sets a Jetson's nvpmodel mode or caps
 a Pi's CPU clock, and prints the old setting. Calibrate it in
 `/etc/default/power-aiops-cap` (`PI_LOW_MHZ`, `JETSON_LOW_MODE`, `JETSON_FULL_MODE`).
+
+Install it on every node but `ctl` (the agent never caps its own host), with a sudoers line
+that lets the agent's SSH user run exactly its two forms. The testbed's `bootstrap.sh` keeps a
+copy and does this; update that copy when this file changes. By hand:
+
+```bash
+sudo install -m 755 power-aiops-cap /usr/local/sbin/power-aiops-cap
+echo 'admin ALL=(root) NOPASSWD: /usr/local/sbin/power-aiops-cap low, /usr/local/sbin/power-aiops-cap full' \
+  | sudo tee /etc/sudoers.d/power-aiops-cap
+sudo chmod 440 /etc/sudoers.d/power-aiops-cap
+sudo visudo -cf /etc/sudoers.d/power-aiops-cap
+```
