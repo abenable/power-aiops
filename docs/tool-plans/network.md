@@ -4,7 +4,7 @@ Draft, 10 Dec 2026. The agent side of phases 1 and 2 is built (`src/agent/tools/
 
 ## 1. What an operator does on this network
 
-The testbed has its own MikroTik RB951 (RouterOS 6.42.3) at 192.168.88.1, with its WAN on campus `ether1`. The nodes are cabled to a gigabit switch on the 12 V rail and have fixed DHCP leases: `ctl` .10, `pi1` .11, `pi2` .12, `pi3` .13, `jetson` .14. Each node also joins the router's "Marconi" SSID at cable+10 (`ctl` .20, `pi1` .21) at route metric 600 against the cable's 100. `ctl` is also on campus wifi (`wlan0`, 10.120.12.42), which is its preferred default route, so the agent reaches the LLM (`llm.marconilab.org`) and Discord over campus wifi and reaches the nodes over the testbed LAN. Since 10 Dec `ctl` is on the testbed tailnet `springbok-shade.ts.net` (100.69.79.54), with its Marconi headscale login (100.64.0.38) kept as a second profile. The cloud VM does not exist yet.
+The testbed has its own MikroTik RB951 (RouterOS 6.42.3) at 192.168.88.1, with its WAN on campus `ether1`. The nodes are cabled to a gigabit switch on the 12 V rail and have fixed DHCP leases: `ctl` .10, `pi1` .11, `pi2` .12, `pi3` .13, `jetson` .14. Each node also joins the router's "Marconi" SSID at cable+10 (`ctl` .20, `pi1` .21) at route metric 600 against the cable's 100. Since 10 Dec `ctl`'s `wlan0` is on the router's "Marconi" SSID (192.168.88.20) rather than campus wifi, so the agent's traffic to the LLM (`llm.marconilab.org`) and Discord leaves through the router's WAN, as the nodes' does. Since 10 Dec `ctl` is on the testbed tailnet `springbok-shade.ts.net` (100.69.79.54), with its Marconi headscale login (100.64.0.38) kept as a second profile. The cloud VM does not exist yet.
 
 The jobs, with what has already gone wrong:
 
@@ -68,7 +68,7 @@ Never cut the agent's path to a node:
 - Dead-man revert: the script first schedules the revert with `systemd-run --on-active=90` (the pattern AGENTS.md already uses for `networkctl reconfigure`), then makes the change. The tool checks from `ctl` that Docker over SSH and a ping to the node's cable address still work, and only then cancels the timer. If the check fails or the agent dies, the revert runs anyway.
 - Refuse a switch to wifi when the wifi probe for that node is failing, and a switch to cable when the cable has no carrier.
 
-Never touch the operator's access: no tool changes sshd, tailscale (`up`, `down`, `logout`, `set`), tailnet ACLs, auth keys or users, the router's configuration beyond the `power-aiops-blocked` address list, or `ctl`'s campus wifi. At the router's `read` level and the tailnet's `local` and `read` levels, RouterOS or Tailscale enforces this, so it does not rest on our code. At the `write` levels it does: section 5 says what each credential could do.
+Never touch the operator's access: no tool changes sshd, tailscale (`up`, `down`, `logout`, `set`), tailnet ACLs, auth keys or users, the router's configuration beyond the `power-aiops-blocked` address list, or `ctl`'s own network settings. At the router's `read` level and the tailnet's `local` and `read` levels, RouterOS or Tailscale enforces this, so it does not rest on our code. At the `write` levels it does: section 5 says what each credential could do.
 
 Always needs approval: every network action in every mode above observe. The router and tailnet actions are in `APPROVAL_ONLY`, so a person approves each call whatever the rules say, and `max_actions_per_incident` still applies. Their policy targets are `address:<ip>` and `tailnet:<device>`.
 
@@ -86,19 +86,21 @@ The agent can hold one of several levels of access to the MikroTik and to the ta
 | `read` | `router_view(table)`: `leases`, `arp`, `interfaces`, `routes`, `resource`, `address-list` | Read the configuration over the API. It cannot reboot the router, change a password, see secrets, or log in over SSH, WinBox, WebFig, Telnet, FTP or the console. |
 | `write` | adds `router_block_address(address, minutes=60)` and `router_unblock_address(address)` | Read and change the whole configuration except users. RouterOS cannot limit write access to one menu, so at this level the router trusts the agent's code to send only the address-list commands below. Choose this level knowing that. |
 
-`router_block_address` adds one entry to the address list `power-aiops-blocked` with a timeout of 1 to 1440 minutes (24 h) and the comment `power-aiops`; RouterOS removes it when the time is up. If the address is already listed, nothing changes. `router_unblock_address` removes the entry. Both are reversible. Before any call to the router, the code refuses:
+`router_block_address` adds one entry to the address list `power-aiops-blocked` with a timeout of 1 to 1440 minutes (24 h) and the comment `power-aiops`; RouterOS removes it when the time is up, and refuses a second entry for an address already listed. `router_unblock_address` removes the entry. Both are reversible, and each logs in once. Before any call to the router, the code refuses:
 
-- anything that is not one IPv4 host address (a network such as `/24`, a hostname, IPv6);
+- anything that is not one IPv4 host address written plainly (a network such as `/24`, a hostname, IPv6, or an address with spaces or leading zeros), so the policy's `address:` target is always the address acted on;
 - anything outside the LAN 192.168.88.0/24, and its network and broadcast addresses;
 - the router (`ROUTER_HOST`);
-- every node's cable address from `NODES` and its wifi address (cable + 10);
-- `ctl`'s own addresses: `NODES` names `ctl` by its Docker socket, so the agent takes the address it reaches the router from, and that address + 10;
-- `PROTECTED_ADDRESSES` (the operator's laptop and the like);
-- any block at all while `NODES` names a node by hostname instead of address, since that node's address cannot be checked.
+- every node in `NODES`, whatever form its target takes (`ssh://`, `tcp://`, `user@host` or a bare host): its cable address and its wifi address (cable + 10);
+- `ctl`: `NODES` names it by its Docker socket, so the agent takes the address it reaches the router from (`ctl`'s cable or wifi address, whichever is in use) and protects that address and the addresses 10 below and above it, so both of `ctl`'s links are covered;
+- `PROTECTED_ADDRESSES`: single addresses or networks such as `192.168.88.96/28`, each protecting every address inside it, separated by commas or spaces;
+- any block at all while `ctl`'s own address is unknown or off the LAN, while `NODES` names a node by hostname instead of address, or while `ROUTER_HOST` or an entry of `PROTECTED_ADDRESSES` does not parse. In the last case the write tools are not offered at all, and the agent logs an error.
+
+Then, in the same login and before the add, it reads the DHCP leases and refuses an address whose lease carries a node's name as its host name (compared in lower case, first label only). That covers a node whose lease is not reserved yet, such as `pi2` on a pool address.
 
 What a block stops: the drop rule below is in the router's `raw` table, so it drops packets the blocked host sends into the router, whether to the internet or to the router itself. Traffic from the router's wifi to the cabled nodes passes through the router's bridge, and the IP firewall sees it only with the bridge setting below; check with the rule's counters. Traffic between devices on the gigabit switch never reaches the router, so a block does not stop it. For a host on the switch, the security plan's per-node `block_address` is the tool.
 
-The client is `librouteros`, which has the challenge login RouterOS used before 6.43 (`async_token`). The testbed's 6.42.3 needs it. After an upgrade to 6.43 or later, change `_router_call` in `tools/network.py` to `async_plain`. The API runs on port 8728 without TLS: with the pre-6.43 login the password itself does not cross the network, but the replies do, in clear, on the testbed LAN.
+The client is `librouteros`, which has the challenge login RouterOS used before 6.43 (`async_token`). The testbed's 6.42.3 needs it. After an upgrade to 6.43 or later, change `_router` in `tools/network.py` to `async_plain`. The API runs on port 8728 without TLS. With the pre-6.43 login the password itself does not cross the network, but someone on the LAN who captures the challenge and the response can try to crack the password offline, so use a long random one; the replies cross the testbed LAN in clear. A login failure is reported with the router's own message or a fixed one, never with any part of the password.
 
 What Able runs on the router, once (RouterOS 6 terminal):
 
@@ -141,7 +143,7 @@ Check the drop rule once: block a test address (the security plan's 192.168.88.5
 | `read` | adds `tailnet_devices()` | An OAuth client with the scopes `devices:core:read` and `devices:routes:read`: list every device with its OS, last seen, authorization, key expiry, tags and subnet routes (advertised and enabled). |
 | `write` | adds `tailnet_deauthorize_device(device)` and `tailnet_authorize_device(device)` | An OAuth client with `devices:core` and `devices:routes:read`. `devices:core` also allows deleting devices, expiring their keys, renaming them and changing their tags and addresses; the agent's code sends only the authorize call. As with the router, choose this level knowing that. |
 
-No level offers ACL or policy-file changes, auth keys, users or DNS: neither OAuth client has those scopes. The two actions are reversible. A device is named as `tailnet_devices` shows it (its MagicDNS name without the domain, or its hostname); an unknown or ambiguous name is refused. Before any API call the code refuses a name in `TAILNET_PROTECTED` (default `ctl`) or the agent's own hostname, and it checks the resolved device's names against the same list before the write call.
+No level offers ACL or policy-file changes, auth keys, users or DNS: neither OAuth client has those scopes. The two actions are reversible. A device is named as `tailnet_devices` shows it (its MagicDNS name without the domain, or its hostname); an unknown or ambiguous name is refused. Before any API call the code refuses a name in `TAILNET_PROTECTED` (default `ctl`) or the agent's own hostname, and it checks the resolved device's names against the same list before the write call. Names are compared in lower case on their first label, so `pentium.hornbill-monitor.ts.net` in the list protects a device named `pentium`.
 
 The API covers a tailnet on Tailscale's own coordination server, such as `ctl`'s `springbok-shade.ts.net`. It does not cover the Marconi headscale. Tailscale's API docs say the authorize call "marks a device as authorized or revokes its authorization", but they describe authorization under the device approval setting and do not say what a revoked device can still reach. Test it on a spare device before relying on it, and check whether device approval must be on.
 
@@ -169,7 +171,7 @@ TAILSCALE_CLIENT_SECRET=
 TAILNET_PROTECTED=ctl,pentium
 ```
 
-`ROUTER_HOST` is also the `router` target of `path_check`, so set it at every level.
+`ROUTER_HOST` is also the `router` target of `path_check`, so set it at every level. The laptop and threadripper are on pool addresses today, so `PROTECTED_ADDRESSES` can cover them only once they have fixed leases (or by listing a whole range of the pool).
 
 ### Probes and alert rules
 
@@ -197,7 +199,7 @@ Each rule returns one series per vantage node. `router_unreachable` from one nod
 Unit tests, no network, following `tests/test_nodes.py`:
 - `network_status` and `interface_status`: fake `prometheus.query` with canned vectors; a missing metric leaves a blank column instead of failing.
 - `path_check`: fake `asyncio.create_subprocess_exec`; assert the argv is fixed, an unknown target is refused without spawning anything, and an SSH failure reads as "unreachable".
-- `router_view`: a fake client returning lists of dicts; an unknown table name is refused.
+- `router_view`: a fake session returning lists of dicts; an unknown table name is refused. A fake RouterOS 6.42 server checks the challenge login.
 - `tailnet_status`: a fixture from a real `tailscale status --json` on `ctl`, with keys and hostnames scrubbed.
 - Policy: `_target()` reads `node`; `prefer_link` on `ctl` is refused in every mode; an action with no target is refused; with the shipped policy `prefer_link` asks in confirm and self-heal.
 - `prefer_link`: the order is schedule revert, change, verify, cancel; a failed verify leaves the timer running.
@@ -216,4 +218,4 @@ Faults on a spare node (never `ctl`):
 4. Do you want any network action at all, or should network faults only be detected and handled with the existing actions and the node plan's shift and exclude?
 5. Should network tasks go into the Harbor dataset before v1 is tagged?
 6. Which node is the spare for fault injection?
-7. Should the agent's LLM traffic stay on campus wifi, or go out through the router's WAN like the nodes? The probes measure whichever path is in use.
+7. The agent's LLM traffic now goes out through the router's WAN like the nodes'. Should it keep a second path (campus wifi) for when the router's WAN is down? The probes measure whichever path is in use.

@@ -77,12 +77,12 @@ The router and tailnet tools are offered only at the access level the agent's cr
 | `ROUTER_HOST` | blank | The MikroTik's address (`192.168.88.1`). Also the `router` target of `path_check`. |
 | `ROUTER_USER` | blank | The agent's RouterOS user. |
 | `ROUTER_PASSWORD` | blank | Its password (ASCII only). Never logged or shown to the model. |
-| `PROTECTED_ADDRESSES` | blank | Comma-separated addresses `router_block_address` never blocks, besides the router, every node's cable and wifi address and the agent's own. |
+| `PROTECTED_ADDRESSES` | blank | Addresses or networks (`192.168.88.96/28`), separated by commas or spaces, that `router_block_address` never blocks, besides the router, every node's cable and wifi address and the agent's own. An entry that does not parse turns the router write tools off and logs an error. |
 | `TAILNET_ACCESS` | `off` | `local` adds `tailnet_status` (needs `NODES`); `read` adds `tailnet_devices`; `write` also adds `tailnet_deauthorize_device` and `tailnet_authorize_device`. `read` and `write` need the OAuth client below. |
 | `TAILSCALE_TAILNET` | `-` | The tailnet's ID for the Tailscale API. `-` is the OAuth client's own tailnet. |
 | `TAILSCALE_CLIENT_ID` | blank | Tailscale OAuth client ID. |
 | `TAILSCALE_CLIENT_SECRET` | blank | Its secret. Never logged or shown to the model. |
-| `TAILNET_PROTECTED` | `ctl` | Comma-separated device names the tailnet actions never touch, besides the host the agent runs on. |
+| `TAILNET_PROTECTED` | `ctl` | Device names, separated by commas or spaces, that the tailnet actions never touch, besides the host the agent runs on. Compared in lower case on the first label, so an FQDN works too. |
 
 Rules for the testbed's node health, one per line here but joined with commas in
 `.env`. A rule must not contain a comma itself, because the setting is split on
