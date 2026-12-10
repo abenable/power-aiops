@@ -90,9 +90,10 @@ characters) naming the person, and the audit log records it in the row's
 `by <operator>`, and an `approved` or `rejected` event's detail starts with it. The web app sends
 the signed-in user as `email (role)`, for example
 `able@example.com (admin)`; the bot's `/stop` sends `discord:<name> (<id>)`.
-The `actor` column stores the web's `email (role)` as `user:<email>`, the actor
-that person's web runs carry, so one person has one name there. An older row
-that holds `email (role)` reads as `user:<email>` too.
+The `actor` column stores the web's `email (role)` as `user:<email>` and the
+bot's `discord:<name> (<id>)` as `user:discord:<id>`, the actors that person's
+runs carry, so one person has one name there. An older row in either form reads
+the same way.
 
 The API cannot check the name. It reads the header only on routes that already
 passed the key check, so it is trusted exactly as far as the key is: when

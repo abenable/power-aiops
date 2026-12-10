@@ -183,6 +183,9 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
     (row,) = [r for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"]
     assert row["thread_id"] == "dream" and row["next_at"] == schedule._at(now + timedelta(days=7))
     schedule.set_next(row["id"], now)  # a week on
+    # A person's own note, here from a DM: the dream would copy it into agent.md, which a shared channel reads.
+    dm = {"configurable": {"thread_id": "9", "actor": "user:discord:42", "surface": "discord-dm"}}
+    _tool("write_memory", dm, scope="user", key="pager", text="My pager is private.")
 
     async def scenario():
         _model(monkeypatch, FlatLLM("Loki ran out of disk."))
@@ -213,6 +216,7 @@ def test_the_weekly_dream_gets_the_audit_the_transitions_and_what_people_wrote(m
         assert "on incident:loki: No: someone stopped loki by hand." in message
         assert "on incident:loki: recovered: the container `loki` is up again" in message
         assert "This alert was just posted" not in message and "Unrelated chat" not in message
+        assert "pager" not in message
         assert outbox.pending() == outbox_before  # the dream posts nothing
         assert [r["next_at"] for r in schedule.due(now + timedelta(days=8)) if r["kind"] == "dream"] == [
             schedule._at(now + timedelta(days=7, minutes=1))]

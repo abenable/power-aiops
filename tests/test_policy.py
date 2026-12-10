@@ -384,8 +384,9 @@ def test_an_actor_written_as_email_and_role_reads_as_the_same_person():
     policy.record("t", _call(call_id="c2"), "done", actor="able@example.com (operator)")
     policy.record("t", _call(call_id="c3"), "done", actor="user:discord:42")
     policy.record("t", _call(call_id="c4"), "done", actor="service:power-aiops")
+    policy.record("t", _call(call_id="c5"), "mode", actor="discord:able (42)")  # the bot's /stop
     assert [r["actor"] for r in policy.audit_log("t")] == [
-        "user:able@example.com", "user:able@example.com", "user:discord:42", "service:power-aiops"]
+        "user:able@example.com", "user:able@example.com", "user:discord:42", "service:power-aiops", "user:discord:42"]
 
 
 def test_lowering_the_mode_stops_an_action_already_approved(monkeypatch):

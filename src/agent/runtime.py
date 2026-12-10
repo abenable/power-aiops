@@ -513,7 +513,8 @@ async def dream_question(now: datetime) -> str:
     since = datetime.fromisoformat(last[0].checkpoint["ts"]) if last else now - DREAM_EVERY
     after = since.isoformat(timespec="seconds")
     audit = [f"- {r['at'][:16]} {r['event']} `{r['action']}` {r['target']} on {r['thread_id']}: {r['detail'][:200]}"
-             for r in audit_log() if r["at"] >= after and r["thread_id"] != DREAM]  # its own edits are in agent.md
+             for r in audit_log() if r["at"] >= after and r["thread_id"] != DREAM  # its own edits are in agent.md
+             and not (r["target"] or "").startswith("memory/users/")]  # a person's own notes, DMs' too, stay theirs
     events = [f"- {e['at'][:16]} `{e['target']}` ({e['kind']}) {e['state']}" for e in events_since(since)]
     said = [f"- {c['at'][:16]} on {c['thread_id']}: {c['content'][:500]}"
             for c in await corrections(since, ("goal:", "incident:"))]

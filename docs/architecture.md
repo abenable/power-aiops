@@ -283,8 +283,9 @@ server sends `web`. The API takes them from the request body and trusts them
 as far as it trusts the API key, as it trusts `X-Operator`; a client cannot
 claim the service actor, `local` or the `schedule` surface. `X-Operator` stays
 the audit's "by" on a decision and is not the run's actor. The audit's `actor`
-column stores the web's `email (role)` as `user:<email>`, so a person's
-decisions and their runs' actions carry the same name.
+column stores the web's `email (role)` as `user:<email>` and the bot's
+`discord:<name> (<id>)` as `user:discord:<id>`, so a person's decisions and
+their runs' actions carry the same name.
 
 A shared Discord channel is not one operator, so a run on `discord-channel`
 gets no action and no network tool. `bind_by_run` leaves them out of the tool

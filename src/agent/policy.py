@@ -308,13 +308,20 @@ def off_surface(name: str) -> bool:
 # Events whose detail a person wrote (a decision's message, a mode change); kept as written.
 _OPERATOR_EVENTS = {"approved", "rejected", "mode", "halt", "unhalt"}
 
-# The web's X-Operator, `email (role)`, which the audit's actor column held before runs carried `user:<email>`.
+# The web's X-Operator, `email (role)`, which the audit's actor column held before runs carried `user:<email>`,
+# and the bot's `/stop`, `discord:<name> (<id>)`, whose runs carry `user:discord:<id>`.
 _WEB_OPERATOR = re.compile(r"^(\S+@\S+) \([^()]*\)$")
+_DISCORD_OPERATOR = re.compile(r"^discord:.+ \((\d+)\)$")
 
 
 def person(actor: str) -> str:
-    """One name for one person: the web's `email (role)` is `user:<email>`, the actor that person's runs carry."""
-    return f"user:{m[1]}" if (m := _WEB_OPERATOR.match(actor)) else actor
+    """One name for one person: the web's `email (role)` is `user:<email>` and the bot's `discord:<name> (<id>)` is
+    `user:discord:<id>`, the actors that person's runs carry."""
+    if m := _WEB_OPERATOR.match(actor):
+        return f"user:{m[1]}"
+    if m := _DISCORD_OPERATOR.match(actor):
+        return f"user:discord:{m[1]}"
+    return actor
 
 
 def _insert(
