@@ -123,6 +123,10 @@ class Settings(BaseSettings):
     # Device names tailnet_deauthorize_device never touches, besides the agent's own host.
     tailnet_protected: str = "ctl"
 
+    # The power service (power/service.py). Blank leaves the power tools, the web's mains and
+    # battery panel and the outage fallback off.
+    power_url: str = ""
+
     @model_validator(mode="before")
     @classmethod
     def _blank_env_to_empty_string(cls, data):

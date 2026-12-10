@@ -40,10 +40,23 @@ class Rule:
 
 
 @dataclass(frozen=True)
+class FallbackStep:
+    """A ``[[power.fallback]]`` step: run ``action`` with ``args`` once charge falls below ``below_soc``."""
+
+    below_soc: float
+    action: str
+    args: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
 class Policy:
     mode: str = "observe"
     max_actions_per_incident: int = 0
     rules: tuple[Rule, ...] = ()
+    # [power]: mains gaps shorter than this are a generator cutover; the steps run only
+    # while the model is unreachable on battery (agent/bot/fallback.py).
+    ride_through_sec: int = 30
+    fallback: tuple[FallbackStep, ...] = ()
 
     def mode_for(self, action: str, target: str) -> tuple[str, bool]:
         """The mode for ``action`` on ``target``, and whether the matching rule names the action itself.
@@ -73,9 +86,43 @@ def _keys(table, allowed: set[str], where: str) -> dict:
     return table
 
 
+# What each fallback step names, and the values it may take (None: any non-empty string).
+_FALLBACK = {
+    "shed_load": {"criticality": ("sheddable", "deferrable")},
+    "set_node_power_cap": {"node": None, "level": ("low", "full")},
+    "power_off_node": {"node": None},
+}
+
+
+def _power(table) -> tuple[int, tuple[FallbackStep, ...]]:
+    table = _keys(table, {"ride_through_sec", "fallback"}, "[power]")
+    ride = table.get("ride_through_sec", 30)
+    if not isinstance(ride, int) or isinstance(ride, bool) or ride < 0:
+        raise ValueError("power.ride_through_sec must be a whole number of seconds, 0 or more")
+    steps = table.get("fallback", [])
+    if not isinstance(steps, list):
+        raise ValueError("power.fallback must be [[power.fallback]] tables")  # noqa: TRY004 - one error type for any malformed policy
+    out = []
+    for i, raw in enumerate(steps, 1):
+        where = f"power.fallback step {i}"
+        action = raw.get("action") if isinstance(raw, dict) else None
+        if action not in _FALLBACK:
+            raise ValueError(f"{where}: action must be one of {', '.join(_FALLBACK)}")
+        raw = _keys(raw, {"below_soc", "action", *_FALLBACK[action]}, where)
+        soc = raw.get("below_soc")
+        if isinstance(soc, bool) or not isinstance(soc, int | float) or not 0 < soc <= 1:
+            raise ValueError(f"{where}: below_soc must be a charge between 0 and 1")
+        for key, allowed in _FALLBACK[action].items():
+            value = raw.get(key)
+            if not (isinstance(value, str) and value) or (allowed and value not in allowed):
+                raise ValueError(f"{where}: {key} must be " + (" or ".join(allowed) if allowed else "a name"))
+        out.append(FallbackStep(float(soc), action, tuple((k, raw[k]) for k in _FALLBACK[action])))
+    return ride, tuple(out)
+
+
 def parse_policy(text: str) -> Policy:
     """A policy from TOML text; ValueError on anything malformed, so a typo never widens it."""
-    data = _keys(tomllib.loads(text), {"mode", "max_actions_per_incident", "rule"}, "the policy")
+    data = _keys(tomllib.loads(text), {"mode", "max_actions_per_incident", "rule", "power"}, "the policy")
     limit = data.get("max_actions_per_incident", 3)
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
         raise ValueError("max_actions_per_incident must be a whole number, 0 or more")
@@ -88,7 +135,7 @@ def parse_policy(text: str) -> Policy:
         if not (isinstance(action, str) and isinstance(target, str)):
             raise ValueError(f"rule {i}: action and target must be strings")  # noqa: TRY004 - one error type for any malformed policy
         rules.append(Rule(action, target, _mode(raw["mode"])))
-    return Policy(_mode(data.get("mode", "observe")), limit, tuple(rules))
+    return Policy(_mode(data.get("mode", "observe")), limit, tuple(rules), *_power(data.get("power", {})))
 
 
 def load_policy(path: Path | None = None) -> Policy:

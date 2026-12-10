@@ -21,6 +21,8 @@ data/log_cursors.json
 
 # Env backups (secrets)
 .env*
+# The power service's operator token
+power.env
 
 # Evaluation: generated tasks and Harbor job output
 eval/tasks/

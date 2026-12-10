@@ -1,0 +1,479 @@
+"""The power plan's first phase: runtime prediction, the power service on its sim backend,
+the power tools and actions, the [power] policy table and the outage fallback."""
+
+import asyncio
+import os
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+from agent import api, policy
+from agent.bot import fallback
+from agent.config.settings import settings
+from agent.policy import FallbackStep, Policy, Rule, parse_policy
+from agent.tools import actions, power
+from agent.workflows import investigate
+from power.runtime import Battery, EnergyCounter, runtime_left, usable_wh
+from power.service import Config, Sim, create_app, load_config
+from tests.conftest import QueueLLM, use_fake_llm
+
+ROOT = Path(__file__).parents[1]
+CURVE = Battery(curve=((10, 60), (30, 50)))
+
+# --- Runtime prediction (power/runtime.py) ---
+
+
+def test_without_a_curve_the_nameplate_estimate_is_used_and_said():
+    assert usable_wh(Battery(), 30) == (42.0, "nameplate estimate")
+    assert runtime_left(Battery(), 21, 0) == (7200, 1.0, "nameplate estimate")
+
+
+@pytest.mark.parametrize(("load", "wh"), [(20, 55), (10, 60), (5, 60), (30, 50), (100, 50)])
+def test_the_curve_is_interpolated_and_held_at_its_ends(load, wh):
+    assert usable_wh(CURVE, load) == (wh, "runtime curve")
+
+
+def test_time_left_takes_the_capacity_factor_and_never_goes_negative():
+    left, soc, _ = runtime_left(Battery(curve=CURVE.curve, capacity_factor=0.5), 20, 11)
+    assert left == pytest.approx((55 * 0.5 - 11) / 20 * 3600) and soc == pytest.approx(0.8)
+    assert runtime_left(Battery(), 20, 100)[:2] == (0, 0)
+
+
+def test_zero_load_has_no_time_limit():
+    assert runtime_left(Battery(), 0, 21) == (None, 0.5, "nameplate estimate")
+
+
+def test_near_cut_off_a_falling_voltage_cuts_the_estimate():
+    falling = [(t, 10.86 - 0.001 * t) for t in range(0, 300, 30)]  # reaches 10.5 V 60 s after the last reading
+    left, _, source = runtime_left(Battery(), 10, 0, falling)
+    assert left == pytest.approx(90) and source == "nameplate estimate, cut by the voltage trend"
+    high = [(t, 12.5 - 0.001 * t) for t in range(0, 300, 30)]  # falling, but nowhere near cut-off
+    assert runtime_left(Battery(), 10, 0, high)[0] == pytest.approx(42 / 10 * 3600)
+
+
+def test_the_energy_counter_integrates_resets_when_full_and_reloads(tmp_path):
+    b = Battery()
+    counter = EnergyCounter.load(tmp_path / "e.json")  # no file yet: a fresh, full battery
+    counter.add(b, 12, 2, 3600)
+    assert counter.used_wh == pytest.approx(24)
+    counter.add(b, 13.6, -1, 3600)  # charge goes back at 85%
+    assert counter.used_wh == pytest.approx(24 - 13.6 * 0.85)
+    counter.save()
+    assert EnergyCounter.load(tmp_path / "e.json").used_wh == pytest.approx(counter.used_wh, abs=1e-3)
+    counter.add(b, 13.6, -0.1, 590)  # at float with a trickle, but not yet 10 minutes
+    assert counter.used_wh > 0
+    counter.add(b, 12.4, 0.5, 1)  # a discharge restarts the 10 minutes
+    counter.add(b, 13.6, -0.1, 599)
+    assert counter.used_wh > 0
+    counter.add(b, 13.6, -0.1, 1)
+    assert counter.used_wh == 0
+
+
+# --- The power service on its sim backend (power/service.py) ---
+
+TOKEN = {"Authorization": "Bearer s3cret", "X-Caller": "injector"}
+
+
+@pytest.fixture
+def service(tmp_path):
+    app = create_app(Config(), tmp_path, "s3cret")
+    return TestClient(app), app.state.sim
+
+
+def test_changes_need_the_token_and_reads_do_not(service, tmp_path):
+    client, _ = service
+    for method, path, body in [
+        ("post", "/supply", {"on": False}),
+        ("post", "/relays/pi1", {"on": False}),
+        ("post", "/schedule", {"start": "2026-12-11T08:00:00Z", "end": "2026-12-11T12:00:00Z"}),
+        ("delete", "/schedule", None),
+        ("post", "/reset", None),
+        ("get", "/log", None),
+    ]:
+        kw = {"json": body} if body else {}
+        assert client.request(method, path, **kw).status_code == 401, path
+        assert client.request(method, path, headers={"Authorization": "Bearer wrong"}, **kw).status_code == 401, path
+    for path in ("/state", "/runtime?load_w=20", "/schedule", "/metrics"):
+        assert client.get(path).status_code == 200, path
+    # With no token configured at all, no change is accepted.
+    tokenless = TestClient(create_app(Config(), tmp_path / "other", ""))
+    assert tokenless.post("/supply", json={"on": False}, headers={"Authorization": "Bearer "}).status_code == 503
+
+
+def test_an_outage_drains_the_battery_and_every_change_is_logged(service):
+    client, sim = service
+    state = client.get("/state").json()
+    assert state["mains"]["up"] and state["battery"]["soc"] == 1
+    assert state["summary"].startswith("on mains for under a minute, drawing 29 W, if mains failed now, about 1 h 27 min left")
+    assert client.post("/supply", json={"on": False, "reason": "outage"}, headers=TOKEN).json() == {"on": False, "volts": 13.6}
+    for _ in range(30):
+        sim.step(60)
+    state = client.get("/state").json()
+    assert not state["mains"]["up"] and state["mains"]["for_sec"] == 1800 and state["mains"]["losses"] == 1
+    assert state["battery"]["amps"] > 0 and 0.6 < state["battery"]["soc"] < 0.7
+    assert state["transitions"] == [{"up": False, "ago_sec": 1800}]
+    assert state["summary"].startswith("on battery for 30 min, drawing 29 W, about ")
+    # Shedding a node's branch lowers the draw and lengthens the time left.
+    before = state["battery"]["runtime_sec"]
+    assert client.post("/relays/jetson", json={"on": False, "reason": "shed"}, headers=TOKEN).json() == {
+        "node": "jetson", "on": False, "was": True,
+    }
+    for _ in range(2):
+        sim.step(60)
+    assert client.get("/state").json()["battery"]["runtime_sec"] > before
+    assert client.post("/relays/ctl", json={"on": False}, headers=TOKEN).status_code == 403
+    assert client.post("/relays/pi9", json={"on": False}, headers=TOKEN).status_code == 404
+    # /state shows what a lab could observe, never who changed what or why.
+    assert "injector" not in str(state) and "outage" not in str(state)
+    log = client.get("/log", headers=TOKEN).json()["entries"]
+    assert [(e["change"], e["caller"], e["reason"]) for e in log] == [("supply", "injector", "outage"), ("relay", "injector", "shed")]
+    assert log[1]["node"] == "jetson" and log[1]["was"] is True
+    later = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+    assert client.get("/log", params={"since": later}, headers=TOKEN).json()["entries"] == []
+
+
+def test_reset_restores_nominal_with_a_full_battery_and_logs_it(service):
+    client, sim = service
+    client.post("/supply", json={"on": False}, headers=TOKEN)
+    client.post("/relays/pi1", json={"on": False}, headers=TOKEN)
+    for _ in range(10):
+        sim.step(60)
+    state = client.post("/reset", json={"reason": "next task"}, headers=TOKEN).json()
+    assert state["mains"]["up"] and state["battery"]["soc"] == 1 and all(state["relays"].values())
+    assert client.get("/log", headers=TOKEN).json()["entries"][-1]["change"] == "reset"
+
+
+def test_a_brownout_below_the_battery_puts_the_cluster_on_battery_and_shows_in_the_minimum(service):
+    client, sim = service
+    client.get("/metrics")
+    client.post("/supply", json={"on": True, "volts": 11.0, "reason": "brownout"}, headers=TOKEN)
+    sim.step(1)
+    client.post("/supply", json={"on": True, "volts": 13.6}, headers=TOKEN)
+    sim.step(1)
+    metrics = client.get("/metrics").text
+    assert "power_supply_volts_min 11.0" in metrics and "power_mains_loss_total 1" in metrics
+    assert "power_mains_up 1" in metrics and 'power_relay_on{node="pi1"} 1' in metrics
+    assert "power_supply_volts_min 13.6" in client.get("/metrics").text  # the minimum is per scrape
+
+
+def test_a_load_shedding_notice_shows_in_state_and_metrics(service):
+    client, _ = service
+    start = datetime.now(UTC) + timedelta(hours=1)
+    body = {"start": start.isoformat(), "end": (start + timedelta(hours=4)).isoformat(), "source": "Umeme"}
+    assert client.post("/schedule", json=body, headers=TOKEN).status_code == 200
+    assert client.get("/state").json()["next_shedding"]["source"] == "Umeme"
+    assert f"power_shedding_next_start_timestamp_seconds {start.timestamp():.0f}" in client.get("/metrics").text
+    assert client.post("/schedule", json={**body, "end": body["start"]}, headers=TOKEN).status_code == 422
+    client.delete("/schedule", headers=TOKEN)
+    assert client.get("/state").json()["next_shedding"] is None
+    assert [e["change"] for e in client.get("/log", headers=TOKEN).json()["entries"]] == ["schedule", "schedule cleared"]
+
+
+def test_runtime_answers_what_if_and_says_its_source(service):
+    client, _ = service
+    body = client.get("/runtime", params={"load_w": 21}).json()
+    assert body["runtime_sec"] == 7200 and body["summary"] == "At 21 W: about 2 h 0 min left (nameplate estimate), 100% charge"
+    assert client.get("/runtime", params={"load_w": -1}).status_code == 422
+
+
+def test_the_config_file_is_optional_and_a_typo_is_an_error(tmp_path):
+    assert load_config(tmp_path / "absent.toml") == Config()
+    good = tmp_path / "power.toml"
+    good.write_text('speedup = 60\nprotected = ["ctl"]\n[nodes]\nctl = 6\npi1 = 5\n[battery]\ncurve = [[10, 60], [30, 50]]\n')
+    config = load_config(good)
+    assert config.speedup == 60 and config.nodes == {"ctl": 6, "pi1": 5} and config.battery.curve == ((10, 60), (30, 50))
+    good.write_text("[battery]\nnameplate = 84\n")
+    with pytest.raises(ValueError):
+        load_config(good)
+
+
+def test_the_counter_survives_a_restart(tmp_path):
+    sim = Sim(Config(), tmp_path)
+    sim.supply_on = False
+    for _ in range(10):
+        sim.step(60)
+    sim.counter.save()
+    assert Sim(Config(), tmp_path).counter.used_wh == pytest.approx(sim.counter.used_wh, abs=1e-3)
+
+
+# --- The cap helper (power/power-aiops-cap) on a stand-in cpufreq tree ---
+
+
+def test_the_cap_helper_caps_and_lifts_a_pi_clock_and_prints_the_old_setting(tmp_path):
+    policy0 = tmp_path / "policy0"
+    policy0.mkdir()
+    for name, khz in (("scaling_max_freq", 1800000), ("cpuinfo_min_freq", 600000), ("cpuinfo_max_freq", 1800000)):
+        (policy0 / name).write_text(f"{khz}\n")
+    env = {"PATH": "/usr/bin:/bin", "POWER_AIOPS_CAP_CPUFREQ": str(tmp_path)}
+
+    def cap(level):
+        return subprocess.run([ROOT / "power/power-aiops-cap", level], env=env, capture_output=True, text=True)
+
+    assert cap("low").stdout == "max MHz 1800\n" and (policy0 / "scaling_max_freq").read_text() == "600000\n"
+    assert cap("full").stdout == "max MHz 600\n" and (policy0 / "scaling_max_freq").read_text() == "1800000\n"
+    assert cap("high").returncode == 2
+    assert os.access(ROOT / "power/power-aiops-cap", os.X_OK)
+
+
+# --- The power tools and actions ---
+
+
+def test_set_node_power_cap_runs_the_helper_and_returns_the_old_setting(monkeypatch):
+    run = AsyncMock(return_value=(0, "nvpmodel mode 0\n", ""))
+    monkeypatch.setattr(actions.nodes, "run_on_node", run)
+    out = asyncio.run(actions.set_node_power_cap.ainvoke({"node": "jetson", "level": "low"}))
+    run.assert_awaited_once_with("jetson", ["sudo", "-n", "/usr/local/sbin/power-aiops-cap", "low"])
+    assert out == 'Set `jetson` to low power (was: nvpmodel mode 0). Undo with set_node_power_cap(node="jetson", level="full").'
+    assert "must be" in asyncio.run(actions.set_node_power_cap.ainvoke({"node": "jetson", "level": "5W"}))
+    run.return_value = (1, "", "sudo: a password is required")
+    with pytest.raises(RuntimeError, match="password is required"):
+        asyncio.run(actions.set_node_power_cap.ainvoke({"node": "jetson", "level": "full"}))
+    run.side_effect = ValueError("no node named exactly 'jet'; use a name from list_nodes")
+    assert "no node named exactly" in asyncio.run(actions.set_node_power_cap.ainvoke({"node": "jet", "level": "low"}))
+
+
+def _container(name, label, state="running"):
+    node, short = name.split("/")
+    return {"Id": short, "Names": [f"/{short}"], "Node": node, "State": state,
+            "Labels": {"power-aiops.criticality": label} if label else {}}
+
+
+CLUSTER = [
+    _container("pi1/batch", "sheddable"),
+    _container("pi2/render", "sheddable"),
+    _container("pi2/idle", "sheddable", state="exited"),
+    _container("pi1/train", "deferrable"),
+    _container("pi1/db", "critical"),
+    _container("pi1/plain", None),
+    _container("ctl/prometheus", "sheddable"),  # mislabelled: the policy keeps it up
+]
+SHIPPED = (ROOT / "policy.toml").read_text()
+
+
+@pytest.fixture
+def fake_docker(monkeypatch):
+    calls = []
+
+    async def call(c, method, path, **kw):
+        calls.append(path)
+
+    monkeypatch.setattr(actions.docker, "list_containers", AsyncMock(return_value=CLUSTER))
+    monkeypatch.setattr(actions, "_call", call)
+    policy.POLICY_PATH.write_text(SHIPPED.replace('mode = "observe"\n', 'mode = "confirm"\n', 1))
+    return calls
+
+
+def test_shed_load_pauses_only_its_class_and_skips_what_the_policy_protects(fake_docker):
+    out = asyncio.run(actions.shed_load.ainvoke({"criticality": "sheddable"}))
+    assert fake_docker == ["/containers/batch/pause", "/containers/render/pause"]
+    assert out.startswith("Paused 2 sheddable container(s): `pi1/batch`, `pi2/render`. Undo with restore_load")
+    assert "Skipped 1: `ctl/prometheus`" in out
+    assert "(criticality must be" in asyncio.run(actions.shed_load.ainvoke({"criticality": "critical"}))
+    assert "(criticality must be" in asyncio.run(actions.shed_load.ainvoke({"criticality": ""}))
+    assert len(fake_docker) == 2
+
+
+def test_restore_load_resumes_the_paused_containers_of_its_class(fake_docker, monkeypatch):
+    paused = [_container("pi1/batch", "sheddable", "paused"), _container("pi1/train", "deferrable", "paused")]
+    monkeypatch.setattr(actions.docker, "list_containers", AsyncMock(return_value=paused))
+    out = asyncio.run(actions.restore_load.ainvoke({"criticality": "sheddable"}))
+    assert fake_docker == ["/containers/batch/unpause"] and out.startswith("Resumed 1 sheddable container(s)")
+
+
+def test_one_shed_load_call_is_one_action_however_many_it_pauses(fake_docker, monkeypatch):
+    call = {"name": "shed_load", "args": {"criticality": "sheddable"}, "id": "call-s", "type": "tool_call"}
+    use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[call]), AIMessage(content="Done.")]))
+
+    async def run():
+        return [e async for e in investigate.stream_investigation("on battery", "shed")]
+
+    asyncio.run(run())
+    assert len(fake_docker) == 2
+    assert [r["event"] for r in policy.audit_log("shed")] == ["started", "done"]
+    assert policy.audit_log("shed")[0]["target"] == "class:sheddable"
+
+
+def test_the_shipped_policy_keeps_the_power_service_and_asks_before_shedding_deferrable_work():
+    shipped = parse_policy(SHIPPED)
+    raised = Policy("self-heal", 3, shipped.rules)
+    for target in ("power", "ctl/power"):
+        assert policy.decide(raised, "pause_container", target)[0] == "refuse"
+    assert policy.decide(raised, "shed_load", "class:deferrable")[0] == "ask"
+    assert policy.decide(raised, "shed_load", "class:sheddable")[0] == "run"
+    assert policy.decide(raised, "set_node_power_cap", "node:ctl")[0] == "refuse"
+    assert shipped.ride_through_sec == 30
+    assert [(s.below_soc, s.action, dict(s.args)) for s in shipped.fallback] == [
+        (0.5, "shed_load", {"criticality": "sheddable"}),
+        (0.3, "shed_load", {"criticality": "deferrable"}),
+    ]
+
+
+@pytest.mark.parametrize("text", [
+    "[power]\nride_through = 30",
+    "[power]\nride_through_sec = -1",
+    '[power]\n[[power.fallback]]\nbelow_soc = 0.5\naction = "shed_load"\ncriticalty = "sheddable"',
+    '[power]\n[[power.fallback]]\nbelow_soc = 0.5\naction = "shed_load"\ncriticality = "critical"',
+    '[power]\n[[power.fallback]]\nbelow_soc = 1.5\naction = "shed_load"\ncriticality = "sheddable"',
+    '[power]\n[[power.fallback]]\nbelow_soc = 0.5\naction = "restart_container"\ncontainer = "x"',
+    '[power]\n[[power.fallback]]\nbelow_soc = 0.2\naction = "power_off_node"',
+    '[power]\n[power.fallback]\nbelow_soc = 0.2\naction = "power_off_node"\nnode = "pi2"',
+])
+def test_a_malformed_power_table_is_rejected(text):
+    with pytest.raises(ValueError):
+        parse_policy(text)
+
+
+def test_the_power_tools_read_the_services_state(monkeypatch):
+    state = {
+        "mains": {"up": False, "for_sec": 840, "losses": 1, "volts": 0.0, "amps": 0.0},
+        "battery": {"volts": 12.1, "amps": 2.6, "soc": 0.61, "runtime_sec": 3120, "source": "nameplate estimate"},
+        "relays": {"pi1": True, "jetson": False},
+        "transitions": [{"up": False, "ago_sec": 840}],
+        "next_shedding": None,
+        "summary": "on battery for 14 min, drawing 31 W, about 52 min left (nameplate estimate), 61% charge",
+    }
+    seen = []
+
+    async def fake(path, **params):
+        seen.append((path, params))
+        return state if path == "/state" else {"summary": "At 24 W: about 1 h 7 min left (nameplate estimate), 61% charge"}
+
+    monkeypatch.setattr(power, "power_json", fake)
+    out = asyncio.run(power.get_power_state.ainvoke({}))
+    assert out.splitlines()[0] == "On battery for 14 min, drawing 31 W, about 52 min left (nameplate estimate), 61% charge."
+    assert "lost 14 min ago" in out and "jetson OFF" in out and "No load-shedding notice." in out
+    assert asyncio.run(power.estimate_runtime.ainvoke({"load_watts": 24})).startswith("At 24 W: about 1 h 7 min")
+    assert seen[-1] == ("/runtime", {"load_w": 24.0})
+
+
+def test_the_api_proxies_the_power_state_and_says_when_there_is_none(monkeypatch):
+    monkeypatch.setattr(api.settings, "api_key", "")
+    client = TestClient(api.app)
+    monkeypatch.setattr(api.settings, "power_url", "")
+    assert client.get("/power").json() == {"configured": False}
+    monkeypatch.setattr(api.settings, "power_url", "http://127.0.0.1:9300")
+    monkeypatch.setattr(api, "power_json", AsyncMock(return_value={"summary": "on mains"}))
+    assert client.get("/power").json() == {"configured": True, "summary": "on mains"}
+    monkeypatch.setattr(api, "power_json", AsyncMock(side_effect=OSError("refused")))
+    assert client.get("/power").status_code == 503
+
+
+# --- The outage fallback (agent/bot/fallback.py) ---
+
+STEPS = (
+    FallbackStep(0.5, "shed_load", (("criticality", "sheddable"),)),
+    FallbackStep(0.3, "set_node_power_cap", (("node", "jetson"), ("level", "low"))),
+    FallbackStep(0.3, "set_node_power_cap", (("node", "ctl"), ("level", "low"))),
+    FallbackStep(0.15, "power_off_node", (("node", "pi2"),)),
+)
+FALLBACK = Policy("confirm", 3, (Rule("*", "node:ctl", "observe"),), ride_through_sec=30, fallback=STEPS)
+
+
+@pytest.fixture
+def outage(monkeypatch, tmp_path):
+    monkeypatch.setattr(fallback, "_failures", 0)
+    monkeypatch.setattr(fallback, "_fired", set())
+    monkeypatch.setattr(fallback, "_undo", [])
+    monkeypatch.setattr(settings, "nodes", "ctl=unix:///var/run/docker.sock jetson=192.168.88.14")
+    monkeypatch.setattr(fallback, "model_reachable", AsyncMock(return_value=False))
+    shed = AsyncMock(return_value=(["pi1/batch"], []))
+    cap = AsyncMock(return_value="nvpmodel mode 0")
+    monkeypatch.setattr(fallback, "shed", shed)
+    monkeypatch.setattr(fallback, "power_cap", cap)
+    sim = Sim(Config(), tmp_path)
+    sim.supply_on = False
+    sim.step(0)
+    return sim, shed, cap
+
+
+def _check(sim, p=FALLBACK, seconds=0):
+    sim.step(seconds)
+    asyncio.run(fallback.step(sim.state(), p))
+
+
+def _events():
+    return [(r["event"], r["action"], r["target"]) for r in policy.audit_log("fallback")]
+
+
+def test_the_fallback_waits_for_the_ride_through_and_two_failed_model_checks(outage):
+    sim, shed, _ = outage
+    sim.counter.used_wh = 25  # 40% charge: below the first threshold already
+    _check(sim, seconds=30)  # a 30 s gap is a generator cutover
+    assert fallback.model_reachable.await_count == 0
+    _check(sim, seconds=5)  # past the ride-through: the first failed check
+    assert shed.await_count == 0
+    fallback.model_reachable.return_value = True
+    _check(sim, seconds=5)  # the model answered: the count starts again
+    fallback.model_reachable.return_value = False
+    _check(sim, seconds=5)
+    assert shed.await_count == 0
+    _check(sim, seconds=5)  # two failures in a row
+    shed.assert_awaited_once_with("sheddable", pause=True)
+    assert _events() == [("started", "shed_load", "class:sheddable"), ("done", "shed_load", "class:sheddable")]
+
+
+def test_each_step_fires_once_as_the_charge_falls_never_on_ctl_and_is_undone_in_reverse(outage):
+    sim, shed, cap = outage
+    sim.counter.used_wh = 25  # 40%
+    for _ in range(3):
+        _check(sim, seconds=20)
+    assert shed.await_count == 1 and cap.await_count == 0
+    sim.counter.used_wh = 32  # 24%: the cap steps
+    _check(sim, seconds=5)
+    sim.counter.used_wh = 40  # 5%: the power-off step, skipped with no relays
+    _check(sim, seconds=5)
+    _check(sim, seconds=5)
+    assert shed.await_count == 1
+    cap.assert_awaited_once_with("jetson", "low")  # never ctl
+    assert _events()[2:] == [
+        ("started", "set_node_power_cap", "node:jetson"),
+        ("done", "set_node_power_cap", "node:jetson"),
+        ("refused", "set_node_power_cap", "node:ctl"),
+        ("refused", "power_off_node", "node:pi2"),
+    ]
+    # Mains back, but not yet for the ride-through: nothing is undone.
+    sim.supply_on = True
+    _check(sim, seconds=10)
+    assert cap.await_count == 1
+    _check(sim, seconds=30)
+    assert cap.await_args_list[-1].args == ("jetson", "full")
+    shed.assert_awaited_with("sheddable", pause=False, only={"pi1/batch"})
+    assert [e[:2] for e in _events()[-4:]] == [
+        ("started", "set_node_power_cap"), ("done", "set_node_power_cap"), ("started", "restore_load"), ("done", "restore_load"),
+    ]
+    # The next outage starts afresh: the step fires again once the ride-through and two checks pass.
+    sim.supply_on = False
+    for _ in range(4):
+        _check(sim, seconds=20)
+    assert shed.await_count == 3
+
+
+def test_the_fallback_does_nothing_in_observe_mode(outage):
+    sim, shed, _ = outage
+    sim.counter.used_wh = 40
+    for _ in range(4):
+        _check(sim, Policy("observe", 3, (), 30, STEPS), seconds=20)
+    assert shed.await_count == 0 and fallback.model_reachable.await_count == 0 and _events() == []
+
+
+def test_a_rule_in_observe_outranks_a_listed_step(outage):
+    sim, shed, _ = outage
+    sim.counter.used_wh = 25
+    ruled = Policy("confirm", 3, (Rule("shed_load", "class:sheddable", "observe"),), 30, STEPS[:1])
+    for _ in range(3):
+        _check(sim, ruled, seconds=20)
+    assert shed.await_count == 0 and _events() == [("refused", "shed_load", "class:sheddable")]
+
+
+def test_list_nodes_shows_the_cpu_clock_and_jetson_power_mode():
+    from agent.tools import nodes
+
+    row = {"name": "jetson", "down": False, "docker_reachable": True, "containers": 2, "running": 2,
+           "cpu_mhz": 1479.0, "power_mode": 1.0}
+    assert nodes._line(row) == "`jetson`: up, 2/2 containers running, CPU at 1479 MHz, nvpmodel mode 1"
+    assert nodes.QUERIES["power_mw"].startswith("sum by (node) (power_node_watts * 1000) or ")

@@ -13,7 +13,7 @@ KNOWN_TOOLS = {
 # The agent's actions (src/agent/tools/actions.py), bound only when a task's policy lets it act.
 ACTING_TOOLS = {
     "restart_container", "pause_container", "unpause_container", "set_cpu_limit",
-    "stop_container", "start_container",
+    "stop_container", "start_container", "set_node_power_cap", "shed_load", "restore_load",
 }
 IRREVERSIBLE = {"restart_container", "stop_container"}
 FAILURE_PREFIXES = (

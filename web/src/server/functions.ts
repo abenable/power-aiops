@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { AgentTool, Thread, TranscriptMessage } from '@/lib/transcript'
 import { sourceOf } from '@/lib/transcript'
 import type { AgentNode } from '@/components/node-table'
+import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
 import type { AgentEvent, AuditEntry, Policy } from '@/lib/policy'
 import { AgentApiError, agentJson } from './agent-api.server'
@@ -79,6 +80,9 @@ export type ClusterStatus = {
 }
 
 export const getStatus = createServerFn().handler(async () => agentJson<ClusterStatus>('/status'))
+
+// Mains and battery from the power service, through the agent API.
+export const getPower = createServerFn().handler(async () => agentJson<PowerState>('/power'))
 
 export const getPolicy = createServerFn().handler(async () => agentJson<Policy>('/policy'))
 

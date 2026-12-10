@@ -8,7 +8,7 @@ match could reach a container the policy was never asked about.
 
 from langchain_core.tools import tool
 
-from agent.tools import docker, network
+from agent.tools import docker, network, nodes
 
 # Every action the agent may take, and whether it can be undone. The policy reads the
 # flag; a reversible action's result says how to undo it.
@@ -24,6 +24,9 @@ ACTIONS = {
     "router_unblock_address": True,
     "tailnet_deauthorize_device": True,
     "tailnet_authorize_device": True,
+    "set_node_power_cap": True,  # the other level undoes it
+    "shed_load": True,  # restore_load undoes it
+    "restore_load": True,
 }
 
 # Actions a person approves at every call, in every mode above observe, whatever the rules say.
@@ -120,6 +123,96 @@ async def start_container(container: str) -> str:
     return f'Started `{container}`. Undo with stop_container(container="{container}").'
 
 
+# --- Power: the power plan's actions that need no new hardware. ---
+
+CAP_HELPER = "/usr/local/sbin/power-aiops-cap"  # power/power-aiops-cap, installed on each node
+CRITICALITY = "power-aiops.criticality"  # container label; unlabelled counts as critical
+SHEDDABLE = ("sheddable", "deferrable")
+
+
+async def power_cap(node: str, level: str) -> str:
+    """Run the node's cap helper at ``level``; the setting it replaced."""
+    code, out, err = await nodes.run_on_node(node, ["sudo", "-n", CAP_HELPER, level])
+    if code != 0:
+        raise RuntimeError(f"{CAP_HELPER} {level} failed on {node} (exit {code}): {(err or out).strip()[:500]}")
+    return out.strip() or "unknown"
+
+
+@tool
+async def set_node_power_cap(node: str, level: str) -> str:
+    """Cap a node's power draw: level "low" puts a Jetson in its 5 W mode or caps a Pi's CPU clock, "full" lifts the cap. The result gives the old setting; undo with the other level. A Pi's cap clears on reboot, a Jetson's mode does not. Use a node name from list_nodes."""
+    if level not in ("low", "full"):
+        return '(level must be "low" or "full")'
+    try:
+        old = await power_cap(node, level)
+    except ValueError as exc:  # not a node in NODES, or not reached over SSH
+        return f"({exc})"
+    other = "full" if level == "low" else "low"
+    return f'Set `{node}` to {level} power (was: {old}). Undo with set_node_power_cap(node="{node}", level="{other}").'
+
+
+async def shed(criticality: str, pause: bool, only: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """Pause the running (or unpause the paused) containers labelled ``criticality`` on every node.
+
+    Each is checked as ``pause_container`` (``unpause_container``) against the policy and
+    skipped unless that would run, so a mislabelled ``ctl/prometheus`` stays up. ``only``
+    unpauses exactly those names, which the outage fallback paused itself, with no check.
+    Returns ``(changed, skipped with the reason)``.
+    """
+    from agent.policy import decide, load_policy  # here: the policy imports this module
+
+    action, verb, state = ("pause_container", "pause", "running") if pause else ("unpause_container", "unpause", "paused")
+    policy = load_policy()
+    changed, skipped = [], []
+    for c in await docker.list_containers(all_containers=True):
+        name = docker.container_name(c)
+        if (c.get("Labels") or {}).get(CRITICALITY) != criticality or c.get("State") != state:
+            continue
+        if only is not None:
+            if name not in only:
+                continue
+        elif (verdict := decide(policy, action, name))[0] != "run":
+            skipped.append(f"`{name}` ({verdict[2]})")
+            continue
+        try:
+            await _call(c, "POST", f"/containers/{c['Id']}/{verb}")
+        except Exception as exc:  # noqa: BLE001 - one container's failure must not stop the rest
+            skipped.append(f"`{name}` ({exc})")
+            continue
+        changed.append(name)
+    return changed, skipped
+
+
+def _shed_result(criticality: str, pause: bool, changed: list[str], skipped: list[str]) -> str:
+    verb, state, undo = ("Paused", "running", "restore_load") if pause else ("Resumed", "paused", "shed_load")
+    if changed:
+        text = (
+            f"{verb} {len(changed)} {criticality} container(s): {', '.join(f'`{n}`' for n in changed)}. "
+            f'Undo with {undo}(criticality="{criticality}").'
+        )
+    else:
+        text = f"No {state} {criticality} container was changed."
+    if skipped:
+        text += f"\nSkipped {len(skipped)}: " + "; ".join(skipped)
+    return text[:4000]
+
+
+@tool
+async def shed_load(criticality: str) -> str:
+    """Pause every running container labelled power-aiops.criticality=`criticality` ("sheddable" or "deferrable") on every node, to cut the cluster's draw on battery. Unlabelled and critical containers are never touched, and a container is skipped unless the policy would let pause_container run on it. Undo with restore_load."""
+    if criticality not in SHEDDABLE:
+        return '(criticality must be "sheddable" or "deferrable"; critical and unlabelled containers are never shed)'
+    return _shed_result(criticality, True, *await shed(criticality, pause=True))
+
+
+@tool
+async def restore_load(criticality: str) -> str:
+    """Resume the paused containers labelled power-aiops.criticality=`criticality` ("sheddable" or "deferrable"), e.g. once mains is back. A container is skipped unless the policy would let unpause_container run on it. Undo with shed_load."""
+    if criticality not in SHEDDABLE:
+        return '(criticality must be "sheddable" or "deferrable")'
+    return _shed_result(criticality, False, *await shed(criticality, pause=False))
+
+
 ACTION_TOOLS = [
     restart_container,
     pause_container,
@@ -128,5 +221,8 @@ ACTION_TOOLS = [
     stop_container,
     start_container,
     *network.NETWORK_ACTION_TOOLS,
+    set_node_power_cap,
+    shed_load,
+    restore_load,
 ]
 assert {t.name for t in ACTION_TOOLS} == set(ACTIONS)

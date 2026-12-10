@@ -89,10 +89,13 @@ def test_unconfigured_backends_are_left_out_of_the_tool_set(monkeypatch):
     monkeypatch.setattr(settings, "prometheus_url", "http://prom:9090")
     monkeypatch.setattr(settings, "loki_url", "http://loki:3100")
     monkeypatch.setattr(settings, "nodes", "ctl=unix:///var/run/docker.sock")
+    monkeypatch.setattr(settings, "power_url", "http://127.0.0.1:9300")
     # Observe-only (no policy file): every backend, but no acting tools, and network
     # tools only at their configured access level.
     assert configured_tools() == [t for t in ALL_TOOLS if t not in ACTION_TOOLS and network.bound(t.name)]
     monkeypatch.setattr(settings, "nodes", "")
+    monkeypatch.setattr(settings, "power_url", "")
+    assert "get_power_state" not in [t.name for t in configured_tools()]
 
     monkeypatch.setattr(settings, "loki_url", "")
     names = [t.name for t in configured_tools()]

@@ -23,7 +23,8 @@ QUERIES = {
     "temperature_c": "max by (node) (node_thermal_zone_temp)",
     "undervoltage": "max by (node) (rpi_undervoltage_now)",
     "throttled": "max by (node) (rpi_throttled_now)",
-    "power_mw": 'sum by (node) (jetson_rail_power_mw{rail=~"POM_5V_IN|VDD_IN"})',
+    # The power board's branch reading where it is wired, else the Jetson's own input rail.
+    "power_mw": 'sum by (node) (power_node_watts * 1000) or sum by (node) (jetson_rail_power_mw{rail=~"POM_5V_IN|VDD_IN"})',
     "disk_percent": 'max by (node) (100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}))',
     "root_readonly": 'max by (node) (node_filesystem_readonly{mountpoint="/"})',
     "uptime_hours": "max by (node) (time() - node_boot_time_seconds) / 3600",
@@ -36,6 +37,8 @@ QUERIES = {
     # The collector's unit-include filter limits failed_units to the units in _FAILED_UNITS.
     "failed_units": 'sum by (node) (node_systemd_unit_state{state="failed"})',
     "reboot_required": "max by (node) (node_reboot_required)",
+    "cpu_mhz": "max by (node) (node_cpu_scaling_frequency_hertz) / 1e6",
+    "power_mode": "max by (node) (jetson_power_mode)",
 }
 _FAILED_UNITS = "docker, containerd, chrony, power-metrics, unattended-upgrades"
 
@@ -124,7 +127,8 @@ def _line(row: dict) -> str:
         parts.append("docker unreachable")
     elif row["containers"] is not None:
         parts.append(f"{row['running']}/{row['containers']} containers running")
-    units = {"cpu_percent": "CPU {}%", "memory_percent": "memory {}%", "temperature_c": "{} °C", "power_mw": "{} mW"}
+    units = {"cpu_percent": "CPU {}%", "memory_percent": "memory {}%", "temperature_c": "{} °C", "power_mw": "{} mW",
+             "cpu_mhz": "CPU at {:.0f} MHz", "power_mode": "nvpmodel mode {:.0f}"}
     parts += [fmt.format(row[k]) for k, fmt in units.items() if row.get(k) is not None]
     if row.get("undervoltage"):
         parts.append("UNDERVOLTAGE now")
@@ -149,7 +153,7 @@ def _line(row: dict) -> str:
 
 @tool
 async def list_nodes() -> str:
-    """List the cluster's nodes (machines) with health: up or down, Docker reachable, containers running, CPU, memory, temperature, Pi undervoltage/throttling, Jetson power draw, root disk use, time since boot, clock sync, OOM kills and failed units among docker, containerd, chrony, power-metrics and unattended-upgrades. Call this when containers are missing or several fail at once, to tell a node fault from a container fault."""
+    """List the cluster's nodes (machines) with health: up or down, Docker reachable, containers running, CPU, memory, temperature, Pi undervoltage/throttling, power draw, CPU clock, Jetson power mode, root disk use, time since boot, clock sync, OOM kills and failed units among docker, containerd, chrony, power-metrics and unattended-upgrades. Call this when containers are missing or several fail at once, to tell a node fault from a container fault."""
     rows = await node_rows()
     return "\n".join(_line(r) for r in rows) or "(no nodes configured)"
 

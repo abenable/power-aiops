@@ -60,3 +60,27 @@ services:
     depends_on:
       api: {condition: service_healthy}
     restart: unless-stopped
+
+  # The power service (power/README.md): mains, battery and relays, on ctl only, so it
+  # starts only with `docker compose --profile power up -d`. Sim backend for now.
+  power:
+    container_name: power
+    image: power-aiops:latest
+    build: .
+    profiles: [power]
+    network_mode: host
+    # POWER_TOKEN lives in power.env, not .env: bot and api read .env, and the agent must
+    # not hold the token that switches the supply and relays.
+    env_file:
+      - {path: power.env, required: false}
+    environment:
+      POWER_HOST: ${POWER_HOST:-127.0.0.1}
+      POWER_PORT: ${POWER_PORT:-9300}
+    volumes:
+      # Its own volume, not ./data: the injection log stays out of the agent's reach.
+      - power-data:/app/data
+    command: ["python", "-m", "power.service"]
+    restart: unless-stopped
+
+volumes:
+  power-data:

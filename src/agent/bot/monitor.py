@@ -18,6 +18,7 @@ _endpoint_state: dict[str, bool] = {}
 _node_state: dict[str, bool] = {}
 _rule_state: dict[str, bool] = {}
 _log_rule_state: dict[str, bool] = {}
+RULE_INTERVAL_SECONDS = 5  # PromQL rules and the power fallback, apart from the poll above
 # ponytail: strong refs so the loop's own tasks are not garbage collected mid-run
 _incident_tasks: set[asyncio.Task] = set()
 
@@ -336,8 +337,7 @@ def start_monitor(bot):
         await _poll_nodes(bot)
         await _poll_containers(bot)
         await _poll_endpoints(bot)
-        await _poll_alert_rules(bot)
-        await _poll_log_rules(bot)
+        await _poll_log_rules(bot)  # LogQL rules count over their own windows: the 60 s poll is enough
         logger.debug(
             "poll done: %d container(s), %d endpoint(s)",
             len(_container_state),
@@ -345,3 +345,20 @@ def start_monitor(bot):
         )
 
     _poll.start()
+
+    # The PromQL rules get their own fast loop: at the 60 s poll, the time to notice an
+    # outage (power plan, task 1) would be mostly polling delay.
+    @tasks.loop(seconds=RULE_INTERVAL_SECONDS)
+    async def _rules():
+        await _poll_alert_rules(bot)
+
+    _rules.start()
+
+    if settings.power_url:
+        from agent.bot import fallback
+
+        @tasks.loop(seconds=RULE_INTERVAL_SECONDS)
+        async def _power():
+            await fallback.tick()
+
+        _power.start()
