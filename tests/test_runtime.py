@@ -145,7 +145,7 @@ def test_a_client_that_leaves_the_stream_leaves_the_run_going_and_can_rejoin(mon
         await asyncio.sleep(0.2)
         assert not run.done()
         # The phone opens the thread: the run in flight, from its start, then what comes next.
-        follow = supervisor.tail("web-x", supervisor.last_done("web-x"))
+        follow = supervisor.follow("web-x")
         assert (await anext(follow))[1:] == ("tool_call", {"id": "call-1", "name": "docker_status", "args": {"container": "api"}})
         assert supervisor.cancel("web-x") == 1  # the web's Stop
         return [event async for _, event, _ in follow]
@@ -550,6 +550,29 @@ def test_a_thread_cannot_queue_without_limit(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_a_thread_has_an_hourly_limit_on_new_runs_but_its_decisions_and_resumes_go_through(monkeypatch):
+    policy.POLICY_PATH.write_text('mode = "recommend"\n')  # every action waits for a person
+    monkeypatch.setattr(runtime.settings, "max_runs_per_thread_per_hour", 2)
+    _model(monkeypatch, QueueLLM([AIMessage(content="first answer"), AIMessage(content="", tool_calls=[RESTART]),
+                                  AIMessage(content="Left it alone.")]))
+
+    async def scenario():
+        await supervisor.submit(_ask("one"), thread_config("chan"))
+        await supervisor.submit(_ask("restart the api"), thread_config("chan"))
+        with pytest.raises(runtime.Busy, match="MAX_RUNS_PER_THREAD_PER_HOUR = 2"):
+            supervisor.submit(_ask("three"), thread_config("chan"))
+        refused = await investigate.investigate("three", "chan")
+        # The person can still decide on what the run holds, and another conversation is not held back.
+        decided = investigate.stream_investigation(None, "chan", decisions={"call-1": False}, by="able@example.com")
+        events = [event async for event, _ in decided]
+        assert await investigate.investigate("other", "web-2") != refused
+        return refused, events
+
+    refused, events = asyncio.run(scenario())
+    assert refused.startswith("This conversation has had 2 runs in the last hour") and events[-1] == "done"
+    assert _transcript("chan")[-1] == ("ai", "Left it alone.")
+
+
 class _Flaky:
     """The real graph, whose stream fails the first ``fails`` times it is started."""
 
@@ -648,6 +671,51 @@ def test_a_retry_asks_the_new_question_instead_of_resuming_the_run_it_replaced(m
     assert _transcript("t")[-3:] == [
         ("tool", runtime.CUT_OFF), ("human", "never mind, check loki"), ("ai", "Checking loki instead."),
     ]
+
+
+def test_a_halt_lifted_before_its_runs_finish_stopping_still_says_they_were_halted(monkeypatch):
+    _model(monkeypatch, SlowLLM())
+
+    async def scenario():
+        asked = asyncio.create_task(investigate.investigate("status?", "t"))
+        stream = investigate.stream_investigation("status?", "web-h")
+        streamed = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.2)
+        halting = asyncio.create_task(supervisor.halt(by="able@example.com (admin)"))
+        await asyncio.sleep(0)  # the halt has cancelled both runs; they have not ended yet
+        policy.set_halt(False, by="able@example.com (admin)")
+        await halting
+        return await asked, await streamed
+
+    assert asyncio.run(scenario()) == (policy.HALTED, ("error", {"message": policy.HALTED}))
+
+
+def test_a_halt_that_lands_while_resuming_leaves_the_rest_cancelled(monkeypatch):
+    async def scenario():
+        _model(monkeypatch, SlowLLM())
+        for thread in ("a", "b"):
+            supervisor.submit(_ask(f"why is {thread} down?"), thread_config(thread))
+        await asyncio.sleep(0.2)
+        for thread in ("a", "b"):
+            await _cut_off(monkeypatch, thread)
+        submit = supervisor.submit
+
+        def halt_after(*args, **kwargs):  # the halt lands while the first cut-off run is being resumed
+            done = submit(*args, **kwargs)
+            policy.set_halt(True)
+            return done
+
+        monkeypatch.setattr(supervisor, "submit", halt_after)
+        assert await supervisor.resume() == ["a"]
+        monkeypatch.setattr(supervisor, "submit", submit)
+        await supervisor.halt()
+        policy.set_halt(False)
+        assert await supervisor.resume() == []  # b was not left to resume after the halt
+
+    asyncio.run(scenario())
+    with runtime._db() as db:
+        rows = db.execute("SELECT thread_id, status FROM runs ORDER BY at, rowid").fetchall()
+    assert rows == [("a", "restarted"), ("b", "cancelled"), ("a", "cancelled")]
 
 
 def test_a_caller_waiting_on_a_run_someone_else_stopped_is_told_so(monkeypatch):
@@ -809,6 +877,97 @@ def test_a_stream_on_a_discord_thread_also_answers_in_that_channel(monkeypatch):
 
     assert [name for name, _ in asyncio.run(collect())] == ["token", "done"]
     assert _posted() == [(123456789012345678, "", "`loki` is back.")]
+
+
+def test_a_discord_message_on_a_thread_paused_for_approval_cuts_off_the_held_call(monkeypatch):
+    """The held action never runs: it gets the cut-off result, and the new message is answered in the channel."""
+    policy.POLICY_PATH.write_text('mode = "recommend"\n')  # every action waits for a person
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[RESTART]), AIMessage(content="It is back.")]))
+    dm, who = "123456789012345678", {"actor": "user:discord:42", "surface": "discord-dm"}
+
+    async def scenario():
+        await supervisor.submit(_ask("restart the api"), thread_config(dm, **who))
+        assert await conversations.awaiting_approval(dm) == ["call-1"]
+        investigate.start("is it back?", dm, **who)  # what the bot sends for a DM
+        await _settle()
+        return await conversations.awaiting_approval(dm)
+
+    assert asyncio.run(scenario()) == []
+    assert _transcript(dm) == [
+        ("human", "restart the api"), ("ai", ""), ("tool", runtime.CUT_OFF), ("human", "is it back?"), ("ai", "It is back."),
+    ]
+    assert [r["event"] for r in policy.audit_log(dm)] == ["asked"]  # never approved, never run
+    assert _posted() == [(int(dm), "", "It is back.")]
+
+
+def test_a_client_that_opens_a_thread_follows_only_the_run_in_flight_from_its_start(monkeypatch):
+    """Runs dropped from the queue, before the client came or while it follows, neither cut the start
+    of the run in flight nor end the rejoin with their error."""
+    _hung_docker_status(monkeypatch)
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[CALL])]))
+
+    async def scenario():
+        supervisor.submit(_ask("is the api up?"), thread_config("web-r"))
+        await asyncio.sleep(0.2)  # in the tool call
+        supervisor.submit(_ask("and now?"), thread_config("web-r")).cancel()
+        await asyncio.sleep(0)  # dropped: its error and done are stored
+        follow = supervisor.follow("web-r")
+        assert (await anext(follow))[1] == "tool_call"
+        supervisor.submit(_ask("still there?"), thread_config("web-r")).cancel()
+        await asyncio.sleep(0.2)
+        supervisor.cancel("web-r")  # the web's Stop
+        return [event async for _, event, _ in follow]
+
+    assert asyncio.run(scenario()) == ["error", "done"]
+
+
+def test_a_thread_whose_run_only_waits_for_a_slot_is_not_called_running(monkeypatch):
+    """The web trims the transcript after the last question while a run is in flight; a queued run's
+    question is not in the transcript yet, so trimming then would hide the last finished answer."""
+    monkeypatch.setattr(api.settings, "api_key", "")
+    monkeypatch.setattr(runtime.settings, "max_concurrent_runs", 1)
+    _model(monkeypatch, FlatLLM("all fine"))
+    with TestClient(api.app) as client:
+        client.post("/investigate", json={"question": "status?", "thread_id": "web-q"})
+        _model(monkeypatch, SlowLLM())
+        for thread in ("busy", "web-q"):
+            client.post("/investigate", json={"question": "and now?", "thread_id": thread, "wait": False})
+        assert client.get("/threads/busy").json()["running"] is True
+        queued = client.get("/threads/web-q").json()
+        assert queued["running"] is False and queued["messages"][-1]["content"] == "all fine"
+        assert supervisor.follow("web-q") is None  # so GET /threads/web-q/stream answers 204
+
+
+def test_an_incident_on_a_long_name_gets_a_thread_id_the_api_takes_back(monkeypatch, channels):
+    _model(monkeypatch, SlowLLM())
+    name = "node1/" + "very-long-container-name-" * 6
+
+    async def scenario():
+        runtime.open_incidents([(name, "Container down")])
+        (thread,) = supervisor.active
+        traces.incident_outcome(name, "recovered")  # the up transition finds the same thread
+        supervisor.cancel(thread)
+        await _settle()
+        return thread
+
+    thread = asyncio.run(scenario())
+    assert len(thread) == 100 and thread.startswith("incident:node1/very-long")
+    api.Question(question="why?", thread_id=thread)  # 422 before: no ValidationError now
+    with runtime._db() as db:
+        assert db.execute("SELECT outcome FROM runs WHERE thread_id = ?", (thread,)).fetchone() == ("recovered",)
+    # A run there that delegates gets a child id the web can open too.
+    config = {"configurable": {"thread_id": thread, "run_id": "r"}}
+    _model(monkeypatch, SlowLLM())
+
+    async def delegated():
+        answer = await schedule.delegate.ainvoke({"task": "check the disk"}, config=config)
+        (child,) = supervisor.active
+        supervisor.cancel(child)
+        await _settle()
+        return answer, child
+
+    answer, child = asyncio.run(delegated())
+    assert len(child) <= 100 and answer.startswith(f"Started the background run `{child}`")
 
 
 def test_the_api_follows_a_thread_and_stops_its_run(monkeypatch):

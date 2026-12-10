@@ -63,11 +63,11 @@ async def investigate(
         state = await (await get_agent()).aget_state(config)
     except (Halted, Busy) as exc:
         return str(exc)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
         if asyncio.current_task().cancelling() or supervisor.stopping:  # its client left, a timeout, a shutdown
             raise
-        # Someone else stopped the run: a halt, the web's Stop, or an interrupt.
-        return policy.HALTED if policy.halted() else STOPPED
+        # Someone else stopped the run: a halt, the web's Stop, or an interrupt. The supervisor says which.
+        return exc.args[0] if exc.args else STOPPED
     except Exception as exc:
         logger.exception("investigation failed")
         return f"Investigation failed: {exc}"
