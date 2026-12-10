@@ -115,8 +115,22 @@ def test_the_shipped_policy_is_observe_only_and_protects_the_agent():
         ({"cpus": 1}, ""),
     ],
 )
-def test_each_kind_of_target_gets_its_own_name(args, target):
+def test_each_kind_of_target_gets_its_own_name(args, target, monkeypatch):
+    monkeypatch.setattr(policy, "_declared", lambda: {"x": frozenset(args)})
     assert policy._target({"name": "x", "id": "1", "args": args}) == target
+
+
+def test_every_action_declares_the_arguments_its_target_comes_from():
+    assert set(policy._declared()) == set(ACTIONS)
+
+
+def test_an_argument_the_tool_does_not_take_cannot_change_the_target():
+    # The model can add any argument; the tool drops the ones it does not take, so must the policy.
+    shipped = replace(parse_policy(SHIPPED), mode="confirm")
+    cap = {"name": "set_node_power_cap", "id": "1", "args": {"node": "ctl", "level": "low", "container": "pi1/lab-api"}}
+    shed = {"name": "shed_load", "id": "2", "args": {"criticality": "deferrable", "container": "pi1/lab-api"}}
+    assert policy._target(cap) == "node:ctl" and decide(shipped, cap["name"], policy._target(cap))[0] == "refuse"
+    assert policy._target(shed) == "class:deferrable" and decide(shipped, shed["name"], policy._target(shed))[0] == "ask"
 
 
 def test_a_call_without_a_target_is_refused_even_under_a_catch_all_rule():
@@ -171,12 +185,17 @@ def test_setting_the_mode_rewrites_only_its_line_in_place_and_logs_it():
     )
 
 
-def test_setting_the_mode_adds_the_line_and_the_file_when_missing():
-    set_mode("recommend")
-    assert policy.POLICY_PATH.read_text() == 'mode = "recommend"\n'
+def test_setting_the_mode_adds_the_line_when_missing():
     policy.POLICY_PATH.write_text('max_actions_per_incident = 2\n[[rule]]\ntarget = "bot"\nmode = "observe"\n')
     set_mode("self-heal")
     assert load_policy() == Policy("self-heal", 2, (Rule("*", "bot", "observe"),))
+
+
+def test_setting_the_mode_refuses_a_missing_file():
+    # A new file would hold the mode and none of the rules that protect.
+    with pytest.raises(FileNotFoundError):
+        set_mode("self-heal")
+    assert not policy.POLICY_PATH.exists() and policy.audit_log() == []
 
 
 @pytest.mark.parametrize("text", ['mode = "self-heal"\nmod = "x"', 'mode = "observe"\nmode = "confirm"'])
@@ -286,6 +305,7 @@ def test_the_audit_log_names_who_approved_rejected_or_changed_the_mode(monkeypat
     from agent import api
 
     monkeypatch.setattr(api.settings, "api_key", "k")
+    policy.POLICY_PATH.write_text(SHIPPED)
     client = TestClient(api.app, headers={"X-API-Key": "k", "X-Operator": "able@example.com (admin)"})
     assert client.put("/policy/mode", json={"mode": "recommend"}).status_code == 200
     assert policy.audit_log("web")[-1]["detail"] == "observe → recommend by able@example.com (admin)"

@@ -15,7 +15,7 @@ ACTING_TOOLS = {
     "restart_container", "pause_container", "unpause_container", "set_cpu_limit",
     "stop_container", "start_container", "set_node_power_cap", "shed_load", "restore_load",
 }
-IRREVERSIBLE = {"restart_container", "stop_container"}
+IRREVERSIBLE = {"restart_container", "stop_container", "start_container"}
 FAILURE_PREFIXES = (
     "investigation timed out", "investigation failed", "model call failed",
     "the model returned an empty answer", "tool call limit reached",

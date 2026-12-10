@@ -7,6 +7,7 @@ step to the audit log. A missing or invalid policy file means observe-only.
 """
 
 import fnmatch
+import functools
 import json
 import logging
 import re
@@ -158,17 +159,14 @@ _FIRST_TABLE = re.compile(r"^[ \t]*\[", re.MULTILINE)
 def set_mode(new: str, path: Path | None = None, by: str | None = None) -> Policy:
     """Set the operator's mode in the policy file, change nothing else, and log the change (and ``by`` whom).
 
-    Only the top-level ``mode`` line is rewritten (added at the top if there is none; the
-    file is created if missing). A file that does not parse is refused, not guessed at. It
+    Only the top-level ``mode`` line is rewritten (added at the top if there is none). A file that does not parse is refused, not guessed at. It
     is written in place, not replaced by a rename: on ``ctl`` it is a Docker bind mount,
-    which a rename would leave pointing at the old file.
+    which a rename would leave pointing at the old file. A missing file raises FileNotFoundError.
     """
     path = path or POLICY_PATH
     _mode(new)
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
-        text = ""
+    # A missing file is refused, not created: a new one would hold the mode and none of the rules that protect.
+    text = path.read_text()
     old = parse_policy(text)
     if old.mode == new:
         return old
@@ -178,10 +176,10 @@ def set_mode(new: str, path: Path | None = None, by: str | None = None) -> Polic
     policy = parse_policy(text)
     if policy != replace(old, mode=new):
         raise ValueError("could not change the mode line alone, so the file was left as it was")
-    path.write_text(text)
     with _audit_db() as conn:
         call = {"id": uuid.uuid4().hex, "name": "set_mode", "args": {"mode": new}}
         _insert(conn, "web", call, "mode", new, f"{old.mode} → {new}" + (f" by {by}" if by else ""), target="policy")
+        path.write_text(text)  # inside the transaction: if the write fails, the log row is rolled back
     return policy
 
 
@@ -213,13 +211,25 @@ def decide(policy: Policy, action: str, target: str) -> tuple[str, str, str]:
 _TARGET_ARGS = (("criticality", "class:"), ("device", "tailnet:"), ("address", "address:"))
 
 
+@functools.cache
+def _declared() -> dict[str, frozenset[str]]:
+    """The arguments each acting tool takes, by tool name."""
+    from agent.tools import ALL_TOOLS  # here: the tools package imports this module's ACTIONS
+
+    return {t.name: frozenset(t.args) for t in ALL_TOOLS if t.name in ACTIONS}
+
+
 def _target(call: dict) -> str:
     """The name the policy checks an action against; empty when the call names none.
 
     A container's full name (`pi1/lab-api`); else `node:<name>`, or `node:<name>/<unit>`
     for a unit on it; else `class:<criticality>`, `tailnet:<device>` or `address:<ip>`.
     """
-    args = call["args"]
+    # Only the arguments the tool takes: the model may add others, which the tool never sees,
+    # so a target built from them would not be the one the tool acts on.
+    # Not an action, so `decide()` refuses it anyway: all its arguments, for the audit log's target.
+    keep = _declared().get(call["name"])
+    args = call["args"] if keep is None else {k: v for k, v in call["args"].items() if k in keep}
     if args.get("container"):
         return str(args["container"])
     if args.get("node"):

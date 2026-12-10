@@ -194,9 +194,9 @@ Range queries and log limits are clamped to `RANGE_MAX_HOURS` and
 
 ### Actions and the operating policy
 
-The agent has six actions in `tools/actions.py`: `restart_container` and
-`stop_container`, which cannot be undone, and `pause_container`,
-`unpause_container`, `set_cpu_limit` and `start_container`, which can. `ACTIONS` records which is which, and a reversible
+The agent has six actions in `tools/actions.py`: `restart_container`,
+`stop_container` and `start_container` (it reruns the entrypoint), which cannot be undone,
+and `pause_container`, `unpause_container` and `set_cpu_limit`, which can. `ACTIONS` records which is which, and a reversible
 action's result says how to undo it. Actions take a container's exact name, as
 `list_services` gives it, because the policy matches its rules on that name.
 

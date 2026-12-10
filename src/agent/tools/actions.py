@@ -18,7 +18,7 @@ ACTIONS = {
     "unpause_container": True,
     "set_cpu_limit": True,
     "stop_container": False,  # work in progress inside the container is lost
-    "start_container": True,
+    "start_container": False,  # runs the entrypoint again; may start one stopped on purpose
     # Network actions (tools/network.py), offered only at the access level they need.
     "router_block_address": True,
     "router_unblock_address": True,
