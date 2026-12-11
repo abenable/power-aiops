@@ -42,7 +42,7 @@ from agent.watchlist.repository import (
     list_watched_containers,
     remove_watched_container,
 )
-from agent.workflows.conversations import admin_only, awaiting_approval, list_threads, read_thread
+from agent.workflows.conversations import admin_only, awaiting_approval, list_threads, read_thread, thread_actor
 from agent.workflows.investigate import investigate, start, stream_investigation
 from agent.workflows.report import report, report_question
 
@@ -434,10 +434,24 @@ async def audit(thread_id: str | None = None, limit: int = Query(500, ge=1, le=1
 
 
 @app.get("/threads", dependencies=guarded, tags=["conversations"])
-async def threads(include_dm: bool = IncludeDM) -> dict:
-    """Every stored conversation (Discord channels, web and API threads, and with ``include_dm`` DMs), most recent first."""
-    found = await list_threads(include_dm=include_dm)
-    return {"count": len(found), "threads": found}
+async def threads(
+    include_dm: bool = IncludeDM,
+    q: str | None = Query(None, max_length=200),
+    source: str = Query("all", pattern="^(all|web|discord|other)$"),
+    actor: str | None = Query(None, max_length=320),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(25, ge=1, le=100),
+) -> dict:
+    """Stored conversations, most recent first, with optional ``q`` / ``source`` / ``actor`` filter and pagination.
+
+    Each thread includes ``actor`` (the first non-empty run actor, or empty when unknown). Discord DMs are
+    left out unless ``include_dm`` is true. ``count`` matches ``total`` (the filtered size before paging).
+    ``actor`` keeps that person's threads and any still unowned.
+    """
+    found = await list_threads(
+        include_dm=include_dm, q=q, source=source, actor=actor, page=page, per_page=per_page
+    )
+    return {"count": found["total"], **found}
 
 
 # `:path`: an incident on a node's container is `incident:<node>/<name>`, and the server decodes `%2F` before routing.
@@ -493,6 +507,8 @@ async def thread(thread_id: str, include_dm: bool = IncludeDM) -> dict:
         "awaiting_approval": await awaiting_approval(thread_id),
         # In flight, not only waiting: a queued run's question is not in the transcript yet (the web trims after it).
         "running": thread_id in supervisor.active,
+        # First non-empty run actor: the web uses it so only that person (or an admin) continues a live chat.
+        "actor": thread_actor(thread_id) or "",
     }
 
 

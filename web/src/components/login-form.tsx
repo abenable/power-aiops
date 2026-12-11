@@ -1,11 +1,19 @@
 import { cn } from 'cn'
 import { useState } from 'react'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { sameOriginPath } from '@/lib/utils'
+
+function insecureHttp() {
+  if (typeof window === 'undefined') return false
+  if (window.location.protocol === 'https:') return false
+  const host = window.location.hostname
+  return host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]'
+}
 
 // shadcn's login-03 block, cut to email and password: there is no sign-up, reset link or social login.
 export function LoginForm({ redirect, className, ...props }: React.ComponentProps<'div'> & { redirect?: string }) {
@@ -37,6 +45,15 @@ export function LoginForm({ redirect, className, ...props }: React.ComponentProp
         <CardContent>
           <form onSubmit={signIn}>
             <FieldGroup>
+              {insecureHttp() && (
+                <Alert variant="destructive">
+                  <AlertTitle>Unencrypted connection</AlertTitle>
+                  <AlertDescription>
+                    This page is plain HTTP. Your password and session cookie can be read on the network. Prefer the
+                    Tailscale address, or put HTTPS in front and set BETTER_AUTH_URL to https://…
+                  </AlertDescription>
+                </Alert>
+              )}
               <Field>
                 <FieldLabel htmlFor="email">Email</FieldLabel>
                 <Input id="email" name="email" type="email" autoComplete="username" required autoFocus />
