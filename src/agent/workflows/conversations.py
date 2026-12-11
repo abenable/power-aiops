@@ -2,6 +2,7 @@
 
 from contextlib import aclosing
 from datetime import datetime
+from re import fullmatch
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -11,6 +12,17 @@ from agent.memory import checkpointer, thread_config
 from agent.runtime import _db as _runs
 from agent.scrub import scrub
 from agent.workflows.investigate import _awaiting, _text
+
+# Same shape the web app uses for History filters and for which threads open as a live chat.
+WEB_THREAD = r"(?:web-[\w-]{1,64}|bg:web-[\w-]{1,64}:\d{1,4})"
+SOURCES = ("all", "web", "discord", "other")
+
+
+def source_of(thread_id: str) -> str:
+    """``web``, ``discord`` (a bare Discord snowflake) or ``other`` (API, incident, goal, non-web bg)."""
+    if fullmatch(WEB_THREAD, thread_id):
+        return "web"
+    return "discord" if fullmatch(r"\d{15,20}", thread_id) else "other"
 
 
 def _messages(item) -> list:
@@ -44,9 +56,49 @@ def admin_only(thread_ids) -> set[str]:
     return {t for t in thread_ids if t in dms or (t.isdigit() and t not in channels)}
 
 
-async def list_threads(*, include_dm: bool = False) -> list[dict]:
-    """Every stored conversation, most recently active first; Discord DMs only with ``include_dm`` (``admin_only``)."""
-    # ponytail: deserializes every checkpoint; move to SQL paging once history is large
+def thread_actors(thread_ids) -> dict[str, str]:
+    """The first non-empty ``actor`` recorded for each thread (oldest run wins), for web ownership checks.
+
+    Empty when the thread has no run yet or every run left actor blank (history from before actors were stored).
+    """
+    ids = [t for t in thread_ids if t]
+    if not ids:
+        return {}
+    with _runs() as db:
+        placeholders = ",".join("?" * len(ids))
+        rows = db.execute(
+            f"SELECT thread_id, actor FROM runs WHERE thread_id IN ({placeholders}) AND actor != '' "
+            "ORDER BY at ASC, rowid ASC",
+            ids,
+        ).fetchall()
+    out: dict[str, str] = {}
+    for thread_id, actor in rows:
+        out.setdefault(thread_id, actor)
+    return out
+
+
+def thread_actor(thread_id: str) -> str | None:
+    """The owner actor of one thread, or None when unknown."""
+    return thread_actors([thread_id]).get(thread_id)
+
+
+async def list_threads(
+    *,
+    include_dm: bool = False,
+    q: str | None = None,
+    source: str = "all",
+    actor: str | None = None,
+    page: int = 1,
+    per_page: int | None = None,
+) -> list[dict] | dict:
+    """Every stored conversation, most recently active first; Discord DMs only with ``include_dm`` (``admin_only``).
+
+    When ``per_page`` is set, returns ``{"threads", "total", "pages", "page", "per_page"}`` after filtering by
+    ``source`` (``all`` / ``web`` / ``discord`` / ``other``), optional ``q`` on title or thread id, and optional
+    ``actor`` (exact match on the thread's first run actor; also includes unowned threads when set).
+    Without ``per_page``, returns the full filtered list (tests and older clients).
+    """
+    # ponytail: deserializes every checkpoint; SQL paging needs a thread index the checkpointer does not have yet
     threads: dict[str, dict] = {}
     async for item in (await checkpointer()).alist(None):
         thread_id = item.config["configurable"]["thread_id"]
@@ -66,7 +118,24 @@ async def list_threads(*, include_dm: bool = False) -> list[dict]:
             "messages": len(messages),
         }
     hidden = set() if include_dm else admin_only(threads)
-    return sorted((t for t in threads.values() if t["thread_id"] not in hidden), key=lambda t: t["updated_at"], reverse=True)
+    found = sorted((t for t in threads.values() if t["thread_id"] not in hidden), key=lambda t: t["updated_at"], reverse=True)
+    actors = thread_actors(t["thread_id"] for t in found)
+    for t in found:
+        t["actor"] = actors.get(t["thread_id"], "")
+    if source != "all":
+        found = [t for t in found if source_of(t["thread_id"]) == source]
+    if actor is not None:
+        found = [t for t in found if not t["actor"] or t["actor"] == actor]
+    if q:
+        needle = q.lower()
+        found = [t for t in found if needle in t["title"].lower() or needle in t["thread_id"].lower()]
+    if per_page is None:
+        return found
+    total = len(found)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(max(1, page), pages)
+    start = (page - 1) * per_page
+    return {"threads": found[start : start + per_page], "total": total, "pages": pages, "page": page, "per_page": per_page}
 
 
 def _record(message, at: str | None) -> dict:

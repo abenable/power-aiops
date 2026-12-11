@@ -7,6 +7,7 @@ import { execSync } from 'node:child_process'
 import { createInterface } from 'node:readline/promises'
 import { text } from 'node:stream/consumers'
 import { parseArgs } from 'node:util'
+import { PASSWORD_HINT, passwordOk } from '../src/lib/password.ts'
 import { ROLES } from '../src/lib/roles.ts'
 import type { Role } from '../src/lib/roles.ts'
 import { auth, ready } from '../src/server/auth.server.ts'
@@ -38,10 +39,7 @@ async function main() {
   if (command === 'add' && found) throw new Error(`${email} already exists. To set a new password: users.mjs password ${email}`)
   if (command === 'password' && !found) throw new Error(`There is no user ${email}.`)
   const password = await readPassword()
-  const { minPasswordLength, maxPasswordLength } = ctx.password.config
-  if (password.length < minPasswordLength || password.length > maxPasswordLength) {
-    throw new Error(`The password must be ${minPasswordLength} to ${maxPasswordLength} characters.`)
-  }
+  if (!passwordOk(password)) throw new Error(PASSWORD_HINT)
   if (command === 'add') {
     // Called without a session, Better Auth's admin API lets the server create anyone.
     await auth.api.createUser({ body: { email, name, password, role } })

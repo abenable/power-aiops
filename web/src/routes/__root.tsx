@@ -28,11 +28,12 @@ export const Route = createRootRoute({
     return {
       sidebarOpen: sidebarOpen(),
       user,
-      recent: user ? listThreads({ data: { source: 'web', perPage: 20 } }).catch(() => null) : Promise.resolve(null),
+      recent: user ? listThreads({ data: { source: 'web', perPage: 20, mine: true } }).catch(() => null) : Promise.resolve(null),
       policy: user ? await getPolicy().catch(() => null) : null,
     }
   },
-  staleTime: 5 * 60_000,
+  // Mode in the sidebar should track kill-switch / mode changes without a long wait.
+  staleTime: 30_000,
   shellComponent: RootDocument,
   component: RootLayout,
   errorComponent: ErrorState,

@@ -90,6 +90,23 @@ def test_threads_are_listed_and_replayed(monkeypatch):
     assert asyncio.run(conversations.read_thread("missing")) is None
 
 
+def test_threads_are_filtered_and_paged_with_actor(monkeypatch):
+    monkeypatch.setattr(api.settings, "api_key", "")
+    use_fake_llm(monkeypatch, FlatLLM("ok"))
+    asyncio.run(investigate.investigate("one", "web-a", actor="user:able@example.com", surface="web"))
+    asyncio.run(investigate.investigate("two", "web-b", actor="user:peter@example.com", surface="web"))
+    asyncio.run(investigate.investigate("three", "harbor", actor="anonymous", surface="api"))
+    client = TestClient(api.app)
+
+    page = client.get("/threads", params={"source": "web", "per_page": 1, "page": 1}).json()
+    assert page["total"] == 2 and page["pages"] == 2 and len(page["threads"]) == 1
+    assert page["threads"][0]["actor"] in {"user:able@example.com", "user:peter@example.com"}
+    mine = client.get("/threads", params={"actor": "user:able@example.com", "source": "web"}).json()
+    assert [t["thread_id"] for t in mine["threads"]] == ["web-a"]
+    assert client.get("/threads/web-a").json()["actor"] == "user:able@example.com"
+    assert client.get("/threads", params={"q": "three"}).json()["threads"][0]["thread_id"] == "harbor"
+
+
 def test_api_streams_server_sent_events_and_serves_transcripts(monkeypatch):
     monkeypatch.setattr(api.settings, "api_key", "")
     _tool_then_answer(monkeypatch)

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { parseCommand } from './commands.ts'
 import type { TranscriptMessage } from './transcript.ts'
-import { beforeRunInFlight, heldCalls, sourceOf, toUIMessages, turnsOf } from './transcript.ts'
+import { beforeRunInFlight, canChatOnThread, heldCalls, sourceOf, toUIMessages, turnsOf } from './transcript.ts'
 
 const at = (s: number) => new Date(Date.UTC(2026, 8, 27, 12, 0, s)).toISOString()
 
@@ -31,6 +31,18 @@ test('sources come from the thread id', () => {
   assert.equal(sourceOf('bg:web-1f2e'), 'other')
   assert.equal(sourceOf('1526921636857516062'), 'discord')
   assert.equal(sourceOf('harbor'), 'other')
+})
+
+test('only the owner or an admin continues a live web chat', () => {
+  const owner = { email: 'able@example.com', role: 'operator' }
+  const other = { email: 'peter@example.com', role: 'operator' }
+  const admin = { email: 'admin@example.com', role: 'admin' }
+  assert.equal(canChatOnThread('user:able@example.com', owner), true)
+  assert.equal(canChatOnThread('user:able@example.com', other), false)
+  assert.equal(canChatOnThread('user:able@example.com', admin), true)
+  assert.equal(canChatOnThread('', owner), true)
+  assert.equal(canChatOnThread(undefined, owner), true)
+  assert.equal(canChatOnThread('user:able@example.com', null), false)
 })
 
 test('a transcript becomes one assistant message per turn with tool results attached', () => {

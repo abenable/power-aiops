@@ -39,30 +39,37 @@ it asks before each one.
 Web conversations use thread ids starting `web-`, so they never share memory
 with a Discord channel. A background run that a web chat delegated
 (`bg:web-<id>:<n>`) opens as a chat too, so an action it holds can be approved
-there; the Overview's Review button goes to it. Discord and API threads open
-read-only as transcripts; continuing them from the web would write into that
-channel's history. So do incident, goal check and report threads, and the
-background runs of all of these. When a run on one of them holds an action, its
-transcript lists each held call with **Approve** and **Deny**, and sends the
-decisions together once every call has one. That is the request the chat sends,
-from the same roles, and the audit names who decided. The run then goes on as the
-run that paused, so an incident's answer still goes to the incident channel and
-a DM's to the DM. The transcript has no box for a new question. Command
-results are not stored in agent memory, so a reloaded chat shows the
-investigations but not the command output.
+there; the Overview's Review button goes to it. **Live chat** (send a new
+question, Stop, resume a stream) is for the person who started that web thread
+(`user:<email>` on its first run) or an admin; anyone else is sent to the
+transcript. Approving or denying a held action stays open to every signed-in
+role (a teammate can clear a pause when the asker is away); a Discord DM's held
+actions still need an admin. Discord and API threads open read-only as
+transcripts; continuing them from the web would write into that channel's
+history. So do incident, goal check and report threads, and the background runs
+of all of these. When a run on one of them holds an action, its transcript lists
+each held call with **Approve** and **Deny**, and sends the decisions together
+once every call has one. That is the request the chat sends, from the same
+roles, and the audit names who decided. The run then goes on as the run that
+paused, so an incident's answer still goes to the incident channel and a DM's to
+the DM. The transcript has no box for a new question. Command results are not
+stored in agent memory, so a reloaded chat shows the investigations but not the
+command output.
 
 Discord DMs are for admins only. History lists them, their transcripts open,
 and the Actions page and a transcript's audit panel show their runs' audit rows
 (actions, and the notes written to memory) only for an admin; for an operator
-the API leaves them out and answers `404`. There is no link from a Discord account to a web user, so "only the
-person who wrote it" cannot be checked, and the rule is admins instead. A thread
-counts as a DM when any run on it came from one, a delegated run of a DM
-included. A Discord thread that no run has recorded as a shared channel, such as
-one from before runs carried a surface, counts as a DM too. Shared-channel,
-web, API and runtime threads stay open to every signed-in user. The web server
-sets the API's `include_dm` (on `/threads`, `/threads/{id}`, `/audit` and a
-decision sent to `/investigate/stream`) for an admin, so only an admin can
-approve or reject what a DM run holds. Anyone holding the API key can set it too.
+the API leaves them out and answers `404`. There is no link from a Discord
+account to a web user, so "only the person who wrote it" cannot be checked, and
+the rule is admins instead. A thread counts as a DM when any run on it came from
+one, a delegated run of a DM included. A Discord thread that no run has recorded
+as a shared channel, such as one from before runs carried a surface, counts as a
+DM too. Shared-channel, API and runtime threads stay open to every signed-in
+user as transcripts; web threads appear in History for everyone, but only the
+owner (or an admin) opens them as a live chat. The web server sets the API's
+`include_dm` (on `/threads`, `/threads/{id}`, `/audit` and a decision sent to
+`/investigate/stream`) for an admin, so only an admin can approve or reject what
+a DM run holds. Anyone holding the API key can set it too.
 
 ## Signing in and roles
 
@@ -107,13 +114,16 @@ it as, for example, `by able@example.com (admin)`. See
 
 Signing in allows 3 tries per 10 seconds from one address, then answers `429`
 until the window passes. A session ends 7 days after you sign in.
-Setting someone else's password from the Users page signs them out
-everywhere; removing them does too.
+Passwords need at least 10 characters with a letter and a number (Users page
+and the CLI both check). Setting someone else's password from the Users page
+signs them out everywhere; removing them does too.
 
 The app serves plain HTTP, so a password and the session cookie cross the
 network unencrypted. On the testbed LAN or the router's wifi, someone capturing
 traffic could read them. Tailscale encrypts its own traffic, so the tailnet
-address is the safer one to use.
+address is the safer one to use. When `WEB_HOST` is not loopback and
+`BETTER_AUTH_URL` is not `https://…`, the web process logs a warning at start,
+and the sign-in page shows the same warning in the browser.
 
 ### Adding people from the command line
 

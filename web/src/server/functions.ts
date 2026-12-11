@@ -2,8 +2,9 @@ import { createIsomorphicFn, createServerFn } from '@tanstack/react-start'
 import { getCookie, getRequest, setResponseStatus } from '@tanstack/react-start/server'
 import { APIError } from 'better-auth/api'
 import { z } from 'zod'
+import { Password } from '@/lib/password'
 import type { AgentTool, Thread, TranscriptMessage } from '@/lib/transcript'
-import { WEB_THREAD, sourceOf } from '@/lib/transcript'
+import { WEB_THREAD } from '@/lib/transcript'
 import type { AgentNode } from '@/components/node-table'
 import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
@@ -13,6 +14,7 @@ import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
 import { auth, operator, signedInUser } from './auth.server'
 import { decide } from './chat.server'
+import { requireChatOwner } from './ownership.server'
 
 // The signed-in user if their role allows `permissions`; otherwise a 401 or 403 and the reason.
 async function allowed(permissions: Parameters<typeof can>[1]) {
@@ -45,31 +47,35 @@ export const listThreads = createServerFn()
       source: z.enum(['all', 'web', 'discord', 'other']).default('all'),
       page: z.number().int().min(1).default(1),
       perPage: z.number().int().min(1).max(100).default(25),
+      // Sidebar: only web threads this person owns (admins still see everyone's when unset).
+      mine: z.boolean().optional(),
     }),
   )
   .handler(async ({ data }) => {
-    const { threads } = await agentJson<{ threads: Array<Thread> }>(`/threads${await dmQuery()}`)
-    const q = data.q?.toLowerCase()
-    const matching = threads.filter(
-      (t) =>
-        (data.source === 'all' || sourceOf(t.thread_id) === data.source) &&
-        (!q || t.title.toLowerCase().includes(q) || t.thread_id.includes(q)),
-    )
-    const start = (data.page - 1) * data.perPage
-    return {
-      threads: matching.slice(start, start + data.perPage),
-      total: matching.length,
-      pages: Math.max(1, Math.ceil(matching.length / data.perPage)),
-    }
+    const user = await signedInUser(getRequest().headers)
+    const query = new URLSearchParams({
+      source: data.source,
+      page: String(data.page),
+      per_page: String(data.perPage),
+    })
+    if (data.q) query.set('q', data.q)
+    if (await seesDMs()) query.set('include_dm', 'true')
+    // Recent sidebar: operators only see their own web chats (and unowned ones). History omits `mine`.
+    if (data.mine && user && user.role !== 'admin') query.set('actor', `user:${user.email}`)
+    const page = await agentJson<{ threads: Array<Thread>; total: number; pages: number }>(`/threads?${query}`)
+    return { threads: page.threads, total: page.total, pages: page.pages }
   })
 
 export const getThread = createServerFn()
   .validator(z.object({ threadId: z.string().min(1).max(100) }))
   .handler(async ({ data }) => {
     try {
-      return await agentJson<{ messages: Array<TranscriptMessage>; awaiting_approval: Array<string>; running: boolean }>(
-        `/threads/${encodeURIComponent(data.threadId)}${await dmQuery()}`,
-      )
+      return await agentJson<{
+        messages: Array<TranscriptMessage>
+        awaiting_approval: Array<string>
+        running: boolean
+        actor: string
+      }>(`/threads/${encodeURIComponent(data.threadId)}${await dmQuery()}`)
     } catch (error) {
       if (error instanceof AgentApiError && error.status === 404) return null
       throw error
@@ -80,11 +86,7 @@ export const getThread = createServerFn()
 export const stopRun = createServerFn({ method: 'POST' })
   .validator(z.object({ threadId: z.string().regex(WEB_THREAD) }))
   .handler(async ({ data }) => {
-    // Any role may chat, so any role may stop its own chat's run.
-    if (!(await signedInUser(getRequest().headers))) {
-      setResponseStatus(401)
-      throw new Error('Sign in first.')
-    }
+    await requireChatOwner(data.threadId)
     return agentJson<{ stopped: number }>(`/threads/${encodeURIComponent(data.threadId)}/run`, { method: 'DELETE' })
   })
 
@@ -203,7 +205,6 @@ export const listUsers = createServerFn().handler(async () => {
   return result.users.map((u): User => ({ id: u.id, name: u.name, email: u.email, role: (u.role ?? 'operator') as Role, createdAt: new Date(u.createdAt).toISOString() }))
 })
 
-const Password = z.string().min(8, 'Use at least 8 characters.').max(128)
 const UserId = z.string().min(1).max(100)
 
 export const createUser = createServerFn({ method: 'POST' })

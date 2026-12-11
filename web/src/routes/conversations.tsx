@@ -1,7 +1,8 @@
-import { Link, createFileRoute, stripSearchParams, useNavigate, useRouter } from '@tanstack/react-router'
+import { Link, createFileRoute, getRouteApi, stripSearchParams, useNavigate, useRouter } from '@tanstack/react-router'
 import { FileTextIcon, MessagesSquareIcon, SearchIcon } from 'lucide-react'
 import { z } from 'zod'
 import { PageHeader } from '@/components/page-header'
+import { canChatOnThread } from '@/lib/transcript'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
@@ -42,8 +43,11 @@ const SOURCES = [
   ['other', 'API & eval'],
 ] as const
 
+const root = getRouteApi('__root__')
+
 function Conversations() {
   const { threads, total, pages } = Route.useLoaderData()
+  const { user } = root.useLoaderData()
   const { q, source, page } = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
   const router = useRouter()
@@ -127,15 +131,18 @@ function Conversations() {
               <TableBody>
                 {threads.map((thread) => {
                   const origin = sourceOf(thread.thread_id)
+                  const openChat = origin === 'web' && canChatOnThread(thread.actor, user)
                   return (
                     <TableRow key={thread.thread_id}>
                       <TableCell className="max-w-md">
-                        {origin === 'web' ? (
+                        {openChat ? (
                           <Link to="/c/$threadId" params={{ threadId: thread.thread_id }} className="block truncate hover:underline">
                             {thread.title || 'Untitled'}
                           </Link>
                         ) : (
-                          <span className="block truncate">{thread.title || 'Untitled'}</span>
+                          <Link to="/transcripts/$threadId" params={{ threadId: thread.thread_id }} className="block truncate hover:underline">
+                            {thread.title || 'Untitled'}
+                          </Link>
                         )}
                         <span className="block truncate font-mono text-xs text-muted-foreground">{thread.thread_id}</span>
                       </TableCell>

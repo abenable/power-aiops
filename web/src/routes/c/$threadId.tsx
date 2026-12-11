@@ -2,8 +2,8 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import { z } from 'zod'
 import { Chat, threadTitle } from '@/components/chat'
 import { Skeleton } from '@/components/ui/skeleton'
-import { beforeRunInFlight, sourceOf, toUIMessages } from '@/lib/transcript'
-import { getThread, listTools } from '@/server/functions'
+import { beforeRunInFlight, canChatOnThread, sourceOf, toUIMessages } from '@/lib/transcript'
+import { getThread, getUser, listTools } from '@/server/functions'
 
 export const Route = createFileRoute('/c/$threadId')({
   // The chat is live client state (streaming, scroll anchoring), so only its data is server-rendered.
@@ -18,10 +18,15 @@ export const Route = createFileRoute('/c/$threadId')({
   },
   loader: async ({ params }) => {
     // The tool list only labels each call a read or an action; null when the API does not answer.
-    const [thread, tools] = await Promise.all([
+    const [thread, tools, user] = await Promise.all([
       getThread({ data: { threadId: params.threadId } }),
       listTools().catch(() => null),
+      getUser(),
     ])
+    // Someone else's web chat opens as a transcript: Approve/Deny still work there; sending does not.
+    if (thread && !canChatOnThread(thread.actor, user)) {
+      throw redirect({ to: '/transcripts/$threadId', params })
+    }
     // A run still going (the tab was closed, or another device asked): the chat rejoins it.
     const running = !!thread?.running
     return { messages: beforeRunInFlight(toUIMessages(thread?.messages ?? [], thread?.awaiting_approval), running), tools, running }

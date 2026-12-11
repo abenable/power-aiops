@@ -7,6 +7,20 @@ export type Thread = {
   updated_at: string
   turns: number
   messages: number
+  /** First non-empty run actor (`user:<email>`), or empty when the thread has no owner yet. */
+  actor?: string
+}
+
+/** Who may continue a live web chat (send, stop, resume stream). Approvals stay open to any signed-in user. */
+export function canChatOnThread(
+  threadActor: string | null | undefined,
+  user: { email: string; role?: string | null } | null | undefined,
+) {
+  if (!user) return false
+  if (user.role === 'admin') return true
+  // No run yet, or history from before actors were stored: the next message claims it.
+  if (!threadActor) return true
+  return threadActor === `user:${user.email}`
 }
 
 export type Json = string | number | boolean | null | Array<Json> | { [key: string]: Json }

@@ -11,8 +11,8 @@ await ready
 
 // The cookies a browser would send after `email` signs in.
 async function signIn(email: string, role: 'admin' | 'operator') {
-  await auth.api.createUser({ body: { email, name: email, password: 'password1', role } })
-  const { headers } = await auth.api.signInEmail({ body: { email, password: 'password1' }, returnHeaders: true })
+  await auth.api.createUser({ body: { email, name: email, password: 'password12', role } })
+  const { headers } = await auth.api.signInEmail({ body: { email, password: 'password12' }, returnHeaders: true })
   return new Headers({ cookie: headers.getSetCookie().map((c) => c.split(';')[0]).join('; ') })
 }
 
@@ -72,9 +72,9 @@ test('only an admin may halt the agent', () => {
 
 test('an operator gets 403 from every user-management route', async () => {
   const routes: Array<[string, object]> = [
-    ['/admin/create-user', { email: 'x@example.com', name: 'x', password: 'password1', role: 'operator' }],
+    ['/admin/create-user', { email: 'x@example.com', name: 'x', password: 'password12', role: 'operator' }],
     ['/admin/set-role', { userId: adminUser.id, role: 'operator' }],
-    ['/admin/set-user-password', { userId: adminUser.id, newPassword: 'password2' }],
+    ['/admin/set-user-password', { userId: adminUser.id, newPassword: 'password23' }],
     ['/admin/remove-user', { userId: adminUser.id }],
     ['/admin/list-users', {}],
   ]
@@ -106,11 +106,11 @@ test('a role is exactly admin or operator, so the only admin stays one', async (
   for (const role of [['admin', 'operator'], 'admin,operator', 'operator,admin', 'owner', '']) {
     assert.equal((await call('/admin/set-role', only, { userId: user.id, role })).status, 400, JSON.stringify(role))
   }
-  assert.equal((await call('/admin/create-user', only, { email: 'z@example.com', name: 'z', password: 'password1', role: ['admin', 'operator'] })).status, 400)
+  assert.equal((await call('/admin/create-user', only, { email: 'z@example.com', name: 'z', password: 'password12', role: ['admin', 'operator'] })).status, 400)
   assert.equal((await auth.api.getSession({ headers: only }))!.user.role, 'admin')
 })
 
 test('nobody can sign up from the browser', async () => {
-  const response = await call('/sign-up/email', new Headers({ cookie: '' }), { email: 'new@example.com', name: 'n', password: 'password1' })
+  const response = await call('/sign-up/email', new Headers({ cookie: '' }), { email: 'new@example.com', name: 'n', password: 'password12' })
   assert.equal(response.status, 400)
 })

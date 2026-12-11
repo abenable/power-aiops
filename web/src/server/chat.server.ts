@@ -59,7 +59,12 @@ async function* serverSentEvents(body: ReadableStream<Uint8Array>) {
       buffer = buffer.slice(end + 2)
       const event = /^event: (.*)$/m.exec(frame)?.[1]
       const data = /^data: (.*)$/m.exec(frame)?.[1]
-      if (event && data) yield { event, data: JSON.parse(data) }
+      if (!event || !data) continue
+      try {
+        yield { event, data: JSON.parse(data) }
+      } catch {
+        // A truncated or malformed agent frame: skip it rather than aborting the whole stream.
+      }
     }
   }
 }

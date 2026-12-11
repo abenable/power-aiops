@@ -1,4 +1,4 @@
-import { Link, createFileRoute, notFound, stripSearchParams, useNavigate, useRouter } from '@tanstack/react-router'
+import { Link, createFileRoute, getRouteApi, notFound, stripSearchParams, useNavigate, useRouter } from '@tanstack/react-router'
 import { DownloadIcon, MessagesSquareIcon } from 'lucide-react'
 import { useState } from 'react'
 import { z } from 'zod'
@@ -16,7 +16,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { formatDate } from '@/lib/format'
 import type { ToolCall, Turn } from '@/lib/transcript'
-import { formatMs, heldCalls, sourceOf, toolStats, turnsOf, wasDenied } from '@/lib/transcript'
+import { canChatOnThread, formatMs, heldCalls, sourceOf, toolStats, turnsOf, wasDenied } from '@/lib/transcript'
 import { decideHeld, getThread, listAudit } from '@/server/functions'
 
 const search = z.object({
@@ -33,11 +33,13 @@ export const Route = createFileRoute('/transcripts/$threadId')({
       listAudit({ data: { threadId: params.threadId } }).catch(() => []),
     ])
     if (!thread) throw notFound()
-    return { messages: thread.messages, actions, awaiting: thread.awaiting_approval }
+    return { messages: thread.messages, actions, awaiting: thread.awaiting_approval, actor: thread.actor }
   },
   head: () => ({ meta: [{ title: 'Power-Aware AIOps Agent · Transcript' }] }),
   component: Transcript,
 })
+
+const root = getRouteApi('__root__')
 
 const median = (values: Array<number>) => {
   if (!values.length) return null
@@ -191,7 +193,8 @@ function TurnCard({ turn, awaiting }: { turn: Turn; awaiting: Array<string> }) {
 }
 
 function Transcript() {
-  const { messages, actions, awaiting } = Route.useLoaderData()
+  const { messages, actions, awaiting, actor } = Route.useLoaderData()
+  const { user } = root.useLoaderData()
   const { threadId } = Route.useParams()
   const { view, turn } = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
@@ -212,7 +215,7 @@ function Transcript() {
   return (
     <div className="flex min-h-dvh flex-col">
       <PageHeader crumbs={[{ label: 'History', link: { to: '/conversations' } }, { label: 'Transcript' }]}>
-          {origin === 'web' && (
+          {origin === 'web' && canChatOnThread(actor, user) && (
             <Button asChild variant="secondary" size="sm">
               <Link to="/c/$threadId" params={{ threadId }}>
                 <MessagesSquareIcon data-icon="inline-start" />

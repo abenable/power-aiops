@@ -28,7 +28,8 @@ export const auth = betterAuth({
   // Waits up to 5 s for a lock, for the CLI writing while the server runs.
   database: new DatabaseSync(file, { timeout: 5000 }),
   // No sign-up: an admin adds people on the Users page, or with scripts/users.ts.
-  emailAndPassword: { enabled: true, disableSignUp: true },
+  // Letter + digit is enforced in the Users form / CLI; Better Auth enforces length here.
+  emailAndPassword: { enabled: true, disableSignUp: true, minPasswordLength: 10, maxPasswordLength: 128 },
   plugins: [admin({ ac, roles, defaultRole: 'operator', adminRoles: ['admin'] })],
   databaseHooks: {
     user: {

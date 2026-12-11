@@ -4,6 +4,8 @@ import { useState } from 'react'
 import type { ReactNode } from 'react'
 import { Logo } from '@/components/logo'
 import { PageHeader } from '@/components/page-header'
+import { ErrorState, ForbiddenState } from '@/components/states'
+import { PASSWORD_HINT } from '@/lib/password'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   AlertDialog,
@@ -38,11 +40,15 @@ import type { Role } from '@/lib/roles'
 import type { User } from '@/server/functions'
 import { createUser, listUsers, removeUser, setUserPassword, setUserRole } from '@/server/functions'
 
-// Admins only: the server functions refuse anyone else, so an operator who opens it gets the error page.
+// Admins only: the server functions refuse anyone else; operators see a clear forbidden page.
 export const Route = createFileRoute('/users')({
   loader: () => listUsers(),
   head: () => ({ meta: [{ title: 'Users · Power-Aware AIOps Agent' }] }),
   component: Users,
+  errorComponent: (props) => {
+    const message = props.error instanceof Error ? props.error.message : String(props.error)
+    return /only an admin/i.test(message) ? <ForbiddenState message={message} /> : <ErrorState {...props} />
+  },
 })
 
 const root = getRouteApi('__root__')
@@ -89,9 +95,9 @@ function UserForm({ user, onDone }: { user?: User; onDone: () => void }) {
         )}
         <Field>
           <FieldLabel htmlFor="password">{user ? 'New password' : 'Password'}</FieldLabel>
-          <Input id="password" name="password" type="password" autoComplete="new-password" minLength={8} maxLength={128} required />
+          <Input id="password" name="password" type="password" autoComplete="new-password" minLength={10} maxLength={128} required />
           <FieldDescription>
-            At least 8 characters. Give it to them yourself.{user && ' They are signed out everywhere.'}
+            {PASSWORD_HINT} Give it to them yourself.{user && ' They are signed out everywhere.'}
           </FieldDescription>
         </Field>
         {!user && (
