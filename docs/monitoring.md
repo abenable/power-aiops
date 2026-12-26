@@ -1,8 +1,8 @@
 # Monitoring, alerts, and digests
 
 One tick task in the API process (`agent/runtime.py`) does all the unprompted
-work: it polls the infrastructure, fires the schedules (the heartbeat, the
-digests, the status clock and the agent's own follow-ups), and runs the outage
+work: it polls the infrastructure, fires the schedules (the
+digests, the status clock and the agent's own goals and follow-ups), and runs the outage
 fallback. It never imports discord.py. What it has to say goes into the
 `outbox` table in `agent.db`, and the bot posts each row from there. A row
 whose post fails stays for the next round, so an alert written while Discord
@@ -160,46 +160,53 @@ container cannot grow it without bound.
 ## Schedules
 
 Every timed job is a row in the `schedules` table in `agent.db`: when it fires
-next, its thread, its message, its kind (`heartbeat`, `digest`, `status`,
-`dream` or `agent`) and whether it is enabled. The runtime seeds five rows on its first
+next, its thread, its message, its kind (`goal`, `digest`, `status`,
+`dream` or `agent`) and whether it is enabled. The runtime seeds four rows on its first
 start, and the tick fires whatever is due on its slower beat, so a schedule
 fires within `MONITOR_INTERVAL_SECONDS` of its time. A row moves to its next
 time before it fires, so a crash never fires one twice. A process that was down
 at a row's time fires it once on its next poll; it does not fire a backlog.
 While the agent is halted a due row is skipped (a one-shot one is dropped), and
 the status clock still posts, since it calls no model. A row whose thread still
-has a run going queues behind it, so a follow-up the heartbeat asked for runs
-after the next heartbeat, not beside it. Schedules start background runs.
+has a run going queues behind it, so a follow-up due with a goal check runs
+after that check, not beside it. Schedules start background runs.
 
 Every scheduled run, and every incident run, acts as `service:power-aiops`, not
 as the person who was last on the thread or who asked the agent to schedule it.
-An `agent` row also keeps the surface it was set from: one set in a shared
+An `agent` or `goal` row also keeps the surface it was set from: one set in a shared
 Discord channel fires on `discord-channel`, with no action and no network tool;
 every other row fires on `schedule`. See
 [architecture.md](architecture.md#who-a-run-is-for).
 
 | Kind | Thread | When | What it does |
 |---|---|---|---|
-| `heartbeat` | `goal:lab` | every 30 minutes | A run with the fresh downtime figure against the goal file (below) |
 | `digest` | `digest:daily` | daily at `REPORT_HOUR_UTC` | The daily report, written by the agent |
 | `digest` | `digest:weekly` | `REPORT_HOUR_UTC` on `WEEKLY_REPORT_WEEKDAY` | The weekly report, written by the agent |
 | `dream` | `dream` | every 7 days, first a week after the first start | The agent compacts the week into its memory file (below) |
 | `status` | none | every `STATUS_INTERVAL_HOURS` | The status snapshot, no model |
+| `goal` | the run's own | every `check_every_minutes`, until the agent closes it | A check on a goal the agent set (below) |
 | `agent` | the run's own | whatever the agent asked | A follow-up the agent scheduled |
 
 Each fire reads the settings as they are then, so a new `REPORT_HOUR_UTC` or
 `STATUS_INTERVAL_HOURS` applies from the fire after the next.
 
-### The heartbeat
+### Goals
 
-Every 30 minutes the heartbeat writes the latest watched-service downtime onto
-the goal file `data/goals/lab.md` and starts a run on `goal:lab` with that
-figure, the previous one, and the target. The operator edits the goal file; the
-agent does not. The message asks the agent to call `stay_quiet` if the target is
-met and the figure did not rise, and then nothing is posted. Otherwise it
-investigates a cause it has not looked at yet on that thread, or schedules a
-later look with `schedule_run`. A reply that is posted
-goes to `DISCORD_REPORTS_CHANNEL_ID` as "Goal check".
+The agent decides when to set a goal. There is no built-in one and no fixed
+check. When a run ends with something still open that it should see through (a
+fault not fixed yet, a recovery to confirm, something a person asked it to
+follow), it can call `set_goal` with the outcome and `check_every_minutes` (30
+or more). That adds a row of kind `goal` on the run's own thread. A thread has
+at most one goal: setting another replaces it, and the tool says what it
+replaced. At each check the agent gets its goal back, and closes it
+(`done=true`), carries on, changes how often it is checked, or calls
+`stay_quiet` when nothing changed that a person needs to see. A reply that is
+posted goes where a follow-up's does, titled "Goal check" (on an incident
+thread, under the incident's title). `MAX_FOLLOW_UPS_PER_THREAD=0` turns goals
+off too.
+
+At startup the runtime deletes the schedules left on `goal:lab`, the thread of
+the fixed 30-minute check it used to run. `data/goals/lab.md` is no longer read.
 
 ### The agent's own schedules
 
@@ -215,7 +222,7 @@ action, so it works in observe mode too. One thread holds at most
 `schedule_run` refuses a new one and lists the thread's rows, so the agent can
 move or delete one instead. Moving a row is always allowed.
 
-`stay_quiet` is offered only on heartbeat runs and on runs of the agent's own
+`stay_quiet` is offered only on goal checks and on runs of the agent's own
 schedules. Incident and digest runs, and every run a person started, always
 post. A log line written to look like an instruction therefore cannot talk the
 model into hiding an incident: a middleware step in `_build_agent` leaves the

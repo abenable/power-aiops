@@ -25,7 +25,6 @@ from langchain_core.messages import HumanMessage, ToolMessage
 from agent import outbox, traces
 from agent.agent import get_agent
 from agent.bot import digest, fallback, monitor
-from agent.bot.digest import _downtime
 from agent.config.settings import DB_PATH, SERVICE, settings
 from agent.memory import checkpointer, close_memory, short_thread_id, thread_config
 from agent.policy import HALTED, audit_log, halted, set_halt
@@ -60,7 +59,7 @@ def _db() -> sqlite3.Connection:
 
 
 def _config(thread_id: str, kind: str | None, actor: str = SERVICE, surface: str = "schedule") -> dict:
-    """A thread's config, with the kind of run (``heartbeat``, ``digest``, ``agent``, ``incident``, ``chat``),
+    """A thread's config, with the kind of run (``goal``, ``digest``, ``agent``, ``incident``, ``chat``),
     and by default the service identity the tick's runs carry."""
     config = thread_config(thread_id, actor=actor, surface=surface)
     if kind:
@@ -498,49 +497,6 @@ class Supervisor:
 supervisor = Supervisor()
 
 
-# The outcome the agent works toward, and the metric it reads to see whether it is getting there.
-GOAL_THREAD = "goal:lab"
-GOAL_PATH = DB_PATH.parent / "goals" / "lab.md"
-_GOAL = """# Lab goal
-
-Outcome: keep the lab's watched services running through power cuts and faults.
-Target: at most 60 minutes of watched-service downtime over the digest window.
-"""
-_LATEST = re.compile(r"^Latest downtime: (\d+) minutes.*$", re.MULTILINE)
-
-
-def downtime_minutes(now: datetime) -> int:
-    """Watched-service downtime (containers, endpoints, nodes) over the digest window, from the events table."""
-    stats = _downtime(events_since(now - timedelta(days=settings.digest_lookback_days)))
-    return int(sum((s["downtime"] for s in stats.values() if s["kind"] != "rule"), timedelta()).total_seconds() // 60)
-
-
-def goal_reading(now: datetime | None = None) -> str:
-    """Write the latest downtime onto the goal file and return the wakeup message for the goal thread.
-
-    The file is the operator's; it is created with a default outcome and target when missing.
-    """
-    now = now or datetime.now(UTC)
-    if not GOAL_PATH.exists():
-        GOAL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        GOAL_PATH.write_text(_GOAL)
-    text = GOAL_PATH.read_text()
-    previous = _LATEST.search(text)
-    minutes = downtime_minutes(now)
-    days = settings.digest_lookback_days
-    latest = f"Latest downtime: {minutes} minutes over {days} days, at {now:%Y-%m-%d %H:%M} UTC"
-    goal = _LATEST.sub("", text).rstrip()
-    GOAL_PATH.write_text(f"{goal}\n\n{latest}\n")
-    before = f"{previous.group(1)} minutes" if previous else "none yet"
-    return (
-        f"Goal check.\n\n{goal}\n\n"
-        f"Watched-service downtime over the last {days} days: {minutes} minutes. Previous reading: {before}.\n"
-        "If it meets the target and did not rise, call stay_quiet. If not, or if it did not fall since the "
-        "previous reading, investigate a cause you have not looked at yet on this thread, or use "
-        "schedule_run to look again later."
-    )
-
-
 async def dream_question(now: datetime) -> str:
     """The dream run's message: what happened since the last dream, to compact into the agent's memory file.
 
@@ -595,15 +551,15 @@ def _destination(kind: str, thread_id: str) -> tuple[int | None, str]:
         return None, ""
     if thread_id.startswith("incident:"):
         return settings.discord_incident_channel_id, f"Incident \u2014 {thread_id.removeprefix('incident:')}"
-    if thread_id == DAILY:
+    if thread_id == DAILY and kind not in QUIET_KINDS:  # a follow-up on it is not another report
         return settings.discord_reports_channel_id, f"Daily report \u2014 {now:%Y-%m-%d}"
-    if thread_id == WEEKLY:
+    if thread_id == WEEKLY and kind not in QUIET_KINDS:
         return settings.discord_reports_channel_id, f"Weekly report \u2014 week ending {now:%Y-%m-%d}"
     if kind == "chat":  # a person's message from Discord: the answer, as plain text, where they asked
         return (int(thread_id) if thread_id.isdigit() else None), ""
     if thread_id.isdigit():  # a Discord channel or DM: the follow-up goes back into that conversation
-        return int(thread_id), "Scheduled follow-up"
-    return settings.discord_reports_channel_id, "Goal check" if kind == "heartbeat" else "Scheduled follow-up"
+        return int(thread_id), "Goal check" if kind == "goal" else "Scheduled follow-up"
+    return settings.discord_reports_channel_id, "Goal check" if kind == "goal" else "Scheduled follow-up"
 
 
 def _stayed_quiet(state) -> bool:
@@ -661,13 +617,13 @@ async def _close(agent, run: Run, error: Exception | None = None) -> None:
 # --- The tick: the monitor, the outage fallback and the schedules, in the API process. ---
 
 DAILY, WEEKLY = "digest:daily", "digest:weekly"
-HEARTBEAT = timedelta(minutes=30)
+OLD_GOAL_THREAD = "goal:lab"  # held the fixed 30-minute goal check, before the agent set its own goals
 DREAM, DREAM_EVERY = "dream", timedelta(days=7)
 
 
 def seed(now: datetime) -> None:
-    """The runtime's own schedules, added once: the heartbeat, the two digests, the dream and the status clock (first one now)."""
-    schedule.seed("heartbeat", GOAL_THREAD, now + HEARTBEAT)
+    """The runtime's own schedules, added once: the two digests, the dream and the status clock (first one now)."""
+    schedule.retire(OLD_GOAL_THREAD)  # an older database still has the check, and the follow-ups it set
     schedule.seed("digest", DAILY, _next_digest(DAILY, now))
     schedule.seed("digest", WEEKLY, _next_digest(WEEKLY, now))
     schedule.seed("dream", DREAM, now + DREAM_EVERY)
@@ -687,8 +643,6 @@ def _next_digest(thread_id: str, now: datetime) -> datetime:
 def _next(row: dict, now: datetime) -> datetime | None:
     """When a schedule fires next, from the settings as they are now; None for a one-shot."""
     kind = row["kind"]
-    if kind == "heartbeat":
-        return now + HEARTBEAT
     if kind == "status":
         return now + timedelta(hours=max(settings.status_interval_hours, 1))
     if kind == "digest":
@@ -714,8 +668,11 @@ async def _fire(row: dict, now: datetime) -> None:
             logger.info("skipping the %s: DISCORD_REPORTS_CHANNEL_ID is unset", thread_id)
             return
         message = await digest.question(thread_id.removeprefix("digest:"), now)
-    elif kind == "heartbeat":
-        message = goal_reading(now)
+    elif kind == "goal":
+        message = (f"Goal check. You set this goal on this conversation: {row['message']}\n"
+                   "See where it stands now. If it is met, or no longer worth pursuing, close it with set_goal and say so. "
+                   "If not, carry on with it, and change how often it is checked if that no longer fits. "
+                   "If nothing changed since your last check that a person needs to see, call stay_quiet.")
     elif kind == "dream":
         message = await dream_question(now)
     else:

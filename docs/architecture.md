@@ -31,7 +31,7 @@ agent/runtime.py  the tick
   │  every 5 s:      PromQL rules (agent/bot/monitor.py), outage fallback (agent/bot/fallback.py)
   │  every 60 s:     nodes, containers, endpoints, log rules, then due schedules
   ├─> outbox ──> the bot posts: alerts, status, digests, incident and follow-up replies
-  └─> supervisor.submit: incident:<name>, goal:lab, digest:daily|weekly, agent follow-ups
+  └─> supervisor.submit: incident:<name>, digest:daily|weekly, dream, agent goals and follow-ups
 ```
 
 The agent runs in one process, `power-aiops api` ([api.md](api.md)). Compose
@@ -85,7 +85,7 @@ a second agent. Only the API process calls `get_agent()`.
 | `ModelRetryMiddleware` | Retries a failed model call up to twice. A run that exhausts the retries ends with `Model call failed`. |
 | `ToolCallLimitMiddleware` | Caps a run at `MAX_TOOL_STEPS` **tool calls**. The call that would exceed it is not executed, nor are its siblings on the same message; the run ends with an explanation. |
 | `brake` (`agent/policy.py`) | Before each model call, ends the run with a fixed sentence if the agent is halted or has made `MAX_MODEL_CALLS_PER_HOUR` calls in the last hour. Otherwise it logs the call as a `model` row in `run_steps`, which is what the cap counts. A call it stops is logged too, with the rule `halt` or `spend`, and does not count, and the audit gets an `ended` row for the run with that rule as its action. It runs before the summarizer, so a halt stops that call too. The summarizer's calls are not logged. `ModelRetryMiddleware`'s retries skip the check, but `trace` logs them, so they count from the next check on. |
-| `bind_by_run` (`agent/agent.py`) | Before each model call, narrows the tool list from the run's config. `stay_quiet` stays only on a heartbeat run or a run of the agent's own schedule (the runtime puts that kind in the config). On the `discord-channel` surface it also takes out every action and every network tool. See [Who a run is for](#who-a-run-is-for). |
+| `bind_by_run` (`agent/agent.py`) | Before each model call, narrows the tool list from the run's config. `stay_quiet` stays only on a goal check or a run of the agent's own schedule (the runtime puts that kind in the config). On the `discord-channel` surface it also takes out every action and every network tool. See [Who a run is for](#who-a-run-is-for). |
 | `trace` (`agent/traces.py`) | Wraps each model call, inside the retries and inside `bind_by_run`, and fills in the brake's row: the tools the call was offered, the token counts the response reports, the latency, and the error if the call raised. A retry gets a row of its own. See [Traces](#traces). |
 | `ToolRetryMiddleware` | Retries a raising tool once before the error is handed on. Covers the transient case — a backend that refuses one connection and answers the next. |
 | `ToolErrorMiddleware` | A tool still raising after its retry becomes a `ToolMessage` the model can read and react to, instead of an exception that kills the turn. |
@@ -124,15 +124,15 @@ thread has one run at a time: a second message on a busy thread waits until
 the first run ends, then runs on its checkpoint. At most `MAX_CONCURRENT_RUNS`
 runs (default 2) are in flight across all threads. When a slot frees, the
 supervisor starts an `interactive` run first (a Discord message, a slash
-command, the web chat, an API call), then a `background` one (the heartbeat,
-digests, incidents, agent follow-ups, delegated runs and their answers),
+command, the web chat, an API call), then a `background` one (digests,
+incidents, agent goals and follow-ups, delegated runs and their answers),
 oldest first within each. A person's message waits for a free slot but never
 behind background work that came earlier. A thread takes at most
 `MAX_QUEUED` (5) waiting runs, and at most `MAX_RUNS_PER_THREAD_PER_HOUR`
 (default 20) runs started with a new message in the last hour, counted from its
 `runs` rows. Past either one `submit()` raises `Busy`, so one channel cannot
-fill the queue or use up the hourly model-call cap that the heartbeat,
-incidents and digests share. An approval decision carries on a run that was
+fill the queue or use up the hourly model-call cap that
+incidents, digests and goal checks share. An approval decision carries on a run that was
 already counted, so only the queue limit applies to it, and a startup resume
 skips both. The tick logs a refused incident run and goes on to the next
 incident; its alert is already out. A refused scheduled run or delegated answer
@@ -273,13 +273,13 @@ A read the shutdown cut off runs again; an action does not (see
 ### Delivery
 
 A run the tick started carries its kind in the config (`incident`, `digest`,
-`heartbeat`, `dream` or `agent`), and its row keeps it, so a resumed run keeps
+`goal`, `dream` or `agent`), and its row keeps it, so a resumed run keeps
 it too. A Discord message runs as kind `chat`, and so does a web stream on a
 Discord channel's thread. When such a run ends, the supervisor puts its reply
 on the outbox for the channel its thread belongs to: `incident:` threads to the
-incident channel, the digests and `goal:lab` to the reports channel, a Discord
+incident channel, the digests to the reports channel, a Discord
 channel's own thread back to that channel (a `chat` reply as plain text, the
-rest as embeds). The dream posts nothing. A heartbeat or follow-up run that
+rest as embeds). The dream posts nothing. A goal check or follow-up run that
 called `stay_quiet` posts nothing. A run that raised posts the error instead. A
 run that pauses for approval posts where to approve it. The web's decision
 resumes it with the kind on its row, so its answer goes out as the paused run's
@@ -315,7 +315,7 @@ Every run's config carries `actor`, `surface`, `agent_id` (`power-aiops`) and
 |---|---|
 | `user:discord:<id>` | The Discord user who sent the message or slash command. |
 | `user:<email>` | The person signed in to the web app; the web server sets it from the session. |
-| `service:power-aiops` | Nobody: the heartbeat, digests, incidents, the dream, every schedule the agent set (even one a person asked for), and the outage fallback's actions. |
+| `service:power-aiops` | Nobody: digests, incidents, the dream, every goal and schedule the agent set (even one a person asked for), and the outage fallback's actions. |
 | `local` | A loopback caller of the API that named no one while `API_KEY` is unset: someone at this machine, a script, the eval, a `curl`. |
 | `anonymous` | Any other caller of the API that named no one. It is not a person, so its runs have no user memory. |
 
@@ -388,17 +388,11 @@ it calls no model. `DELETE /halt` lifts the halt. Both are in the audit log,
 with who did it, and so is each run the `brake` ended (event `ended`, action
 `halt` or `spend`, with the run's actor).
 
-### The goal
+### Goals
 
-`data/goals/lab.md` holds the outcome the agent works toward and a target. The
-operator edits it; the runtime creates it with a default (at most 60 minutes of
-watched-service downtime over the digest window) when it is missing. The metric
-is the downtime of containers, endpoints and nodes in the `events` table over
-`DIGEST_LOOKBACK_DAYS`, paired the way the weekly digest pairs them. Rule
-firings are not counted. Every 30 minutes the heartbeat schedule writes the
-latest figure onto the file and submits a run on the thread `goal:lab` whose
-message holds the goal, the fresh figure and the previous one. The agent either
-calls `stay_quiet` or looks at a cause it has not checked yet on that thread.
+The agent sets its own goals with `set_goal`, at most one per thread, and is run
+again on that thread at the interval it chose until it closes the goal. Nothing
+sets one for it. See [monitoring.md](monitoring.md#goals).
 
 ## Memory
 
@@ -465,11 +459,12 @@ the model when to reach for it and which discovery call to make first.
 | Prometheus | `list_metric_names`, `get_label_values`, `query_prometheus`, `query_prometheus_range` |
 | Loki | `get_loki_label_values`, `query_loki`, `query_loki_range`, `ssh_logins`, `privilege_events` |
 | Nodes (only with `NODES` set) | `list_nodes`, `node_status`, `node_inspect`, `node_journal`, `read_node_file` |
-| Agent (always) | `schedule_run`, `stay_quiet`, `read_memory`, `write_memory` |
+| Agent (always) | `schedule_run`, `set_goal`, `delegate`, `stay_quiet`, `read_memory`, `write_memory` |
 
 **Schedule tools** (`agent/tools/schedule.py`). `schedule_run` adds, moves or
-deletes a later run of the agent on the calling run's own thread, and
-`stay_quiet` keeps a heartbeat or follow-up run from posting. Neither is an
+deletes a later run of the agent on the calling run's own thread,
+`set_goal` keeps that thread's one goal, and `stay_quiet` keeps a goal check or
+follow-up run from posting. None is an
 action, so observe mode keeps them. See [monitoring.md](monitoring.md#schedules).
 
 **Memory tools** (`agent/tools/memory.py`). `read_memory` and `write_memory`
@@ -597,7 +592,7 @@ Thin wrappers that give the shared agent a question and a thread.
 
 The monitor's incident investigation runs on `incident:{rule}` and the weekly
 digest's **Why** on `digest:weekly`, so each continues its own thread. The
-weekly dream reads what people wrote on the incident threads and on `goal:lab`.
+weekly dream reads what people wrote on the incident threads.
 
 ## Storage
 
@@ -609,7 +604,7 @@ Two SQLite files under `data/`:
 | `memory.db` | conversation checkpoints | `agent/memory.py` (async, sole connection) |
 
 `DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it,
-and so are the goal file `goals/lab.md` and the memory files in `memory/`.
+and so are the memory files in `memory/`.
 
 ## Configuration
 

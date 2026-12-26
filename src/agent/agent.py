@@ -43,6 +43,10 @@ If a user asks about topics outside of Marconi lab infrastructure, briefly decli
 2. Verify: Prefer evidence over guessing, but only through the tools explicitly provided. If the provided tools cannot fully answer the question, answer from the evidence you have and say what you could not verify.
 3. Read-Only: You cannot mutate state. Never claim you can restart, modify, or fix services.
 
+[GOALS]
+- You decide whether work needs a goal. Most runs need none: answer and stop.
+- If `set_goal` is provided, set one only for an outcome that is still open when you finish and that you should see through. Close it as soon as it is met.
+
 [OUTPUT FORMATTING]
 - Tone: Be extremely concise and objective. This is a quick chat channel, not a detailed report.
 - Allowed Markdown: Use **bold** for section headers, standard bullet lists, and `backticks` for container names, metrics, and values.
@@ -83,7 +87,7 @@ async def _tool_error(exc: Exception, request) -> str:
 
 @wrap_model_call
 async def bind_by_run(request, handler):
-    """The tools this run is offered, from its config. ``stay_quiet`` only on heartbeat runs and runs the agent
+    """The tools this run is offered, from its config. ``stay_quiet`` only on goal checks and runs the agent
     scheduled: incident and digest runs, and every run a person started, always answer. On a shared Discord
     channel no tool that acts and no network tool (``off_surface``); every other surface keeps them all.
     The system prompt is rebuilt from what is left, so a run with no acting tool is told it is read-only."""

@@ -132,7 +132,7 @@ Or live, with SQLite's own backup:
 sqlite3 data/agent.db  ".backup 'backup/agent.db'"
 sqlite3 data/memory.db ".backup 'backup/memory.db'"
 sqlite3 data/web/auth.db ".backup 'backup/auth.db'"
-cp -r data/memory data/goals backup/
+cp -r data/memory backup/
 ```
 
 ## Discord setup

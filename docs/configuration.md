@@ -15,7 +15,7 @@ Blank is treated as unset for string settings, so a placeholder like
 | `DISCORD_GUILD_ID` | unset | Sync slash commands to one guild (instant) instead of globally (up to an hour). |
 | `DISCORD_ALERT_CHANNEL_ID` | unset | Where down-alerts go. Unset disables them. |
 | `DISCORD_STATUS_CHANNEL_ID` | unset | Where recovery notices and the periodic status snapshot go. Unset disables the snapshot. |
-| `DISCORD_REPORTS_CHANNEL_ID` | unset | Where scheduled digests go, and the replies of the heartbeat and of the agent's own schedules on threads that are not a Discord channel. Unset disables the digests. A forum channel works, and each digest opens its own thread. |
+| `DISCORD_REPORTS_CHANNEL_ID` | unset | Where scheduled digests go, and the replies of the agent's own goal checks and schedules on threads that are not a Discord channel. Unset disables the digests. A forum channel works, and each digest opens its own thread. |
 | `DISCORD_INCIDENT_CHANNEL_ID` | unset | Where the agent's run on an incident is posted when a container, node or endpoint goes down or a rule starts firing. Unset skips the run entirely; the alert still goes out. |
 | `DISCORD_LOG_CHANNEL_ID` | unset | Mirror INFO+ logs into Discord, batched into one message per second. |
 
@@ -48,7 +48,7 @@ through the environment; see [architecture.md](architecture.md#the-model).
 | `MAX_CONCURRENT_RUNS` | `2` | Runs of the agent in flight at once, across conversations. Further runs queue; when a slot frees, a person's question starts before scheduled, incident and delegated work. Each conversation has one run at a time whatever this says. Raise it if the model server can take more parallel requests. |
 | `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached, logged in the audit as event `ended`, action `spend`. `0` allows none. Calls by the summarizer are not counted; a retry counts once it has happened. |
 | `MAX_RUNS_PER_THREAD_PER_HOUR` | `20` | Runs started with a new message on one conversation (a Discord channel or DM, a web chat, an incident thread) in the last hour, counted from the `runs` table. Past it the supervisor refuses the next one with `Busy`, so one busy channel cannot use up `MAX_MODEL_CALLS_PER_HOUR`, which the heartbeat, incidents and digests share. People's messages, scheduled follow-ups and a delegated run's answer all count, and a refused follow-up or answer is dropped (logged). An approval decision does not, and neither does a run resumed at startup. Read at every submit. `0` refuses every new message. |
-| `MAX_FOLLOW_UPS_PER_THREAD` | `5` | Follow-ups one conversation may have waiting at once: the rows `schedule_run` made on its thread, repeating ones included. Past it, `schedule_run` refuses a new one and lists the thread's rows to move or delete. `0` allows none. |
+| `MAX_FOLLOW_UPS_PER_THREAD` | `5` | Follow-ups one conversation may have waiting at once: the rows `schedule_run` made on its thread, repeating ones included. Past it, `schedule_run` refuses a new one and lists the thread's rows to move or delete. `0` allows none, and no goals (`set_goal`). |
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
 | `AGENT_ENV` | `production` | Stored on every run as `agent_env`, so runs from a lab or a test database can be told apart from the real ones. Any string. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
@@ -156,10 +156,10 @@ counts as down; a capped node does not, so a cap's undo is noted on no run.
 |---|---|---|
 | `REPORT_HOUR_UTC` | `5` | Hour (UTC) the daily digest posts. `5` is 08:00 in EAT (UTC+3). |
 | `WEEKLY_REPORT_WEEKDAY` | `0` (Monday) | Weekday the weekly digest also posts. |
-| `DIGEST_LOOKBACK_DAYS` | `7` | Window the weekly digest covers, and the window of the downtime figure on the goal thread. |
+| `DIGEST_LOOKBACK_DAYS` | `7` | Window the weekly digest covers. |
 | `STATUS_INTERVAL_HOURS` | `2` | How often the status snapshot posts. Floored at 1h. |
 
-These are rows in the `schedules` table, with the heartbeat (every 30 minutes);
+These are rows in the `schedules` table;
 see [monitoring.md](monitoring.md#schedules). Each row's next time is worked
 out from these settings when it fires, so a change applies from the fire after
 the next one.
@@ -195,7 +195,7 @@ into the container as `/app/data`).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. The checkpoints (`memory.db`), the goal file (`goals/lab.md`) and the memory files (`memory/`) sit in the same folder. |
+| `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. The checkpoints (`memory.db`) and the memory files (`memory/`) sit in the same folder. |
 
 Conversation checkpoints live in `memory.db` beside it, derived rather than
 configured separately, and opened only by `agent/memory.py`.

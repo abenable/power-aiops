@@ -8,7 +8,7 @@
 | [usage.md](usage.md) | Slash commands, DMs and mentions, what to expect back |
 | [api.md](api.md) | The HTTP API: routes, authentication, running it alongside the bot |
 | [web.md](web.md) | The web app: chat, conversation history, transcripts, running and deploying it |
-| [monitoring.md](monitoring.md) | The monitor, alerts, the watch list, schedules, the heartbeat, the dream |
+| [monitoring.md](monitoring.md) | The monitor, alerts, the watch list, schedules, goals, the dream |
 | [development.md](development.md) | Repository layout, running the tests, conventions |
 | [evaluation-plan.md](evaluation-plan.md) | The Harbor evaluation: the lab, the tasks, the grader |
 | [plans/](plans/) | Design plans: the persistent agent runtime |

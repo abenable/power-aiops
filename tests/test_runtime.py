@@ -1,4 +1,4 @@
-"""Tests for the run supervisor and the goal thread."""
+"""Tests for the run supervisor, the schedules and the agent's goals."""
 
 import asyncio
 import subprocess
@@ -208,65 +208,96 @@ def test_the_api_runs_the_supervisor_and_starts_even_if_resuming_fails(monkeypat
     stop.assert_awaited_once()
 
 
-def test_the_heartbeat_gives_the_goal_thread_the_fresh_and_previous_downtime(monkeypatch, channels):
+def _set_goal(thread, surface="api", **args):
+    config = {"configurable": {"thread_id": thread, "actor": "user:discord:42", "surface": surface}}
+    return asyncio.run(schedule.set_goal.ainvoke(args, config=config))
+
+
+def _beat(at):
+    async def run():
+        await runtime.fire_due(at)
+        await asyncio.gather(*supervisor.runs)
+
+    asyncio.run(run())
+
+
+def test_nothing_checks_a_goal_until_the_agent_sets_one_and_the_old_fixed_check_goes(monkeypatch, channels):
+    now = datetime.now(UTC)
+    schedule.seed("heartbeat", "goal:lab", now)  # a database from when the check was fixed, with a follow-up it set
+    asyncio.run(schedule.schedule_run.ainvoke({"message": "look again", "in_minutes": 5, "every_minutes": 30},
+                                              config={"configurable": {"thread_id": "goal:lab"}}))
+    runtime.seed(now)
+    assert sorted({r["kind"] for r in schedule.due(now + timedelta(days=60))}) == ["digest", "dream", "status"]
+
+
+def test_a_goal_the_agent_sets_is_checked_on_its_conversation_until_it_closes_it(monkeypatch, channels):
+    asked = {"name": "set_goal", "args": {"goal": "loki stays up for 2 hours", "check_every_minutes": 60}, "id": "g-1", "type": "tool_call"}
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[asked]), AIMessage(content="I will see it through.")]))
+    asyncio.run(investigate.investigate("keep loki up", "4242", actor="user:discord:42", surface="discord-channel"))
+    now = datetime.now(UTC)
+    assert schedule.due(now + timedelta(minutes=59)) == []
+    (row,) = schedule.due(now + timedelta(minutes=61))
+    assert (row["thread_id"], row["kind"], row["every_minutes"], row["surface"]) == ("4242", "goal", 60, "discord-channel")
+
     seen: list[str] = []
-    use_fake_llm(monkeypatch, RecordingLLM(seen, reply="On target.", flat=True))
-    events = [
-        {"target": "loki", "kind": "container", "state": "down", "at": "2026-12-10 09:00:00"},
-        {"target": "loki", "kind": "container", "state": "up", "at": "2026-12-10 09:45:00"},
-        # A rule firing is not a service down: it stays out of the figure.
-        {"target": "ssh-brute", "kind": "rule", "state": "down", "at": "2026-12-10 09:00:00"},
-        {"target": "ssh-brute", "kind": "rule", "state": "up", "at": "2026-12-10 10:00:00"},
-    ]
-    monkeypatch.setattr(runtime, "events_since", lambda _cutoff: events)
-    start = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
-    schedule.seed("heartbeat", runtime.GOAL_THREAD, start + runtime.HEARTBEAT)
+    _model(monkeypatch, RecordingLLM(seen, reply="Loki restarted again.", flat=True))
+    _beat(now + timedelta(minutes=61))
+    assert any(s.startswith("Goal check. You set this goal on this conversation: loki stays up for 2 hours") for s in seen)
+    assert _posted() == [(4242, "Goal check", "Loki restarted again.")]
+    assert schedule.due(now + timedelta(minutes=120)) == []
+    assert len(schedule.due(now + timedelta(minutes=122))) == 1  # still open: checked again
 
-    def beat(at):
-        async def run():
-            await runtime.fire_due(at)
-            await asyncio.gather(*supervisor.runs)
+    close = {"name": "set_goal", "args": {"done": True}, "id": "g-2", "type": "tool_call"}
+    _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[close]), AIMessage(content="Loki held for 2 hours.")]))
+    _beat(now + timedelta(minutes=122))
+    assert _posted()[-1] == (4242, "Goal check", "Loki held for 2 hours.")
+    assert schedule.due(now + timedelta(days=60)) == []
 
-        asyncio.run(run())
 
-    beat(start + timedelta(minutes=29))  # not yet
-    assert seen == []
-    beat(start + timedelta(minutes=30))
-    goal = runtime.GOAL_PATH.read_text()
-    assert "Target:" in goal and "Latest downtime: 45 minutes over 7 days" in goal
-    assert any("45 minutes. Previous reading: none yet." in s for s in seen)
-    assert _posted() == [(10, "Goal check", "On target.")]
+def test_a_conversation_has_one_goal_that_only_it_can_change(monkeypatch):
+    assert _set_goal("web-1", goal="loki is up").startswith("A new goal needs")
+    assert _set_goal("web-1", check_every_minutes=60).startswith("A new goal needs")
+    assert _set_goal("web-1", goal="loki is up", check_every_minutes=5).startswith("`check_every_minutes` must be between 30")
+    assert _set_goal("web-1", done=True) == "This conversation has no goal to close."
+    assert "It replaces" not in _set_goal("web-1", goal="loki is up", check_every_minutes=60)
+    assert _set_goal("web-1").startswith("A new goal needs")  # an empty call does not push the next check back
+    assert _set_goal("web-1", check_every_minutes=120).endswith("UTC: loki is up")  # the interval alone
+    assert _set_goal("web-1", goal="grafana is up").endswith("grafana is up It replaces: loki is up")
+    assert _set_goal("web-2", done=True) == "This conversation has no goal to close."
+    (row,) = schedule.due(datetime.now(UTC) + timedelta(minutes=121))
+    assert (row["message"], row["every_minutes"], row["surface"]) == ("grafana is up", 120, "api")
+    _set_goal("web-1", surface="discord-channel", goal="restart loki if it is down")  # narrowed to the channel's tools
+    _set_goal("web-1", goal="loki is up")  # and never widened again
+    (row,) = schedule.due(datetime.now(UTC) + timedelta(minutes=121))
+    assert row["surface"] == "discord-channel"
+    assert _set_goal("web-1", done=True) == "Closed the goal: loki is up"
+    monkeypatch.setattr(schedule.settings, "max_follow_ups_per_thread", 0)
+    assert _set_goal("web-1", goal="loki is up", check_every_minutes=60).startswith("Follow-ups are turned off")
 
-    # The operator edits the target; the runtime keeps it and replaces only its own line.
-    runtime.GOAL_PATH.write_text(goal.replace("at most 60 minutes", "zero minutes"))
-    events[1]["at"] = "2026-12-10 09:30:00"
-    beat(start + timedelta(minutes=60))
-    goal = runtime.GOAL_PATH.read_text()
-    assert "zero minutes" in goal and goal.count("Latest downtime:") == 1
-    assert "Latest downtime: 30 minutes" in goal
-    second = next(s for s in reversed(seen) if s.startswith("Goal check."))
-    assert "zero minutes" in second and "30 minutes. Previous reading: 45 minutes." in second
-    assert [t["thread_id"] for t in asyncio.run(conversations.list_threads())] == [runtime.GOAL_THREAD]
+
+def test_a_goal_check_on_a_report_thread_is_not_titled_as_a_report(channels):
+    assert runtime._destination("goal", runtime.DAILY) == (10, "Goal check")
+    assert runtime._destination("digest", runtime.DAILY)[1].startswith("Daily report")
 
 
 QUIET = {"name": "stay_quiet", "args": {"reason": "on target"}, "id": "quiet-1", "type": "tool_call"}
 
 
-def test_a_heartbeat_that_stays_quiet_posts_nothing(monkeypatch, channels):
+def test_a_goal_check_that_stays_quiet_posts_nothing(monkeypatch, channels):
     _model(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[QUIET]), AIMessage(content="")]))
 
     async def run():
-        await supervisor.submit(_ask("Goal check."), runtime._config(runtime.GOAL_THREAD, "heartbeat"))
+        await supervisor.submit(_ask("Goal check."), runtime._config("web-1", "goal"))
 
     asyncio.run(run())
     assert _posted() == []
     # Staying quiet is its answer: an empty last message does not make it errored.
-    assert _checks(runtime.GOAL_THREAD) == [(1, 0, 1, 1)]
+    assert _checks("web-1") == [(1, 0, 1, 1)]
 
 
-def test_stay_quiet_is_offered_only_on_heartbeat_and_scheduled_runs(monkeypatch, channels):
+def test_stay_quiet_is_offered_only_on_goal_and_scheduled_runs(monkeypatch, channels):
     offered = {}
-    for kind in (None, "incident", "digest", "heartbeat", "agent"):
+    for kind in (None, "incident", "digest", "goal", "agent"):
         seen: list[set] = []
         _model(monkeypatch, ToolsSeenLLM(seen))
 
@@ -275,7 +306,7 @@ def test_stay_quiet_is_offered_only_on_heartbeat_and_scheduled_runs(monkeypatch,
 
         asyncio.run(run())
         offered[kind] = "stay_quiet" in seen[-1] and "schedule_run" in seen[-1]
-    assert offered == {None: False, "incident": False, "digest": False, "heartbeat": True, "agent": True}
+    assert offered == {None: False, "incident": False, "digest": False, "goal": True, "agent": True}
 
 
 def test_an_incident_run_cannot_hide_its_reply(monkeypatch, channels):
@@ -327,7 +358,7 @@ def test_schedule_run_moves_and_deletes_only_this_conversations_rows():
     first = call("web-1", message="check loki", in_minutes=10, every_minutes=60)
     assert first.startswith("Schedule #1: next run at ") and first.endswith(", then every 60 minutes.")
     assert call("web-2", schedule_id=1, delete=True) == "There is no schedule #1 you created on this conversation."
-    schedule.seed("heartbeat", "web-1", datetime.now(UTC))  # the runtime's own: not the agent's to move
+    schedule.seed("goal", "web-1", datetime.now(UTC))  # not a follow-up: not schedule_run's to move
     assert call("web-1", schedule_id=2, delete=True).startswith("There is no schedule #2")
     later = datetime.now(UTC) + timedelta(minutes=20)
     assert call("web-1", schedule_id=1, in_minutes=30).startswith("Schedule #1: next run at")
@@ -380,7 +411,7 @@ def test_while_halted_the_tick_posts_alerts_and_status_and_starts_no_run(monkeyp
     monitor._changed("rule", "down", "up")
     monkeypatch.setattr(runtime.settings, "discord_status_channel_id", 40)
     monkeypatch.setattr(runtime.digest, "_snapshot", AsyncMock(return_value=["**Containers** (0)"]))
-    schedule.seed("heartbeat", runtime.GOAL_THREAD, datetime.now(UTC))
+    schedule.seed("goal", "web-1", datetime.now(UTC))
     schedule.seed("status", "status", datetime.now(UTC))
     policy.set_halt(True)
     _model(monkeypatch, SlowLLM())
@@ -397,23 +428,23 @@ def test_while_halted_the_tick_posts_alerts_and_status_and_starts_no_run(monkeyp
 
 
 def test_a_due_schedule_waits_behind_the_run_on_its_thread(monkeypatch, channels):
-    """A follow-up the heartbeat asked for falls due with the next heartbeat: it runs after that run."""
+    """A follow-up falls due with a goal check on the same thread: it runs after that check."""
     _model(monkeypatch, SlowLLM())
     now = datetime.now(UTC)
-    schedule.seed("heartbeat", runtime.GOAL_THREAD, now)
+    schedule.seed("goal", "web-1", now)
     asyncio.run(schedule.schedule_run.ainvoke({"message": "look again", "in_minutes": 5},
-                                              config={"configurable": {"thread_id": runtime.GOAL_THREAD}}))
+                                              config={"configurable": {"thread_id": "web-1"}}))
     monitor_downs = [("loki", "Container `loki` is now exited")]
 
     async def scenario():
         await runtime.fire_due(now + timedelta(minutes=5))
-        assert [t.get_name() for t in supervisor.runs] == [runtime.GOAL_THREAD]
-        assert [r.thread_id for r in supervisor.queue] == [runtime.GOAL_THREAD]  # the follow-up, waiting
+        assert [t.get_name() for t in supervisor.runs] == ["web-1"]
+        assert [r.thread_id for r in supervisor.queue] == ["web-1"]  # the follow-up, waiting
         assert schedule.due(now + timedelta(minutes=5)) == []  # both moved on: neither fires twice
         runtime.open_incidents(monitor_downs)
         runtime.open_incidents(monitor_downs, datetime.now(UTC) + timedelta(hours=1))  # past the cooldown
-        assert sorted(t.get_name() for t in supervisor.runs) == ["goal:lab", "incident:loki"]
-        supervisor.cancel(runtime.GOAL_THREAD)
+        assert sorted(t.get_name() for t in supervisor.runs) == ["incident:loki", "web-1"]
+        supervisor.cancel("web-1")
         supervisor.cancel("incident:loki")
         await asyncio.gather(*supervisor.runs, return_exceptions=True)
 
@@ -422,16 +453,16 @@ def test_a_due_schedule_waits_behind_the_run_on_its_thread(monkeypatch, channels
         assert db.execute("SELECT DISTINCT actor, surface FROM runs").fetchall() == [("service:power-aiops", "schedule")]
 
 
-def test_a_cut_off_heartbeat_is_resumed_with_its_kind_and_still_posts(monkeypatch, channels):
+def test_a_cut_off_goal_check_is_resumed_with_its_kind_and_still_posts(monkeypatch, channels):
     async def scenario():
         _model(monkeypatch, SlowLLM())
-        supervisor.submit(_ask("Goal check."), runtime._config(runtime.GOAL_THREAD, "heartbeat"))
+        supervisor.submit(_ask("Goal check."), runtime._config("web-1", "goal"))
         await asyncio.sleep(0.2)
-        await _cut_off(monkeypatch, runtime.GOAL_THREAD)
+        await _cut_off(monkeypatch, "web-1")
         assert _posted() == []
 
         _model(monkeypatch, FlatLLM("Downtime is falling."))
-        assert await supervisor.resume() == [runtime.GOAL_THREAD]
+        assert await supervisor.resume() == ["web-1"]
         await asyncio.gather(*supervisor.runs)
 
     asyncio.run(scenario())

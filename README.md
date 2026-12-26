@@ -128,10 +128,10 @@ Timed work lives in the `schedules` table:
 
 | Schedule | When | What it does |
 |---|---|---|
-| Heartbeat (`goal:lab`) | every 30 minutes | Compares watched-service downtime with the goal in `data/goals/lab.md`; says nothing if the goal is met and the downtime did not rise |
 | Daily and weekly digests | `REPORT_HOUR_UTC`, weekly on `WEEKLY_REPORT_WEEKDAY` | Reports the agent writes |
 | Status snapshot | every `STATUS_INTERVAL_HOURS` (2) | Container state, no model call |
 | Dream | every 7 days | The agent compacts the week into its memory file |
+| Goals | as often as the agent chose, until it closes the goal | Checks on an outcome the agent decided to see through (`set_goal`) |
 | The agent's own | whenever it asked | Follow-ups it set with `schedule_run` |
 
 The agent keeps notes that outlast a conversation in Markdown files under
@@ -154,7 +154,7 @@ a backend that was never set up for one that is down.
 | Loki | `query_loki`, `query_loki_range`, `get_loki_label_values`, `ssh_logins`, `privilege_events` | `LOKI_URL` is set |
 | Network | `network_status`, `interface_status`, `path_check`, `tailnet_status`, `tailnet_devices`, `router_view` | each at the level `ROUTER_ACCESS` or `TAILNET_ACCESS` allows |
 | Power | `get_power_state`, `estimate_runtime` | `POWER_URL` is set |
-| Its own work | `schedule_run`, `delegate`, `stay_quiet` | always; `stay_quiet` only on heartbeat runs and the agent's own schedules |
+| Its own work | `schedule_run`, `set_goal`, `delegate`, `stay_quiet` | always; `stay_quiet` only on goal checks and the agent's own schedules |
 | Memory | `read_memory`, `write_memory` | always |
 | Actions | below | the mode is above observe |
 
@@ -248,7 +248,7 @@ policy.toml    the operating policy
 | [usage.md](docs/usage.md) | Commands and how to talk to it |
 | [web.md](docs/web.md) | The web app: pages, sign-in and roles, running and deploying it |
 | [api.md](docs/api.md) | The HTTP API: routes, authentication, status codes |
-| [monitoring.md](docs/monitoring.md) | Alerts, the watch list, schedules, the heartbeat, the dream |
+| [monitoring.md](docs/monitoring.md) | Alerts, the watch list, schedules, goals, the dream |
 | [development.md](docs/development.md) | Layout, tests, conventions, adding a tool |
 | [evaluation-plan.md](docs/evaluation-plan.md) | The Harbor evaluation |
 | [power/README.md](power/README.md) | The power service |

@@ -1,8 +1,8 @@
 """Schedules: the runs the runtime starts on a timer (``agent/runtime.py``), and the agent's tools for its own runs.
 
-One row per schedule in ``agent.db``. The runtime seeds the heartbeat, the two digests, the dream and the
-status clock; ``schedule_run`` adds rows of kind ``agent``. ``delegate`` hands work to a background
-run now. None of these tools is an action, so observe mode keeps them, and none runs the graph itself.
+One row per schedule in ``agent.db``. The runtime seeds the two digests, the dream and the status clock;
+``schedule_run`` adds rows of kind ``agent``, and ``set_goal`` keeps at most one of kind ``goal`` per
+conversation. ``delegate`` hands work to a background run now. None of these tools is an action, so observe mode keeps them, and none runs the graph itself.
 """
 
 import sqlite3
@@ -15,12 +15,12 @@ from langchain_core.tools import tool
 
 from agent.config.settings import DB_PATH, settings
 
-KINDS = ("heartbeat", "digest", "status", "agent", "dream")
+KINDS = ("goal", "digest", "status", "agent", "dream")
 # The runs that may stay quiet. Incident and digest runs always post, so a log line written to
 # look like an instruction cannot talk the model into hiding one.
-QUIET_KINDS = ("heartbeat", "agent")
+QUIET_KINDS = ("goal", "agent")
 MIN_MINUTES = 5
-MIN_EVERY_MINUTES = 30  # the heartbeat's own cadence
+MIN_EVERY_MINUTES = 30
 MAX_MINUTES = 30 * 24 * 60
 
 
@@ -52,6 +52,12 @@ def seed(kind: str, thread_id: str, first: datetime) -> None:
     with _db() as db:
         if not db.execute("SELECT 1 FROM schedules WHERE kind = ? AND thread_id = ?", (kind, thread_id)).fetchone():
             db.execute("INSERT INTO schedules (next_at, thread_id, kind) VALUES (?, ?, ?)", (_at(first), thread_id, kind))
+
+
+def retire(thread_id: str) -> None:
+    """Delete every schedule on a thread the runtime no longer uses."""
+    with _db() as db:
+        db.execute("DELETE FROM schedules WHERE thread_id = ?", (thread_id,))
 
 
 def due(now: datetime) -> list[dict]:
@@ -140,6 +146,51 @@ async def schedule_run(
 
 
 @tool
+async def set_goal(config: RunnableConfig, goal: str = "", check_every_minutes: int = 0, done: bool = False) -> str:
+    """Set, change or close this conversation's goal: an outcome you keep working toward after this run ends.
+
+    Set one only when the work cannot finish now and is worth coming back to: a fault that is not fixed yet, a
+    recovery to confirm, or something a person asked you to see through. Do not set one for a question you can
+    answer now, a problem that is already over, or general watching: alerts already cover that.
+    For a single later look, use schedule_run.
+
+    Set or change: give `goal` (the outcome, and how you will know it is met) and `check_every_minutes`, picked
+    from how fast it can change. Either one alone changes just that on the goal you have.
+    Close: `done=true`, as soon as it is met or no longer worth pursuing.
+    A conversation has one goal at a time; you are run again on it at each check until you close it.
+    """
+    configurable = config.get("configurable", {})
+    thread, surface = str(configurable.get("thread_id", "")), str(configurable.get("surface", ""))
+    if check_every_minutes and (why := _minutes(check_every_minutes, MIN_EVERY_MINUTES, "check_every_minutes")):
+        return why
+    with _db() as db:
+        old = db.execute("SELECT * FROM schedules WHERE kind = 'goal' AND thread_id = ?", (thread,)).fetchone()
+        if done:
+            if not old:
+                return "This conversation has no goal to close."
+            db.execute("DELETE FROM schedules WHERE id = ?", (old["id"],))
+            return f"Closed the goal: {old['message']}"
+        text = goal.strip() or (old["message"] if old else "")
+        every = check_every_minutes or (old["every_minutes"] if old else 0)
+        if not (text and every) or not (goal.strip() or check_every_minutes):
+            return "A new goal needs `goal` and `check_every_minutes`."
+        next_at = _at(datetime.now(UTC) + timedelta(minutes=every))
+        if old:
+            # As in schedule_run: an edit from a shared channel narrows the row to that channel's tools, never widens it.
+            kept = surface if surface == "discord-channel" else old["surface"]
+            db.execute("UPDATE schedules SET next_at = ?, every_minutes = ?, message = ?, surface = ? WHERE id = ?",
+                       (next_at, every, text, kept, old["id"]))
+        elif settings.max_follow_ups_per_thread < 1:
+            return "Follow-ups are turned off (MAX_FOLLOW_UPS_PER_THREAD), so no goal was set."
+        else:
+            db.execute("INSERT INTO schedules (next_at, every_minutes, thread_id, message, kind, actor, surface) "
+                       "VALUES (?, ?, ?, ?, 'goal', ?, ?)",
+                       (next_at, every, thread, text, str(configurable.get("actor", "")), surface))
+    replaced = f" It replaces: {old['message']}" if old and old["message"] != text else ""
+    return f"Goal set, checked every {every} minutes, next at {next_at[:16].replace('T', ' ')} UTC: {text}{replaced}"
+
+
+@tool
 async def stay_quiet(config: RunnableConfig, reason: str = "") -> str:
     """Post nothing from this run. Call it when this check found nothing a person needs to see.
 
@@ -186,4 +237,4 @@ async def delegate(config: RunnableConfig, task: str) -> str:
     return f"Started the background run `{child}`. Its answer will come back here when it finishes; do not wait for it."
 
 
-SCHEDULE_TOOLS = [schedule_run, stay_quiet, delegate]
+SCHEDULE_TOOLS = [schedule_run, set_goal, stay_quiet, delegate]

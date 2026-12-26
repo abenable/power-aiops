@@ -115,7 +115,7 @@ def no_real_model(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def tmp_database(tmp_path, monkeypatch):
-    """Point the repository, the audit log, the policy, the checkpointer, the goal file, the memory
+    """Point the repository, the audit log, the policy, the checkpointer, the memory
     files and the runtime's tables at temp files, and keep the tick from starting with the API."""
     import agent.watchlist.repository as repo
     from agent import memory, outbox, policy, runtime, traces
@@ -133,7 +133,6 @@ def tmp_database(tmp_path, monkeypatch):
     monkeypatch.setattr(memory, "_CHECKPOINTER", InMemorySaver())
     monkeypatch.setattr(agent_mod, "_AGENT", None)
     monkeypatch.setattr(runtime, "DB_PATH", test_path)
-    monkeypatch.setattr(runtime, "GOAL_PATH", tmp_path / "goals" / "lab.md")
     monkeypatch.setattr(memory_files, "MEMORY_DIR", tmp_path / "memory")
     for module in (outbox, monitor, schedule, traces):
         monkeypatch.setattr(module, "DB_PATH", test_path)

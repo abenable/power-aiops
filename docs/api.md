@@ -123,7 +123,7 @@ acting tools, and only as the operating policy allows; at `observe` it has none.
 
 Only the API opens `memory.db`. Conversations are keyed by `thread_id`. The bot
 uses Discord channel ids and `report:<service>`, and the runtime uses
-`incident:<name>`, `digest:daily`, `digest:weekly`, `goal:lab`, `dream`, `bg:<thread>:<n>` (delegated runs) and `fallback`,
+`incident:<name>`, `digest:daily`, `digest:weekly`, `dream`, `bg:<thread>:<n>` (delegated runs) and `fallback`,
 so pass API thread ids that cannot collide with those if you do not want to
 share their history. `GET /threads` leaves out `fallback`, which holds the
 outage fallback's state, not a conversation.
