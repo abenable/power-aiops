@@ -308,8 +308,10 @@ def test_the_web_decides_on_an_action_held_on_a_thread_it_opens_read_only(monkey
         names = [f.split("\n")[0].removeprefix("event: ") for f in r.read().decode().split("\n\n") if f]
 
     assert names == ["tool_result", "token", "done"] and calls == ["api"]
+    # The incident's restart was the agent's own idea, so it was diagnosed three times first (no model here: no agreement).
+    diagnosed = [("split", actor)] if kind == "incident" else []
     assert [(r["event"], r["actor"]) for r in policy.audit_log(thread)] == [
-        ("asked", actor), ("approved", "user:op@example.com"), ("started", actor), ("done", actor)]
+        *diagnosed, ("asked", actor), ("approved", "user:op@example.com"), ("started", actor), ("done", actor)]
     with runtime._db() as db:
         assert db.execute("SELECT kind, actor, surface FROM runs WHERE thread_id = ? ORDER BY at, rowid",
                           (thread,)).fetchall() == [(kind, actor, surface), (kind or "chat", actor, surface)]

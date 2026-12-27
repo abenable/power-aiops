@@ -26,9 +26,11 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.config import get_config
 
 from agent import traces
-from agent.config.settings import AGENT_ID, DB_PATH, POLICY_PATH, settings
+from agent.config.settings import AGENT_ID, DB_PATH, POLICY_PATH, SERVICE, settings
+from agent.diagnose import diagnose
+from agent.memory import short_thread_id
 from agent.scrub import scrub
-from agent.tools.actions import ACTIONS, APPROVAL_ONLY
+from agent.tools.actions import ACTIONS, APPROVAL_ONLY, CALL
 from agent.tools.network import NETWORK_TOOLS
 from agent.watchlist.repository import events_since
 
@@ -44,6 +46,7 @@ ACTION_WINDOW = timedelta(hours=6)
 INCIDENT_GAP = timedelta(minutes=30)
 # Putting back what was paused is never counted or held back by the limit (a limit of 0 still stops it).
 UNCOUNTED = ("restore_load", "unpause_container")
+MAINS = "incident:mains"  # the runs of a power cut: its cause is known, and the policy names the steps
 
 
 @dataclass(frozen=True)
@@ -252,8 +255,14 @@ def _target(call: dict) -> str:
     return next((f"{prefix}{args[key]}" for key, prefix in _TARGET_ARGS if args.get(key)), "")
 
 
-def verdict(call: dict) -> tuple[str, str, str]:
-    return decide(load_policy(), call["name"], _target(call))
+def verdict(call: dict, policy: Policy | None = None) -> tuple[str, str, str]:
+    """``decide`` for a call, with its three diagnoses if it had them: an action the policy would run is held
+    for a person when they do not agree. Either way the person asked is told what they said."""
+    decision, mode, reason = decide(policy or load_policy(), call["name"], _target(call))
+    if decision != "refuse" and call["name"] in ACTIONS and (said := _diagnosed(call)):
+        agreed, detail = said
+        return decision if agreed else "ask", mode, f"{reason}; {detail}"
+    return decision, mode, reason
 
 
 # --- Audit log: every request for approval, decision, refusal and action. ---
@@ -363,6 +372,20 @@ def record(thread: str, call: dict, event: str, mode: str = "", detail: str = ""
         _insert(conn, thread, call, event, mode, detail, actor=actor)
 
 
+def _diagnosed(call: dict) -> tuple[bool, str] | None:
+    """Whether the diagnoses made before this call agreed, and what they said; None if it had none."""
+    with _audit_db() as conn:
+        row = conn.execute("SELECT event, detail FROM audit WHERE call_id = ? AND event IN ('agreed', 'split') "
+                           "ORDER BY rowid DESC", (call["id"],)).fetchone()
+    return (row[0] == "agreed", row[1]) if row else None
+
+
+def _alone(call: dict) -> bool:
+    """Whether the agent chose this action itself, so it needs three diagnoses first: a run nobody asked for, not
+    one that puts back what was paused, and not a power cut's."""
+    return call["name"] in ACTIONS and call["name"] not in UNCOUNTED and _actor() == SERVICE and _thread() != MAINS
+
+
 def _logged(thread: str, call: dict, event: str) -> bool:
     with _audit_db() as conn:
         row = conn.execute(
@@ -379,7 +402,7 @@ def _limit_since(thread: str, now: datetime) -> datetime:
         return since
     up = None
     for event in events_since(since):
-        if event["target"] != thread.removeprefix("incident:"):
+        if short_thread_id(f"incident:{event['target']}") != thread:
             continue
         at = datetime.strptime(event["at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
         if event["state"] == "up":
@@ -459,6 +482,18 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         names = {t.name for t in tools} | set(ACTIONS)
         super().__init__({n: {"allowed_decisions": ["approve", "reject"], "when": when} for n in names})
 
+    async def aafter_model(self, state, runtime):
+        """Diagnose three times before an action the agent chose itself, then ask or go on as the policy says.
+        Logged per call, so a run that resumes after an approval keeps what was found and asks nothing twice."""
+        last = next((m for m in reversed(state["messages"]) if isinstance(m, AIMessage)), None)
+        calls = [c for c in (last.tool_calls if last else []) if _alone(c) and not off_surface(c["name"])
+                 and _diagnosed(c) is None and not _logged(_thread(), c, "asked") and verdict(c)[0] != "refuse"]
+        if calls:
+            agreed, detail = await diagnose(state["messages"])
+            for call in calls:
+                record(_thread(), call, "agreed" if agreed else "split", detail=detail, actor=_actor())
+        return self.after_model(state, runtime)
+
     def _create_action_and_config(self, tool_call, config, state, runtime):
         if tool_call["name"] in ACTIONS:
             _, mode, reason = verdict(tool_call)
@@ -513,8 +548,11 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
                 record(thread, call, "failed", "", "the run stopped while this action ran, so it may have taken "
                        "effect; a resumed run did not run it again", actor=actor)
             return ToolMessage(content=RAN_BEFORE, name=call["name"], tool_call_id=call["id"], status="error")
-        decision, mode, reason = decide(policy, call["name"], _target(call))
-        if decision == "ask" and not _logged(thread, call, "approved"):
+        decision, mode, reason = verdict(call, policy)
+        approved = _logged(thread, call, "approved")
+        if decision == "run" and _alone(call) and _diagnosed(call) is None:
+            decision, reason = "ask", "it was not diagnosed three times"
+        if decision == "ask" and not approved:
             decision, reason = "refuse", reason + ", and the operator has not approved it"
         step["rule"] = reason
         if decision == "refuse":
@@ -526,6 +564,8 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
             record(thread, call, "refused", mode, reason, actor=actor)
             step.update(rule=reason, status="refused")
             return _refusal(call, reason)
+        ran = {"approved": approved, "did": None}
+        token = CALL.set(ran)
         try:
             result = await handler(request)
         except asyncio.CancelledError:
@@ -536,8 +576,14 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         except Exception as exc:
             record(thread, call, "failed", mode, str(exc), actor=actor)
             raise
+        finally:
+            CALL.reset(token)
         failed = getattr(result, "status", "success") == "error"
         record(thread, call, "failed" if failed else "done", mode, str(getattr(result, "content", result)), actor=actor)
+        if ran["did"] and not failed:
+            from agent import verify  # here: it imports this module
+
+            verify.watch(thread, str(get_config().get("configurable", {}).get("run_id", "")), call, _target(call), ran["did"])
         return result
 
 

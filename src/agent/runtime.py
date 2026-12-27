@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from agent import outbox, traces
+from agent import incidents, outbox, traces, verify
 from agent.agent import get_agent
 from agent.bot import digest, fallback, monitor
 from agent.config.settings import DB_PATH, SERVICE, settings
@@ -610,6 +610,8 @@ async def _close(agent, run: Run, error: Exception | None = None) -> None:
         else:  # a run that stayed quiet answered by posting nothing, whatever its last message says
             answer = "(stayed quiet)" if kind in QUIET_KINDS and _stayed_quiet(state) else reply(state, run.thread_id)
         traces.score(run.id, kind, answer, state.values.get("messages", []))
+        if error is None and kind == "incident":
+            incidents.save(run.id, run.thread_id.removeprefix("incident:"), answer)
     except Exception:  # noqa: BLE001 - the run itself is done
         logger.exception("could not score the run on thread %s", run.thread_id)
 
@@ -716,7 +718,8 @@ def open_incidents(downs: list[tuple[str, str]], now: datetime | None = None) ->
             logger.info("incident:%s had a run less than %d s ago, not again", name, monitor.INCIDENT_COOLDOWN_SECONDS)
             continue
         message = (f"This alert was just posted:\n\n{alert}\n\nDecide whether it needs an investigation. If it "
-                   "does, check the affected services' logs and metrics and give a short likely cause and next "
+                   "does, first call search_incidents with what the alert says, to see what similar incidents turned "
+                   "out to be and what fixed them; this one may still have another cause. Then check the affected services' logs and metrics and give a short likely cause and next "
                    "steps. If not, say why in one line.")
         try:
             supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread, "incident"),
@@ -771,12 +774,22 @@ async def tick() -> None:
 
 
 async def poll() -> None:
-    """The slower beat, every ``MONITOR_INTERVAL_SECONDS``: nodes, containers, endpoints, log rules, then the schedules."""
+    """The slower beat, every ``MONITOR_INTERVAL_SECONDS``: nodes, containers, endpoints, log rules, then the actions to verify and the schedules."""
     downs = await _polled(monitor._poll_nodes, monitor._poll_containers, monitor._poll_endpoints, monitor._poll_log_rules)
     try:
         open_incidents(downs)
     except Exception:  # noqa: BLE001
         logger.exception("could not open incidents")
+    try:
+        for thread, message in await verify.check():  # after the polls, so it judges by what they just saw
+            if settings.discord_incident_channel_id and not halted():
+                try:
+                    supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread, "incident"),
+                                      priority="background")
+                except Busy as exc:
+                    logger.info("no run on %s: %s", thread, exc)
+    except Exception:  # noqa: BLE001 - the next poll tries again
+        logger.exception("could not check the actions taken")
     try:
         await fire_due()
     except Exception:  # noqa: BLE001 - the next poll tries again

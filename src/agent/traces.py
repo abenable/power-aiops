@@ -108,7 +108,7 @@ def step(kind: str, name: str, status: str, *, args="", rule: str = "", detail: 
         logger.exception("could not trace the %s call %s", kind, name)
 
 
-def _model_done(offered: list[str], started: float, status: str, detail: str = "", tokens=(None, None)) -> None:
+def model_done(offered: list[str], started: float, status: str, detail: str = "", tokens=(None, None)) -> None:
     """Fill in the brake's row for this model call. A retry inside ``ModelRetryMiddleware`` has none, so it gets its own."""
     c = _configurable()
     latency = int((time.monotonic() - started) * 1000)
@@ -137,11 +137,11 @@ async def trace(request, handler):
     try:
         response = await handler(request)
     except BaseException as exc:
-        _model_done(offered, started, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error", str(exc))
+        model_done(offered, started, "cancelled" if isinstance(exc, asyncio.CancelledError) else "error", str(exc))
         raise
     ai = next((m for m in getattr(response, "result", [response]) if isinstance(m, AIMessage)), None)
     usage = (ai and ai.usage_metadata) or {}
-    _model_done(offered, started, "done", tokens=(usage.get("input_tokens"), usage.get("output_tokens")))
+    model_done(offered, started, "done", tokens=(usage.get("input_tokens"), usage.get("output_tokens")))
     return response
 
 

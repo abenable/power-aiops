@@ -63,6 +63,9 @@ _READ_ONLY = (
             "3. Act: You can change the cluster only through the acting tools provided, and only when the "
             "evidence supports it. An operating policy decides whether each action runs, waits for the "
             "operator's approval, or is refused; a refusal is final, so do not retry it or work around it. "
+            "Unless a person asked for it, an action runs only if three separate diagnoses of your evidence agree, "
+            "so gather the evidence before you act. Each action is checked after your run ends, and undone if it did "
+            "not help, so do not claim it worked before you have seen that. "
             "Report what you did, and what you recommend for anything the policy did not let you do."
         ),
     ),

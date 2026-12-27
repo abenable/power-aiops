@@ -31,7 +31,9 @@ export type Policy = {
 // halting the agent or lifting the halt (target agent): operator controls, not agent actions. `memory` is the
 // agent changing one of its memory files (action write_memory, target memory/<file>). `ended` is a run the halt
 // or the hourly model-call cap ended before its next model call (action halt or spend).
-export type AuditEvent = 'asked' | 'approved' | 'rejected' | 'refused' | 'started' | 'done' | 'failed' | 'mode' | 'halt' | 'unhalt' | 'memory' | 'ended'
+// `agreed` and `split` are the three diagnoses before an action the agent chose itself. `verified` and `no_effect`
+// are the check after an action, and `undone` and `undo_failed` what became of one that did not help.
+export type AuditEvent = 'asked' | 'approved' | 'rejected' | 'refused' | 'started' | 'done' | 'failed' | 'mode' | 'halt' | 'unhalt' | 'memory' | 'ended' | 'agreed' | 'split' | 'verified' | 'no_effect' | 'undone' | 'undo_failed'
 export const CONTROL_EVENTS = new Set<AuditEvent>(['mode', 'halt', 'unhalt'])
 
 export type AuditEntry = {

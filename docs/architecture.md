@@ -222,6 +222,8 @@ A run's `outcome` is text added after the fact, each note once:
   down, and the run must have started at or after that down. A paused
   container is down to the monitor, so a shed container's run gets the note.
   A capped node is not, so its undo goes on no run.
+- When an action is checked, `worked: ...` or `did not work: ...` goes on the run
+  that took it. See [Before and after an action](#before-and-after-an-action).
 - When a run ends, each rejection the audit logged while it ran is copied
   onto it as `rejected ... by <who>`. That is the run that carried the
   decision, which resumed the one that asked.
@@ -448,6 +450,17 @@ result it weighs, not an instruction to every run. The system prompt and
 (see [monitoring.md](monitoring.md#the-dream)). Neither tool is an action, so
 observe mode keeps them.
 
+### Past incidents
+
+When an incident run ends, `agent/incidents.py` adds it to `incidents`, a
+full-text index in `agent.db`: the target, the alert and the agent's answer.
+`search_incidents` returns the five most like a query, each with the actions its
+turn took and its outcome as they stand now. An incident run is told to call it
+first. It ranks by shared words (SQLite's BM25, rare words counting for more),
+not by meaning: "OOM" does not find "out of memory". That needs no embedding
+model. Incidents from before the index existed are not in it. Results reach the
+model as a tool result, like the memory files, and never in the prompt.
+
 ## Tools
 
 Thirteen read tools, plus five read-only node tools on a multi-node cluster, grouped by backend, and six actions that run only as the policy allows (below). Each carries a description telling
@@ -459,7 +472,7 @@ the model when to reach for it and which discovery call to make first.
 | Prometheus | `list_metric_names`, `get_label_values`, `query_prometheus`, `query_prometheus_range` |
 | Loki | `get_loki_label_values`, `query_loki`, `query_loki_range`, `ssh_logins`, `privilege_events` |
 | Nodes (only with `NODES` set) | `list_nodes`, `node_status`, `node_inspect`, `node_journal`, `read_node_file` |
-| Agent (always) | `schedule_run`, `set_goal`, `delegate`, `stay_quiet`, `read_memory`, `write_memory` |
+| Agent (always) | `schedule_run`, `set_goal`, `delegate`, `stay_quiet`, `read_memory`, `write_memory`, `search_incidents` |
 
 **Schedule tools** (`agent/tools/schedule.py`). `schedule_run` adds, moves or
 deletes a later run of the agent on the calling run's own thread,
@@ -469,6 +482,7 @@ action, so observe mode keeps them. See [monitoring.md](monitoring.md#schedules)
 
 **Memory tools** (`agent/tools/memory.py`). `read_memory` and `write_memory`
 take a scope (`agent`, `user` or `org`) and a key. See [Memory files](#memory-files).
+`search_incidents` finds past incidents like this one. See [Past incidents](#past-incidents).
 
 **Security tools** (`agent/tools/security.py`). `ssh_logins` and
 `privilege_events` read sshd, sudo and the user and group tools from the nodes'
@@ -586,6 +600,38 @@ the socket *file* read only. The Engine API behind it is writable and
 root-equivalent on the host, so the policy is the only limit on what the agent
 can change.
 
+### Before and after an action
+
+**Three diagnoses** (`agent/diagnose.py`). When a run nobody asked for (actor
+`service:power-aiops`) calls an action, `PolicyMiddleware.aafter_model` first
+makes three separate model calls over the turn's evidence: its question and what
+its tools returned, without the agent's own reasoning. Each names one component
+and one cause from a fixed list. Two that match are agreement (`agreed` in the
+audit). Otherwise, or when the model does not answer, the row is `split` and an
+action the policy would run waits for a person, who is shown what each said. The
+calls count toward `MAX_MODEL_CALLS_PER_HOUR`. A person's own request, putting
+back what was paused, and the runs of a power cut (`incident:mains`) skip this.
+It shows how sure the agent is of the cause, not that the action suits it.
+
+**The check** (`agent/verify.py`). An action on a container, a power cap or
+`shed_load` is stored in `checks`, and the poll judges it with no model call. It
+worked if what it changed still holds and, on an incident's thread, the
+incident's target is up again: `verified`, at the earliest after 60 seconds. If
+not, after 5 minutes (10 when the action can be undone, since a rule over a
+5-minute window clears late) it is `no_effect`:
+
+- an action that can be undone is undone (`undone`, or `undo_failed`) if the
+  policy lets the undo run without a person and the agent is not halted. In
+  recommend mode it is left in place and the alert says how to undo it. Only
+  what is still as the action left it is touched;
+- an alert goes to `DISCORD_ALERT_CHANNEL_ID`;
+- on an incident's thread a new run diagnoses again.
+
+The result is added to the run's `outcome`. For a power cut the check is only
+that what was paused is still paused: it does not measure the draw. A power
+cap's level cannot be read without setting it, so it counts as holding. Network
+actions and the outage fallback's own steps are not checked.
+
 ## Workflows
 
 Thin wrappers that give the shared agent a question and a thread.
@@ -606,7 +652,7 @@ Two SQLite files under `data/`:
 
 | File | Holds | Opened by |
 |---|---|---|
-| `agent.db` | `watched_containers`, `events`; `audit`, `halt`; `runs`, `run_steps`, `run_events` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/traces.py`, `agent/runtime.py` (sync) |
+| `agent.db` | `watched_containers`, `events`; `audit`, `halt`; `runs`, `run_steps`, `run_events`; `checks`; `incidents` | `agent/watchlist/repository.py`, `agent/policy.py`, `agent/traces.py`, `agent/runtime.py`, `agent/verify.py`, `agent/incidents.py` (sync) |
 | `memory.db` | conversation checkpoints | `agent/memory.py` (async, sole connection) |
 
 `DATABASE_URL` points at `agent.db`; `memory.db` is derived to sit beside it,

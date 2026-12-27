@@ -111,6 +111,8 @@ def no_real_model(monkeypatch):
     """Settings load the nearest .env, model key included (from a worktree too, it is agent/.env), so a test
     that forgets its fake would call the real model. Unless the test sets its own, the model is unreachable."""
     use_fake_llm(monkeypatch, DeadLLM())
+    # Apart from the agent's: the three diagnoses would use up a queue of its turns.
+    monkeypatch.setattr("agent.diagnose.init_chat_model", lambda *a, **kw: DeadLLM())
 
 
 @pytest.fixture(autouse=True)
@@ -118,7 +120,7 @@ def tmp_database(tmp_path, monkeypatch):
     """Point the repository, the audit log, the policy, the checkpointer, the memory
     files and the runtime's tables at temp files, and keep the tick from starting with the API."""
     import agent.watchlist.repository as repo
-    from agent import memory, outbox, policy, runtime, traces
+    from agent import incidents, memory, outbox, policy, runtime, traces, verify
     from agent import agent as agent_mod
     from agent.bot import monitor
     from agent.tools import memory as memory_files
@@ -134,7 +136,7 @@ def tmp_database(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_mod, "_AGENT", None)
     monkeypatch.setattr(runtime, "DB_PATH", test_path)
     monkeypatch.setattr(memory_files, "MEMORY_DIR", tmp_path / "memory")
-    for module in (outbox, monitor, schedule, traces):
+    for module in (outbox, monitor, schedule, traces, verify, incidents):
         monkeypatch.setattr(module, "DB_PATH", test_path)
     # Tests run one tick() or poll() at a time; the loop would poll whatever the environment configures.
     monkeypatch.setattr(runtime, "ticker", _no_tick)

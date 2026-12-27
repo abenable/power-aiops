@@ -11,6 +11,7 @@ KNOWN_TOOLS = {
     "get_loki_label_values", "query_loki", "query_loki_range",
     "schedule_run",  # bound on every run; it queues a later run and acts on nothing
     "set_goal",  # the same, checked again until the agent closes it
+    "search_incidents",  # reads the record of past incidents
     "read_memory", "write_memory",  # bound on every run; notes in data/memory, no cluster change
 }
 # The agent's actions (src/agent/tools/actions.py), bound only when a task's policy lets it act.

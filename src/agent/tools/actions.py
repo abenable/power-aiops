@@ -6,6 +6,8 @@ list_services gives it, because the policy matches its rules on that name: a loo
 match could reach a container the policy was never asked about.
 """
 
+from contextvars import ContextVar
+
 from langchain_core.tools import tool
 
 from agent.tools import docker, network, nodes
@@ -31,6 +33,17 @@ ACTIONS = {
 
 # Actions a person approves at every call, in every mode above observe, whatever the rules say.
 APPROVAL_ONLY: set[str] = {t.name for t in network.NETWORK_ACTION_TOOLS}
+
+
+# The call the policy's gate is running: ``approved`` if a person approved it, and ``did``, which the tool fills in
+# once it has changed something, for ``agent.verify``. None when an action runs outside the gate (the fallback).
+CALL: ContextVar[dict | None] = ContextVar("call", default=None)
+
+
+def _did(**did) -> None:
+    """What the action left (``names`` and their ``state``) and its ``undo``, a tool and its arguments."""
+    if (call := CALL.get()) is not None:
+        call["did"] = did
 
 
 async def _exact(container: str) -> dict | None:
@@ -60,6 +73,7 @@ async def restart_container(container: str) -> str:
     if (c := await _exact(container)) is None:
         return _unknown(container)
     await _call(c, "POST", f"/containers/{c['Id']}/restart", params={"t": 10})
+    _did(names=[container], state="running")
     return f"Restarted `{container}`. This cannot be undone."
 
 
@@ -69,6 +83,7 @@ async def pause_container(container: str) -> str:
     if (c := await _exact(container)) is None:
         return _unknown(container)
     await _call(c, "POST", f"/containers/{c['Id']}/pause")
+    _did(names=[container], state="paused", undo=("unpause_container", {"container": container}))
     return f'Paused `{container}`. Undo with unpause_container(container="{container}").'
 
 
@@ -94,6 +109,7 @@ async def set_cpu_limit(container: str, cpus: float) -> str:
         # Docker reads a zero as "leave unchanged", so the cap is lifted by allowing every CPU.
         cpus = float((await _call(c, "GET", "/info"))["NCPU"])
     await _call(c, "POST", f"{path}/update", json={"NanoCpus": int(cpus * 1e9)})
+    _did(names=[container], cpus=cpus, undo=("set_cpu_limit", {"container": container, "cpus": was}))
     return (
         f"Set `{container}` CPU limit to {cpus} (was {was or 'none'}). "
         f'Undo with set_cpu_limit(container="{container}", cpus={was}).'
@@ -107,6 +123,7 @@ async def stop_container(container: str) -> str:
         return _unknown(container)
     if (await _call(c, "POST", f"/containers/{c['Id']}/stop", params={"t": 10}) or {}).get("unchanged"):
         return f"`{container}` was already stopped; nothing changed."
+    _did(names=[container], state="stopped")
     return (
         f"Stopped `{container}`. Work in progress inside it is lost, so this cannot be undone; "
         f'bring it back with start_container(container="{container}").'
@@ -120,6 +137,7 @@ async def start_container(container: str) -> str:
         return _unknown(container)
     if (await _call(c, "POST", f"/containers/{c['Id']}/start") or {}).get("unchanged"):
         return f"`{container}` was already running; nothing changed."
+    _did(names=[container], state="running")
     return f'Started `{container}`. Undo with stop_container(container="{container}").'
 
 
@@ -148,6 +166,7 @@ async def set_node_power_cap(node: str, level: str) -> str:
     except ValueError as exc:  # not a node in NODES, or not reached over SSH
         return f"({exc})"
     other = "full" if level == "low" else "low"
+    _did(undo=("set_node_power_cap", {"node": node, "level": other}))
     return f'Set `{node}` to {level} power (was: {old}). Undo with set_node_power_cap(node="{node}", level="{other}").'
 
 
@@ -163,13 +182,14 @@ async def shed(criticality: str, pause: bool) -> tuple[list[str], list[str]]:
 
     Containers on the agent's own host are never touched, whatever their labels. Each other
     one is checked as ``pause_container`` (``unpause_container``) against the policy and
-    skipped unless that would run, so a mislabelled ``prometheus`` stays up.
+    skipped unless that would run, so a mislabelled ``prometheus`` stays up. When a person
+    approved the call, that covers the containers the policy would ask about, never the ones it refuses.
     Returns ``(changed, skipped with the reason)``.
     """
     from agent.policy import decide, load_policy  # here: the policy imports this module
 
     action, verb, state = ("pause_container", "pause", "running") if pause else ("unpause_container", "unpause", "paused")
-    policy = load_policy()
+    policy, allowed = load_policy(), ("run", "ask") if (CALL.get() or {}).get("approved") else ("run",)
     changed, skipped = [], []
     for c in await docker.list_containers(all_containers=True):
         name = docker.container_name(c)
@@ -178,7 +198,7 @@ async def shed(criticality: str, pause: bool) -> tuple[list[str], list[str]]:
         if own_host(c.get("Node")):
             skipped.append(f"`{name}` (on the agent's own host)")
             continue
-        if (verdict := decide(policy, action, name))[0] != "run":
+        if (verdict := decide(policy, action, name))[0] not in allowed:
             skipped.append(f"`{name}` ({verdict[2]})")
             continue
         try:
@@ -190,16 +210,21 @@ async def shed(criticality: str, pause: bool) -> tuple[list[str], list[str]]:
     return changed, skipped
 
 
+async def by_node() -> dict[str | None, list[dict] | None]:
+    """Every container by node (under None with ``NODES`` unset); None for a node Docker can't reach."""
+    return await docker.containers_by_node() if docker.docker_nodes() else {None: await docker._list(None, True)}
+
+
 async def resume(names: list[str]) -> dict[str, str]:
     """Unpause exactly these containers, which the outage fallback paused itself, with no policy check.
 
     Returns the ones to try again, with the reason: on a node Docker can't reach now, or
     whose unpause failed. One that is gone or no longer paused needs nothing.
     """
-    by_node = await docker.containers_by_node() if docker.docker_nodes() else {None: await docker._list(None, True)}
+    nodes_now = await by_node()
     left = {}
     for name in names:
-        containers = by_node.get(None if None in by_node else name.partition("/")[0])
+        containers = nodes_now.get(None if None in nodes_now else name.partition("/")[0])
         if containers is None:
             left[name] = "its node can't be reached"
             continue
@@ -232,7 +257,10 @@ async def shed_load(criticality: str) -> str:
     """Pause every running container labelled power-aiops.criticality=`criticality` ("sheddable" or "deferrable") on every node, to cut the cluster's draw on battery. Unlabelled and critical containers, and anything on the agent's own host, are never touched, and a container is skipped unless the policy would let pause_container run on it. Undo with restore_load."""
     if criticality not in SHEDDABLE:
         return '(criticality must be "sheddable" or "deferrable"; critical and unlabelled containers are never shed)'
-    return _shed_result(criticality, True, *await shed(criticality, pause=True))
+    changed, skipped = await shed(criticality, pause=True)
+    if changed:
+        _did(names=changed, state="paused", undo=("restore_load", {"criticality": criticality}))
+    return _shed_result(criticality, True, changed, skipped)
 
 
 @tool

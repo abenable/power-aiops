@@ -114,4 +114,5 @@ def test_unconfigured_backends_are_left_out_of_the_tool_set(monkeypatch):
         "delegate",
         "read_memory",
         "write_memory",
+        "search_incidents",
     ]

@@ -8,7 +8,7 @@ import { formatDate } from '@/lib/format'
 import type { AuditEntry } from '@/lib/policy'
 import { CONTROL_EVENTS, MODE_INFO } from '@/lib/policy'
 
-const BAD = new Set(['refused', 'failed', 'rejected', 'ended'])
+const BAD = new Set(['refused', 'failed', 'rejected', 'ended', 'split', 'no_effect', 'undo_failed'])
 
 // Newest first, as listAudit returns them. `thread` hides the transcript link (on the transcript itself).
 export function AuditTable({ entries, thread = true }: { entries: Array<AuditEntry>; thread?: boolean }) {
@@ -31,7 +31,7 @@ export function AuditTable({ entries, thread = true }: { entries: Array<AuditEnt
           <TableRow key={`${e.thread_id}/${e.call_id}/${e.event}`}>
             <TableCell className="whitespace-nowrap text-muted-foreground tabular-nums">{formatDate(e.at)}</TableCell>
             <TableCell>
-              <Badge variant={BAD.has(e.event) ? 'destructive' : e.event === 'asked' ? 'outline' : 'secondary'}>{e.event}</Badge>
+              <Badge variant={BAD.has(e.event) ? 'destructive' : e.event === 'asked' ? 'outline' : 'secondary'}>{e.event.replace('_', ' ')}</Badge>
             </TableCell>
             <TableCell className="font-mono">{e.action}</TableCell>
             <TableCell className="font-mono">{e.target || '–'}</TableCell>

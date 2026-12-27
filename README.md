@@ -155,7 +155,7 @@ a backend that was never set up for one that is down.
 | Network | `network_status`, `interface_status`, `path_check`, `tailnet_status`, `tailnet_devices`, `router_view` | each at the level `ROUTER_ACCESS` or `TAILNET_ACCESS` allows |
 | Power | `get_power_state`, `estimate_runtime` | `POWER_URL` is set |
 | Its own work | `schedule_run`, `set_goal`, `delegate`, `stay_quiet` | always; `stay_quiet` only on goal checks and the agent's own schedules |
-| Memory | `read_memory`, `write_memory` | always |
+| Memory | `read_memory`, `write_memory`, `search_incidents` | always |
 | Actions | below | the mode is above observe |
 
 With `NODES` set, the agent reaches each node's Docker over SSH and names containers
@@ -194,6 +194,12 @@ most 3 actions (putting back what was paused is not counted). A held action wait
 conversation's transcript. In a shared Discord channel the agent gets no action and no
 network tool, since nobody there is one operator. Every request, decision and action
 goes in the `audit` table with the person it was for.
+
+Before an action nobody asked for, the agent diagnoses the problem three separate times; unless
+two agree, the action waits for a person whatever the mode. A container or power action is
+checked after the run. If the incident is not over within 5 minutes (10 for an action that can be
+undone), an alert goes out, the action is undone if the policy lets the undo run unasked, and the
+agent diagnoses again. See [Before and after an action](docs/architecture.md#before-and-after-an-action).
 
 The mode can be changed on the web's Actions page (admins), with `PUT /policy/mode`, or
 by editing the file, and takes effect at the agent's next step. To stop the agent:
