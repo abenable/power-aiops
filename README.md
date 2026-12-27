@@ -168,8 +168,8 @@ before the action runs, so the model cannot talk its way past it.
 
 | Mode | What happens |
 |---|---|
-| `observe` | No action runs; the agent reports and recommends. The shipped default. |
-| `recommend` | Every action waits for an operator's approval |
+| `observe` | No action runs; the agent reports and recommends |
+| `recommend` | Every action waits for an operator's approval. The shipped default |
 | `confirm` | Reversible actions run; irreversible ones wait for approval |
 | `self-heal` | Actions run; an irreversible one skips approval only if a rule names it |
 
@@ -190,7 +190,7 @@ The actions:
 Rules in `policy.toml` match an action and a target by pattern; the first match wins,
 and no rule goes above the mode. The shipped rules keep the agent off its own containers
 (`bot`, `api`, `web`) and the monitoring it depends on, and an incident may start at
-most 3 actions. A held action waits for Approve or Deny in the web chat or the
+most 3 actions (putting back what was paused is not counted). A held action waits for Approve or Deny in the web chat or the
 conversation's transcript. In a shared Discord channel the agent gets no action and no
 network tool, since nobody there is one operator. Every request, decision and action
 goes in the `audit` table with the person it was for.

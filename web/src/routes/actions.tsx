@@ -71,7 +71,7 @@ function ModeControl({ policy }: { policy: Policy }) {
         <CardDescription>Autonomy mode</CardDescription>
         <CardTitle className="text-2xl">{MODE_INFO[policy.mode].label}</CardTitle>
         <CardDescription>
-          Up to {policy.max_actions_per_incident} actions per incident (one conversation).{' '}
+          Up to {policy.max_actions_per_incident} actions per incident.{' '}
           {admin ? (
             <>
               Pick a mode to change it. It is saved to <code className="font-mono">policy.toml</code> and applies from

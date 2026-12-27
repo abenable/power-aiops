@@ -28,7 +28,7 @@ Running alongside, unprompted, in the same API process:
 
 ```
 agent/runtime.py  the tick
-  │  every 5 s:      PromQL rules (agent/bot/monitor.py), outage fallback (agent/bot/fallback.py)
+  │  every 5 s:      PromQL rules and power events (agent/bot/monitor.py), outage fallback (agent/bot/fallback.py)
   │  every 60 s:     nodes, containers, endpoints, log rules, then due schedules
   ├─> outbox ──> the bot posts: alerts, status, digests, incident and follow-up replies
   └─> supervisor.submit: incident:<name>, digest:daily|weekly, dream, agent goals and follow-ups
@@ -553,8 +553,14 @@ action's result says how to undo it. Actions take a container's exact name, as
 Observe refuses. Recommend asks the operator every time. Confirm runs reversible
 actions and asks before the rest. Self-heal runs them, but an irreversible
 action runs unasked only if a rule names it. The file's `mode` caps every rule,
-and `max_actions_per_incident` caps the actions started in one thread. A missing
+and `max_actions_per_incident` caps the actions started in one incident. A missing
 or invalid file means observe.
+
+An incident's thread is kept for good, so the count starts again when its target
+goes down after at least 30 minutes up. A target that fails again sooner is the
+same incident, so a crash loop earns no new actions. On any thread an action also
+stops counting after 6 hours. `restore_load` and `unpause_container` are not
+counted, so the limit never leaves something paused.
 
 `PolicyMiddleware` in `agent/policy.py` enforces it. Its `after_model` step
 holds the calls the policy sends for confirmation, with approve and reject

@@ -116,7 +116,7 @@ The router and tailnet tools are offered only at the access level the agent's cr
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `POWER_URL` | blank | The power service ([power/README.md](../power/README.md)), e.g. `http://127.0.0.1:9300` on `ctl`. Set, it turns on `get_power_state` and `estimate_runtime`, the web's mains and battery panel, and the outage fallback in `policy.toml`'s `[power]` table. Blank leaves all three off. |
+| `POWER_URL` | blank | The power service ([power/README.md](../power/README.md)), e.g. `http://127.0.0.1:9300` on `ctl`. Set, it turns on `get_power_state` and `estimate_runtime`, the web's mains and battery panel, the outage alerts and runs, and the outage fallback in `policy.toml`'s `[power]` table. Blank leaves them all off. |
 
 The power service has its own settings (`POWER_HOST`, `POWER_PORT`, `POWER_TOKEN`,
 `POWER_DATA_DIR`, `POWER_CONFIG`), listed in its README. Keep `POWER_TOKEN` in `power.env`,
@@ -139,6 +139,12 @@ PROMETHEUS_ALERT_RULES=mains_off=power_mains_up == 0,
 ```
 
 `case_hot` stays silent until the power board's DS18B20s are wired.
+
+With `POWER_URL` set, an outage needs no alert rule. The API reads the power service every 5 seconds
+and starts a run on `incident:mains` when mains has been off for longer than `ride_through_sec`, as the
+charge falls below each `[[power.fallback]]` step, when mains is back, and 30 minutes before an announced
+cut. See [monitoring.md](monitoring.md#power). Leave the `mains_off`, `battery_low` and `cut_soon` rules
+above out, or each event alerts twice.
 
 The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while mains is off and the
 model can't be reached. It does only what the policy lets run without a person: listing a step

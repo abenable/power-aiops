@@ -141,6 +141,26 @@ target that flaps does not repeat it. Only a run that started at or after the
 down this up ends gets it, so a run about an earlier outage is left alone. See
 [Traces](architecture.md#traces).
 
+### Power
+
+With `POWER_URL` set, the 5-second beat also reads the power service. Each of
+these posts an alert and starts a run on `incident:mains`:
+
+- mains has been off for longer than `ride_through_sec` (30 s), so a generator
+  cutover starts nothing;
+- the charge falls below a `[[power.fallback]]` step in `policy.toml`;
+- mains has been back for `ride_through_sec`;
+- an announced cut is 30 minutes away.
+
+The run is told the power state and which of the policy's steps are due. It
+takes them with its own tools, so the policy decides whether each runs, waits
+for approval or is refused. In recommend mode a step waits for a person. When
+mains is back it resumes only what it paused. These runs have no 600-second
+cooldown and wait behind a run already on the outage, since each one is news to
+it. While the model can't be reached the runs fail and the
+[outage fallback](configuration.md) takes the steps the policy lets run without
+a person.
+
 ## The watch list
 
 `/watch <container>` adds a container to `watched_containers` in `data/agent.db`.

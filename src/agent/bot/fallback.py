@@ -232,13 +232,17 @@ async def step(power: dict, policy_now: Callable[[], Policy] = load_policy) -> N
 _last_error = ""
 
 
-async def tick() -> None:
-    """The runtime's 5 s check; never raises, so the tick keeps running. Logs a failure once, not every 5 s."""
+async def tick() -> dict | None:
+    """The runtime's 5 s check, and the reading it made; never raises, so the tick keeps running. Logs a failure
+    once, not every 5 s."""
     global _last_error
+    power = None
     try:
-        await step(await power_json("/state"))
+        power = await power_json("/state")
+        await step(power)
         _last_error = ""
     except Exception as exc:  # noqa: BLE001
         if str(exc) != _last_error:
             logger.warning("power fallback check failed: %s", exc)
         _last_error = str(exc)
+    return power

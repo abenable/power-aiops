@@ -34,6 +34,7 @@ from agent.tools.actions import (
     start_container,
     stop_container,
 )
+from agent.watchlist.repository import record_event
 from agent.runtime import supervisor
 from agent.workflows import investigate
 from tests.conftest import QueueLLM, RecordingLLM, ToolsSeenLLM, use_fake_llm
@@ -95,9 +96,10 @@ def test_a_pattern_does_not_approve_an_irreversible_action():
     assert decide(everything, "pause_container", "pi1/lab-api")[0] == "run"
 
 
-def test_the_shipped_policy_is_observe_only_and_protects_the_agent():
+def test_the_shipped_policy_asks_before_every_action_and_protects_the_agent():
     shipped = parse_policy((Path(__file__).parents[1] / "policy.toml").read_text())
-    assert shipped.mode == "observe"
+    assert shipped.mode == "recommend"
+    assert {decide(shipped, a, "pi1/lab-api")[0] for a in ACTIONS} == {"ask"}
     raised = Policy("self-heal", shipped.max_actions_per_incident, shipped.rules)
     for target in ("bot", "ctl/api", "pi1/web", "ctl/prometheus", "loki", "ctl/grafana"):
         assert decide(raised, "pause_container", target)[0] == "refuse", target
@@ -181,12 +183,12 @@ def test_setting_the_mode_rewrites_only_its_line_in_place_and_logs_it():
     policy.POLICY_PATH.write_text(SHIPPED)
     inode = policy.POLICY_PATH.stat().st_ino  # a rename would detach a Docker bind mount
     assert set_mode("confirm") == replace(parse_policy(SHIPPED), mode="confirm")
-    assert policy.POLICY_PATH.read_text() == SHIPPED.replace('\nmode = "observe"\n', '\nmode = "confirm"\n', 1)
+    assert policy.POLICY_PATH.read_text() == SHIPPED.replace('\nmode = "recommend"\n', '\nmode = "confirm"\n', 1)
     assert policy.POLICY_PATH.stat().st_ino == inode
     set_mode("confirm")  # unchanged: not written or logged again
     [entry] = policy.audit_log("web")
     assert (entry["event"], entry["action"], entry["target"], entry["mode"], entry["detail"]) == (
-        "mode", "set_mode", "policy", "confirm", "observe → confirm",
+        "mode", "set_mode", "policy", "confirm", "recommend → confirm",
     )
 
 
@@ -357,8 +359,8 @@ def test_the_audit_log_names_who_approved_rejected_or_changed_the_mode(monkeypat
     monkeypatch.setattr(api.settings, "api_key", "k")
     policy.POLICY_PATH.write_text(SHIPPED)
     client = TestClient(api.app, headers={"X-API-Key": "k", "X-Operator": "able@example.com (admin)"})
-    assert client.put("/policy/mode", json={"mode": "recommend"}).status_code == 200
-    assert policy.audit_log("web")[-1]["detail"] == "observe → recommend by able@example.com (admin)"
+    assert client.put("/policy/mode", json={"mode": "confirm"}).status_code == 200
+    assert policy.audit_log("web")[-1]["detail"] == "recommend → confirm by able@example.com (admin)"
 
     _agent_asks_for(monkeypatch, _call(call_id="c1"), _call(call_id="c2"))
     _events("lab-api is down", "who")
@@ -423,6 +425,41 @@ def test_an_incident_stops_at_its_action_limit(monkeypatch):
     assert ran == ["pi1/lab-api"]
     assert _audit("limit") == ["started", "done", "refused"]
     assert "used all 1" in policy.audit_log("limit")[-1]["detail"]
+
+
+def test_the_action_limit_starts_again_with_a_new_incident_but_not_in_a_crash_loop():
+    now = datetime.now(UTC)
+
+    def event(state, minutes_ago):
+        record_event("pi1/lab-api", "container", state)
+        with sqlite3.connect(policy.DB_PATH) as conn:
+            conn.execute("UPDATE events SET at = ? WHERE rowid = (SELECT MAX(rowid) FROM events)",
+                         ((now - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M:%S"),))
+
+    def act(call_id, thread="incident:pi1/lab-api", action="restart_container", limit=1, minutes_ago=0):
+        call = {"id": call_id, "name": action, "args": {"container": "pi1/lab-api"}}
+        started = policy._start(thread, call, "self-heal", limit)
+        with sqlite3.connect(policy.DB_PATH) as conn:
+            conn.execute("UPDATE audit SET at = ? WHERE call_id = ?",
+                         ((now - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds"), call_id))
+        return started
+
+    event("down", 100)
+    assert act("c1", minutes_ago=99)
+    event("up", 98)
+    event("down", 90)  # failed again 8 minutes after the fix: the same incident
+    assert not act("c2")
+    assert act("c3", action="unpause_container")  # putting something back is never held up
+    assert not act("c4", action="unpause_container", limit=0)
+    event("up", 80)
+    event("down", 10)  # up for 70 minutes: a new one
+    assert act("c5")
+    assert not act("c6")
+
+    assert act("d1", thread="4242", minutes_ago=5 * 60)  # any other conversation: 6 hours after each action
+    assert not act("d2", thread="4242")
+    assert act("e1", thread="4343", minutes_ago=7 * 60)
+    assert act("e2", thread="4343")
 
 
 def test_a_held_action_is_reported_where_no_one_can_approve_it(monkeypatch):

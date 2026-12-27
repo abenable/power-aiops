@@ -12,9 +12,11 @@
 # `mode` is the operator's setting. It applies to any action no rule covers, and no
 # rule can go above it. A change takes effect at the agent's next step, with no restart.
 # The web app's Actions page can also change it; it rewrites only this line.
-mode = "observe"
+mode = "recommend"
 
-# The most actions the agent may start in one incident (one conversation thread).
+# The most actions the agent may start in one incident. On an incident's thread the count starts
+# again when the target goes down after 30 minutes up; on any thread, 6 hours after each action.
+# Putting back what was paused (restore_load, unpause_container) is not counted.
 max_actions_per_incident = 3
 
 # Rules are checked in order; the first match wins. `action` and `target` are shell
@@ -120,9 +122,10 @@ mode = "recommend"
 # [[rule]]
 # mode = "recommend"
 
-# Power (agent/bot/fallback.py). While mains has been off for longer than ride_through_sec
-# and the model has failed two checks in a row, the bot runs these steps in order as the
-# battery's charge falls below each below_soc, each once per outage, and logs them to the
+# Power. When mains has been off for longer than ride_through_sec, and as the charge falls below each
+# below_soc, the agent is told which of these steps are due and takes them through the rules above.
+# If the model has failed two checks in a row, agent/bot/fallback.py takes them instead, in
+# order, as the battery's charge falls below each below_soc, each once per outage, and logs them to the
 # audit log under thread "fallback". Once mains has been back for ride_through_sec, it
 # undoes them in reverse, retrying any undo that fails until it works.
 # The fallback does only what the policy lets run without a person: listing a step doesn't

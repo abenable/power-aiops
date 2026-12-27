@@ -27,7 +27,7 @@ from agent.agent import get_agent
 from agent.bot import digest, fallback, monitor
 from agent.config.settings import DB_PATH, SERVICE, settings
 from agent.memory import checkpointer, close_memory, short_thread_id, thread_config
-from agent.policy import HALTED, audit_log, halted, set_halt
+from agent.policy import HALTED, audit_log, halted, load_policy, set_halt
 from agent.scrub import scrub
 from agent.tools import schedule
 from agent.tools.schedule import QUIET_KINDS
@@ -742,12 +742,32 @@ async def _rules() -> None:
         logger.exception("could not open incidents")
 
 
+async def _power() -> None:
+    """The outage fallback, then a run on ``incident:mains`` for each power event in the same reading.
+
+    No cooldown and no skip while one is going, unlike ``open_incidents``: the charge falling, or mains coming
+    back, is news to a run already on the outage, so it waits its turn behind it. The ride-through and the
+    thread's hourly run limit bound them.
+    """
+    if not (power := await fallback.tick()):
+        return
+    try:
+        for message in monitor.power_events(power, load_policy()):
+            if settings.discord_incident_channel_id and not halted():
+                supervisor.submit({"messages": [HumanMessage(content=message)]}, _config("incident:mains", "incident"),
+                                  priority="background")
+    except Busy as exc:
+        logger.info("no run on incident:mains: %s", exc)
+    except Exception:  # noqa: BLE001 - the next tick reads the power again
+        logger.exception("could not handle the power reading")
+
+
 async def tick() -> None:
-    """The 5 s beat: the PromQL rules and the outage fallback. Neither calls the model; the halt stops neither.
+    """The 5 s beat: the PromQL rules, the outage fallback and the power events. The halt stops none of the checks.
 
     Side by side, so a Prometheus that hangs (10 s a rule) does not hold up the fallback.
     """
-    await asyncio.gather(_rules(), fallback.tick() if settings.power_url else asyncio.sleep(0))
+    await asyncio.gather(_rules(), _power() if settings.power_url else asyncio.sleep(0))
 
 
 async def poll() -> None:

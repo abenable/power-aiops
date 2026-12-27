@@ -1,7 +1,7 @@
 import { definePlugin } from 'nitro'
 
 function isLoopback(host: string) {
-  return host === '127.0.0.1' || host === '::1' || host === 'localhost' || host === '0.0.0.0'
+  return host === '127.0.0.1' || host === '::1' || host === 'localhost'
 }
 
 // Better Auth refuses a missing secret too, but only on the first request; this stops the server starting.

@@ -4,6 +4,7 @@ the power tools and actions, the [power] policy table and the outage fallback.""
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -14,13 +15,15 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
-from agent import api, memory, policy, runtime, traces
-from agent.watchlist import repository as repo
-from agent.bot import fallback
+from agent import agent as agent_mod
+from agent import api, memory, outbox, policy, runtime, traces
+from agent.bot import fallback, monitor
 from agent.config.settings import settings
 from agent.memory import thread_config
 from agent.policy import FallbackStep, Policy, Rule, parse_policy
 from agent.tools import actions, docker, nodes, power
+from agent.watchlist import repository as repo
+from agent.watchlist.repository import events_since
 from agent.workflows import investigate
 from power.runtime import Battery, EnergyCounter, runtime_left, usable_wh
 from power.service import Config, Sim, create_app, load_config
@@ -306,7 +309,7 @@ def cluster(monkeypatch):
     monkeypatch.setattr(settings, "nodes", NODES)
     monkeypatch.setattr(docker, "_list", fake.list)
     monkeypatch.setattr(actions, "_call", fake.call)
-    policy.POLICY_PATH.write_text(SHIPPED.replace('mode = "observe"\n', 'mode = "confirm"\n', 1))
+    policy.POLICY_PATH.write_text(SHIPPED.replace('\nmode = "recommend"\n', '\nmode = "confirm"\n', 1))
     return fake
 
 
@@ -718,3 +721,119 @@ def test_list_nodes_shows_the_cpu_clock_and_jetson_power_mode():
            "cpu_mhz": 1479.0, "power_mode": 1.0}
     assert nodes._line(row) == "`jetson`: up, 2/2 containers running, CPU at 1479 MHz, nvpmodel mode 1"
     assert nodes.QUERIES["power_mw"].startswith("sum by (node) (power_node_watts * 1000) or ")
+
+
+# --- An outage while the model can be reached: runs of the agent on incident:mains. ---
+
+@pytest.fixture
+def mains(cluster, monkeypatch, tmp_path):
+    """The simulated supply, on mains and steady, with the tick reading it and the runs it starts collected."""
+    for name, value in (("power_url", "http://power"), ("prometheus_url", ""), ("discord_alert_channel_id", 30),
+                        ("discord_status_channel_id", 40), ("discord_incident_channel_id", 20)):
+        monkeypatch.setattr(runtime.settings, name, value)
+    monkeypatch.setattr(fallback, "_failures", 0)
+    monkeypatch.setattr(fallback, "model_reachable", AsyncMock(return_value=True))
+    policy.POLICY_PATH.write_text(SHIPPED)
+    sim, runs = Sim(Config(), tmp_path), []
+
+    async def power_json(path):
+        return json.loads(json.dumps(sim.state(), default=str))  # as it arrives over HTTP
+
+    monkeypatch.setattr(fallback, "power_json", power_json)
+    monkeypatch.setattr(runtime.supervisor, "submit", lambda payload, config, **kw: runs.append(
+        (config["configurable"]["thread_id"], config["configurable"]["kind"], payload["messages"][0].content)))
+
+    def tick(seconds=0):
+        runs.clear()
+        sim.step(seconds)
+        asyncio.run(runtime.tick())
+        return [r[2] for r in runs]
+
+    tick.runs = runs
+    tick(60)
+    return sim, tick
+
+
+def _supply(sim, on):
+    sim.supply_on = on
+    sim.step(0)  # the change is seen now, so the time on it counts from here
+
+
+def _titles():
+    return [(r["channel_id"], r["title"]) for r in outbox.pending()]
+
+
+def test_an_outage_starts_a_run_then_one_at_each_step_and_one_when_mains_is_back(mains):
+    sim, tick = mains
+    _supply(sim, False)
+    assert tick(20) == []  # a generator cutover
+    (off,) = tick(20)
+    assert tick.runs[0][:2] == ("incident:mains", "incident")
+    assert off.startswith("Mains is off.") and off.count("(not due yet)") == 2
+    assert tick(5) == []  # told once
+    sim.counter.used_wh = 25  # 40% charge
+    (low,) = tick(5)
+    assert "`shed_load` with criticality=sheddable (due now)" in low and "criticality=deferrable (not due yet)" in low
+    sim.counter.used_wh = 32
+    (lower,) = tick(5)
+    assert lower.count("(due now)") == 2
+    assert tick(5) == []
+    _supply(sim, True)
+    assert tick(20) == []  # not steady yet
+    (back,) = tick(20)
+    assert back.startswith("Mains is back") and "nothing you did not pause" in back
+    assert tick(5) == []
+    assert _titles() == [(30, "Mains off"), (30, "Battery low"), (30, "Battery low"), (40, "Mains back")]
+    assert [(e["target"], e["kind"], e["state"]) for e in events_since(datetime.now(UTC) - timedelta(hours=1))] == [
+        ("mains", "power", "down"), ("mains", "power", "up")]
+    assert policy.audit_log("fallback") == []  # the model answers, so the fallback leaves it to the agent
+
+
+def test_an_outage_already_on_at_the_first_check_still_starts_its_run(mains):
+    sim, tick = mains
+    with sqlite3.connect(monitor.DB_PATH) as conn:
+        conn.execute("DELETE FROM monitor_state")
+    _supply(sim, False)
+    assert len(tick(40)) == 1
+
+
+def test_an_announced_cut_starts_one_run_before_it(mains):
+    sim, tick = mains
+    start = datetime.now(UTC) + timedelta(hours=2)
+    sim.schedule.append({"start": start, "end": start + timedelta(hours=2), "source": "umeme"})
+    assert tick(5) == []  # too early
+    sim.schedule[0]["start"] = datetime.now(UTC) + timedelta(minutes=20)
+    (notice,) = tick(5)
+    assert "Load shedding is announced for" in notice and "Pause nothing yet" in notice
+    assert tick(5) == []
+
+
+def test_while_halted_an_outage_is_alerted_and_starts_no_run(mains):
+    sim, tick = mains
+    policy.set_halt(True)
+    _supply(sim, False)
+    assert tick(40) == []
+    assert _titles() == [(30, "Mains off")]
+
+
+def test_in_an_outage_the_agent_sheds_a_due_step_and_restores_it_past_the_action_limit(mains, cluster, monkeypatch):
+    """The whole way through the policy, in confirm mode with a limit of 1: shed on battery, resumed on mains."""
+    sim, tick = mains
+    policy.POLICY_PATH.write_text(SHIPPED.replace('\nmode = "recommend"\n', '\nmode = "confirm"\n', 1)
+                                  .replace("max_actions_per_incident = 3", "max_actions_per_incident = 1"))
+
+    async def act(name, call_id):
+        call = {"name": name, "args": {"criticality": "sheddable"}, "id": call_id, "type": "tool_call"}
+        monkeypatch.setattr(agent_mod, "_AGENT", None)
+        use_fake_llm(monkeypatch, QueueLLM([AIMessage(content="", tool_calls=[call]), AIMessage(content="Done.")]))
+        return [e async for e in investigate.stream_investigation("go", "incident:mains")]
+
+    _supply(sim, False)
+    sim.counter.used_wh = 25
+    assert len(tick(40)) == 1
+    monkeypatch.setattr(runtime.supervisor, "submit", type(runtime.supervisor).submit.__get__(runtime.supervisor))
+    asyncio.run(act("shed_load", "s1"))
+    assert cluster.calls == ["pause pi1/batch", "pause pi2/render"]
+    asyncio.run(act("restore_load", "r1"))
+    assert cluster.calls[2:] == ["unpause pi1/batch", "unpause pi2/render"]
+    assert [r["event"] for r in policy.audit_log("incident:mains")] == ["started", "done", "started", "done"]

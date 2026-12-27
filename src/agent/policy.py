@@ -30,11 +30,20 @@ from agent.config.settings import AGENT_ID, DB_PATH, POLICY_PATH, settings
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS, APPROVAL_ONLY
 from agent.tools.network import NETWORK_TOOLS
+from agent.watchlist.repository import events_since
 
 logger = logging.getLogger(__name__)
 
 # Lowest to highest. The operator's mode caps every rule.
 MODES = ("observe", "recommend", "confirm", "self-heal")
+
+# What `max_actions_per_incident` counts over: this long, or since the thread's incident began if that is
+# sooner. A target that was up for INCIDENT_GAP before it went down again is a new incident; one that keeps
+# failing right after each fix is the same one, so a crash loop does not earn new actions.
+ACTION_WINDOW = timedelta(hours=6)
+INCIDENT_GAP = timedelta(minutes=30)
+# Putting back what was paused is never counted or held back by the limit (a limit of 0 still stops it).
+UNCOUNTED = ("restore_load", "unpause_container")
 
 
 @dataclass(frozen=True)
@@ -58,8 +67,8 @@ class Policy:
     mode: str = "observe"
     max_actions_per_incident: int = 0
     rules: tuple[Rule, ...] = ()
-    # [power]: mains gaps shorter than this are a generator cutover; the steps run only
-    # while the model is unreachable on battery (agent/bot/fallback.py).
+    # [power]: mains gaps shorter than this are a generator cutover. The agent is told which steps are due
+    # (monitor.power_events); while the model is unreachable agent/bot/fallback.py runs them.
     ride_through_sec: int = 30
     fallback: tuple[FallbackStep, ...] = ()
 
@@ -363,14 +372,33 @@ def _logged(thread: str, call: dict, event: str) -> bool:
     return row is not None
 
 
+def _limit_since(thread: str, now: datetime) -> datetime:
+    """When the actions that count against ``thread``'s limit begin (``ACTION_WINDOW``, ``INCIDENT_GAP``)."""
+    since = now - ACTION_WINDOW
+    if not thread.startswith("incident:"):
+        return since
+    up = None
+    for event in events_since(since):
+        if event["target"] != thread.removeprefix("incident:"):
+            continue
+        at = datetime.strptime(event["at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        if event["state"] == "up":
+            up = at
+        elif up and at - up >= INCIDENT_GAP:
+            since, up = at, None
+    return since
+
+
 def _start(thread: str, call: dict, mode: str, limit: int, actor: str = "") -> bool:
     """Log the action as started, unless the incident has used its limit. Atomic across processes."""
+    since = _limit_since(thread, datetime.now(UTC)).isoformat(timespec="seconds")
     with _audit_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         (taken,) = conn.execute(
-            "SELECT COUNT(*) FROM audit WHERE thread_id = ? AND event = 'started'", (thread,)
+            "SELECT COUNT(*) FROM audit WHERE thread_id = ? AND event = 'started' AND at >= ? AND action NOT IN (?, ?)",
+            (thread, since, *UNCOUNTED),
         ).fetchone()
-        if taken >= limit:
+        if limit < 1 or (taken >= limit and call["name"] not in UNCOUNTED):
             return False
         _insert(conn, thread, call, "started", mode, "", actor=actor)
     return True

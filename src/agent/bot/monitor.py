@@ -10,12 +10,13 @@ returns its down transitions, ``(name, alert text)``, for the tick to open incid
 import logging
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx2 as httpx
 
 from agent import outbox, traces
 from agent.config.settings import DB_PATH, settings
+from agent.policy import Policy
 from agent.tools import docker, loki, nodes, prometheus, security
 from agent.watchlist.repository import list_watched_containers, record_event
 
@@ -86,6 +87,75 @@ def _alert(target: str, kind: str, down: bool, text: str, title: str) -> list[tu
     if not down:  # after the alert: a trace that fails must not hold it back
         traces.incident_outcome(target, f"recovered: the {kind} `{target}` is up again", recovered=True)
     return [(target, text)] if down else []
+
+
+NOTICE_MINUTES = 30  # how long before an announced cut its run starts
+
+
+def _post(text: str, title: str) -> None:
+    """An alert that is not a transition: nothing for the event log."""
+    if settings.discord_alert_channel_id:
+        outbox.put(settings.discord_alert_channel_id, text, title=title, severity="critical")
+
+
+def _plan(policy: Policy, soc: float) -> str:
+    """The policy's battery steps as the agent's tools, each due or not at this charge."""
+    lines = [
+        f"- below {s.below_soc:.0%} charge: `{s.action}` with {', '.join(f'{k}={v}' for k, v in s.args)}"
+        + (" (due now)" if soc < s.below_soc else " (not due yet)")
+        for s in policy.fallback if s.action != "power_off_node"  # no tool: the relays are not wired
+    ]
+    return "\n".join(lines) or "- none set"
+
+
+def power_events(power: dict, policy: Policy) -> list[str]:
+    """The messages of the runs this power reading calls for, on ``incident:mains``, with each alert queued.
+
+    One when mains has been off for longer than ``ride_through_sec``, one as the charge falls below each of the
+    policy's steps, one when mains is back for as long, and one ``NOTICE_MINUTES`` before an announced cut.
+    The agent acts on them through the policy, as always; ``fallback`` covers a model that can't be reached.
+    """
+    mains, soc = power["mains"], power["battery"]["soc"]
+    out = []
+    start = (power.get("next_shedding") or {}).get("start")
+    near = bool(start and mains["up"]
+                and 0 < (datetime.fromisoformat(start) - datetime.now(UTC)).total_seconds() <= NOTICE_MINUTES * 60)
+    # Kept through the outage it announced, so a cut is told once.
+    if (near or mains["up"]) and _changed("power", "notice", start if near else "none") and near:
+        text = f"Load shedding is announced for {start}. Now {power['summary']}."
+        _post(text, "Power cut announced")
+        out.append(f"{text}\n\nCheck get_power_state and what is running. Say how long the battery should last, what "
+                   "should be saved or finished before the cut, and what to pause first. Pause nothing yet.")
+    if mains["for_sec"] <= policy.ride_through_sec:  # a generator cutover, or mains not steady yet
+        return out
+    with _db() as db:
+        row = db.execute("SELECT state FROM monitor_state WHERE kind = 'power' AND target = 'mains'").fetchone()
+    was = row[0] if row else "on"
+    if mains["up"]:
+        _changed("power", "mains", "on")
+        if was != "on":
+            _alert("mains", "power", False, f"Mains is back. Now {power['summary']}.", "Mains back")
+            out.append(f"Mains is back and steady. Now {power['summary']}.\n\nResume what you paused for this outage on "
+                       "this conversation (restore_load, or the other level of a power cap), and nothing you did not "
+                       "pause. The outage fallback puts back its own steps. Then check that the critical services are "
+                       "up, and say in a few lines what the outage did and what is still paused.")
+        return out
+    level = max(sum(soc < s.below_soc for s in policy.fallback), int(was.removeprefix("off:")) if was != "on" else 0)
+    if was == f"off:{level}":
+        return out
+    _changed("power", "mains", f"off:{level}")
+    if was == "on":
+        text, title = f"Mains is off. Now {power['summary']}.", "Mains off"
+        _alert("mains", "power", True, text, title)
+    else:
+        text, title = f"The battery is down to {soc:.0%}. Now {power['summary']}.", "Battery low"
+        _post(text, title)
+    out.append(f"{text}\n\nThe policy's steps for this outage:\n{_plan(policy, soc)}\n\n"
+               "Check get_power_state. Take each step that is due and not already taken, if you have its tool; the "
+               "policy decides whether it runs or waits for approval. If you do not have the tool, recommend the step. "
+               "Take no step that is not due, and never pause a critical or unlabelled service. Then check that the "
+               "draw fell, and say what was done, what waits for approval, and how long the battery should last.")
+    return out
 
 
 def _endpoints() -> dict[str, str]:
