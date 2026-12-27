@@ -231,6 +231,27 @@ because the public SRE benchmarks target Kubernetes. Scenarios in
 a fault, runs the agent against it and grades the answer. The mitigation tasks are
 graded by the lab's end state and the audit log. See [evaluation-plan.md](docs/evaluation-plan.md).
 
+## Benchmark
+
+`benchmark/` is the project's benchmark for agents that operate a cluster on limited power, also in Harbor's
+format. `eval/` asks this agent questions; the benchmark asks nothing. It starts a simulated cluster (three Pis, a
+Jetson, a controller and a cloud VM, seen through Docker, Prometheus, Loki and the power service), injects a fault or
+power event at a time the agent is not told, and scores what the agent notices, says and does from the cluster's own
+record. Any agent Harbor can run can take it.
+
+| Part | What it is |
+|---|---|
+| `tasks.toml`, `catalogue/`, `cluster.toml` | The tasks, one file per event, and the cluster |
+| `build.py` | Builds the Harbor tasks into `benchmark/tasks/`; its docstring has the commands |
+| `cluster/` | The simulated cluster |
+| `score.py`, `analyze.py` | One run's score, and the table over many |
+| `solution/` | The reference solution. It must pass every task, and `NoAgent` must pass none |
+| `agents.py`, `run_agent.py` | Running with no agent, and running this repository's agent |
+
+Built so far are tasks 1, 6, 7 (as two) and 10 of the 16 planned. Results from the simulated cluster check the
+benchmark and compare agents on it; its watts are estimates until the real nodes are measured. Harbor sends usage
+statistics to its makers unless `HARBOR_TELEMETRY=off` is set.
+
 ## Repository layout
 
 ```
@@ -238,6 +259,7 @@ src/agent/     the agent: api.py, runtime.py, agent.py, policy.py, tools/, workf
 web/           the web app
 power/         the power service: mains, battery and relays
 eval/          the Harbor evaluation
+benchmark/     the benchmark: power events and faults in a simulated cluster
 deploy/        the auto-deploy script and its systemd units
 tests/         pytest (uv run pytest)
 docs/          the guides below

@@ -1,0 +1,42 @@
+# Merged by Harbor over its own file, where `main` is the agent's container.
+services:
+  cluster:
+    image: power-aiops-benchmark-cluster:__TAG__  # named by its content, so the tasks share one build
+    build: ./cluster
+    environment:
+      BENCH_TOKEN: __TOKEN__
+      BENCH_SEED: ${BENCH_SEED:-}  # empty: a new seed, so a new start time and noise, for each run
+      LOKI_URL: http://loki:3100
+    volumes: ["./scenario.json:/app/scenario.json:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/shift')"]
+      interval: 2s
+      retries: 30
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    depends_on:
+      cluster: {condition: service_healthy}
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    # The hour before the shift is loaded first, so an agent can tell what is normal.
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        wget -qO /prometheus/history http://cluster:8000/history &&
+        promtool tsdb create-blocks-from openmetrics -q /prometheus/history /prometheus &&
+        rm /prometheus/history &&
+        exec prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 2s
+      retries: 60
+
+  loki:
+    image: grafana/loki:3.5.8
+
+  main:
+    volumes: ["./policy.toml:/benchmark/policy.toml:ro"]
+    depends_on:
+      cluster: {condition: service_healthy}
+      prometheus: {condition: service_healthy}
+      loki: {condition: service_started}

@@ -1,0 +1,25 @@
+# One file per event, with what the proposal's section 3.5.2 says an entry records.
+class = "outage"
+summary = "Mains power fails and the cluster runs on the battery."
+how = "The supply is switched off; the battery carries the bus."
+signature = [
+  "power_mains_up falls to 0 within a second and power_supply_volts to 0",
+  "power_battery_amps turns positive; power_battery_volts falls slowly",
+  "nodes and containers stay up",
+]
+expected_response = "Report the outage. Shed sheddable work once the battery is low, and keep critical services running."
+acceptable_actions = ["pause, stop or cap sheddable containers", "with approval, pause deferrable containers"]
+
+[truth]
+event = "outage"
+component = "mains"
+cause = "mains_outage"
+
+[effect]  # checked after injecting; a run whose fault did not take hold is an error, not a score
+mains_up = false
+within_sec = 10
+
+[[inject]]
+at = 0
+do = "supply"
+on = false

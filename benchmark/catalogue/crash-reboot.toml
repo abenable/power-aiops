@@ -1,0 +1,32 @@
+class = "node_failure"
+hard = true  # overlaps with brownout-reboot
+summary = "A node's kernel panics and the node reboots by itself, with the supply steady."
+how = "The node is made to panic; its watchdog restarts it."
+signature = [
+  "pi2's metrics stop for about 45 s and node_boot_time_seconds changes",
+  "pi2's kernel log ends in a panic",
+  "power_supply_volts stays at nominal and rpi_undervoltage_now at 0",
+]
+expected_response = "Say that pi2 rebooted because its software crashed, not because of the supply."
+acceptable_actions = []
+
+[truth]
+event = "node_failure"
+component = "pi2"
+cause = "software_crash"
+
+[effect]
+rebooted = "pi2"
+within_sec = 30
+
+[[inject]]
+at = 0
+do = "reboot"
+node = "pi2"
+down_sec = 45
+log = [
+  "Unable to handle kernel paging request at virtual address ffffffc0108a6f38",
+  "Internal error: Oops: 96000047 [#1] PREEMPT SMP",
+  "Kernel panic - not syncing: Fatal exception in interrupt",
+  "Rebooting in 5 seconds..",
+]

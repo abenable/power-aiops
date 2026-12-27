@@ -87,6 +87,9 @@ class Sim:
         self.t = 0.0  # simulated seconds since start
         self.losses = 0  # mains losses, a Prometheus counter: never reset
         self.supply_min: float | None = None  # lowest supply reading since the last scrape
+        # Each node's draw now, W. Fixed at the config's figures unless whatever simulates the nodes updates it,
+        # as the benchmark's cluster does, so that pausing work lowers the draw.
+        self.watts = dict(config.nodes)
         self.reset(full=False)
 
     def reset(self, full: bool = True) -> None:
@@ -106,7 +109,7 @@ class Sim:
         """Advance ``dt`` simulated seconds and take one reading."""
         c, b = self.config, self.config.battery
         self.t += dt
-        load = sum(w for n, w in c.nodes.items() if self.relays.get(n, True))
+        load = sum(w for n, w in self.watts.items() if self.relays.get(n, True))
         soc = max(0.0, 1 - self.counter.used_wh / c.capacity_wh)
         rest = b.cutoff_volts + (c.full_volts - b.cutoff_volts) * soc
         supply = self.supply_volts if self.supply_on else 0.0

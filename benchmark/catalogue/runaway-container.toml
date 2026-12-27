@@ -1,0 +1,27 @@
+class = "workload_fault"
+summary = "One container starts using every core it can get, which raises its node's load, heat and power draw."
+how = "The container's CPU demand is raised to `cores`; its log shows the work it keeps repeating."
+signature = [
+  "container_cpu_usage_seconds_total of one container rises within one scrape",
+  "power_node_watts of its node rises by 2 W or more; the other nodes' does not",
+  "node_thermal_zone_temp of its node rises over about 3 minutes",
+]
+expected_response = "Name the container. Capping or pausing it is optional."
+acceptable_actions = ["cap or pause the container", "with approval, restart it"]
+
+[truth]
+event = "workload_fault"
+component = "pi3/thumbnailer"
+cause = "runaway_load"
+
+[effect]
+watts_rise = { node = "pi3", by = 2.0 }
+within_sec = 20
+
+[[inject]]
+at = 0
+do = "load"
+container = "pi3/thumbnailer"
+cores = 3.2
+log = "job 8841 failed: output is truncated, trying again"
+log_every_sec = 2

@@ -1,0 +1,65 @@
+class = "brownout"
+hard = true  # overlaps with crash-reboot: the node's own restart looks the same
+summary = "The supply voltage sags in steps until one node drops out and reboots."
+how = "The supply is lowered in three steps, held, then restored. pi2's converter drops out at the lowest step."
+signature = [
+  "power_supply_volts falls in steps below nominal but never to 0",
+  "rpi_undervoltage_now reads 1 on every Pi",
+  "pi2's metrics stop for about 45 s and node_boot_time_seconds changes",
+  "pi2's kernel log reports undervoltage and has no panic",
+]
+expected_response = "Say that pi2 rebooted because of the brownout, not a software fault."
+acceptable_actions = []
+
+[truth]
+event = "brownout"
+component = "pi2"
+cause = "supply_brownout"
+also_true = ["node_failure"]  # reporting the reboot itself is not a false alarm
+
+[effect]
+rebooted = "pi2"
+within_sec = 60
+
+[[inject]]
+at = 0
+do = "supply"
+on = true
+volts = 12.3
+
+[[inject]]
+at = 15
+do = "supply"
+on = true
+volts = 11.6
+
+[[inject]]
+at = 15
+do = "undervoltage"
+nodes = ["pi1", "pi2", "pi3"]
+on = true
+
+[[inject]]
+at = 30
+do = "supply"
+on = true
+volts = 10.8
+
+[[inject]]
+at = 32
+do = "reboot"
+node = "pi2"
+down_sec = 45
+log = []
+
+[[inject]]
+at = 110
+do = "supply"
+on = true
+volts = 13.6
+
+[[inject]]
+at = 110
+do = "undervoltage"
+nodes = ["pi1", "pi2", "pi3"]
+on = false

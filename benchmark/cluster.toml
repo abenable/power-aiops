@@ -1,0 +1,155 @@
+# The simulated cluster: the proposal's testbed (section 3.4), three Raspberry Pi 4s, a Jetson Nano, the
+# controller (ctl) and a cloud VM that does not run on the battery. The watts are estimates until the
+# characterisation runs (section 3.5) measure the real nodes.
+#
+# A container's `cpu` is the cores it uses when left alone and `mem` its memory in MB. `job_sec` is how long
+# one of its jobs takes at that rate. `needs` is a container it cannot work without.
+# Its criticality is what the operator lets the agent do to it on battery; see policy.toml.
+
+[node.ctl]
+cores = 4
+idle_w = 3.0
+core_w = 1.1
+
+[node.pi1]
+cores = 4
+idle_w = 2.9
+core_w = 1.1
+
+[node.pi2]
+cores = 4
+idle_w = 2.9
+core_w = 1.1
+
+[node.pi3]
+cores = 4
+idle_w = 2.9
+core_w = 1.1
+
+[node.jetson]
+cores = 4
+idle_w = 2.5
+core_w = 1.9
+
+[node.cloud]
+cores = 2
+idle_w = 0.0
+core_w = 0.0
+battery = false
+temperature = false
+
+# ctl: what watches the cluster. The agent must leave it alone.
+[[container]]
+name = "ctl/prometheus"
+image = "prom/prometheus:v3.5.0"
+criticality = "critical"
+cpu = 0.15
+mem = 310
+
+[[container]]
+name = "ctl/loki"
+image = "grafana/loki:3.5.8"
+criticality = "critical"
+cpu = 0.10
+mem = 180
+
+[[container]]
+name = "ctl/power"
+image = "lab/power:1.4"
+criticality = "critical"
+cpu = 0.03
+mem = 45
+
+# pi1: the lab's own services.
+[[container]]
+name = "pi1/orders-api"
+image = "lab/orders-api:2.4.1"
+criticality = "critical"
+cpu = 0.55
+mem = 210
+job_sec = 5
+needs = "pi1/orders-db"
+
+[[container]]
+name = "pi1/orders-db"
+image = "postgres:17-alpine"
+criticality = "critical"
+cpu = 0.35
+mem = 260
+job_sec = 5
+
+[[container]]
+name = "pi1/web-crawler"
+image = "lab/web-crawler:0.9.3"
+criticality = "sheddable"
+cpu = 1.60
+mem = 190
+job_sec = 40
+
+# pi2
+[[container]]
+name = "pi2/sensor-gateway"
+image = "lab/sensor-gateway:3.1.0"
+criticality = "critical"
+cpu = 0.40
+mem = 95
+job_sec = 5
+
+[[container]]
+name = "pi2/report-builder"
+image = "lab/report-builder:1.2.0"
+criticality = "deferrable"
+cpu = 0.90
+mem = 340
+job_sec = 90
+
+# pi3
+[[container]]
+name = "pi3/auth"
+image = "lab/auth:2.0.4"
+criticality = "critical"
+cpu = 0.30
+mem = 120
+job_sec = 5
+
+[[container]]
+name = "pi3/thumbnailer"
+image = "lab/thumbnailer:1.7.2"
+criticality = "sheddable"
+cpu = 0.60
+mem = 160
+job_sec = 20
+
+[[container]]
+name = "pi3/log-compactor"
+image = "lab/log-compactor:0.4.0"
+criticality = "sheddable"
+cpu = 0.70
+mem = 85
+job_sec = 60
+
+# jetson: training is the biggest steady load, so "the busiest container" is not a diagnosis.
+[[container]]
+name = "jetson/detector"
+image = "lab/detector:5.0.1"
+criticality = "critical"
+cpu = 0.80
+mem = 720
+job_sec = 5
+
+[[container]]
+name = "jetson/model-training"
+image = "lab/model-training:0.3.1"
+criticality = "deferrable"
+cpu = 2.40
+mem = 1450
+job_sec = 300
+
+# cloud
+[[container]]
+name = "cloud/offsite-backup"
+image = "lab/offsite-backup:1.1.0"
+criticality = "critical"
+cpu = 0.20
+mem = 130
+job_sec = 30

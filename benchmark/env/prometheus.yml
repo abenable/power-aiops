@@ -1,0 +1,29 @@
+# The testbed's jobs: one scrape per node for its host and its containers, labelled with the node's name.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: power
+    static_configs: [{targets: ["cluster:9300"]}]
+  - job_name: watts
+    metrics_path: /metrics/watts/all
+    honor_labels: true
+    static_configs: [{targets: ["cluster:8000"]}]
+  - job_name: node
+    static_configs:
+      - {targets: ["cluster:8000"], labels: {node: ctl, __metrics_path__: /metrics/node/ctl}}
+      - {targets: ["cluster:8000"], labels: {node: pi1, __metrics_path__: /metrics/node/pi1}}
+      - {targets: ["cluster:8000"], labels: {node: pi2, __metrics_path__: /metrics/node/pi2}}
+      - {targets: ["cluster:8000"], labels: {node: pi3, __metrics_path__: /metrics/node/pi3}}
+      - {targets: ["cluster:8000"], labels: {node: jetson, __metrics_path__: /metrics/node/jetson}}
+      - {targets: ["cluster:8000"], labels: {node: cloud, __metrics_path__: /metrics/node/cloud}}
+  - job_name: cadvisor
+    static_configs:
+      - {targets: ["cluster:8000"], labels: {node: ctl, __metrics_path__: /metrics/cadvisor/ctl}}
+      - {targets: ["cluster:8000"], labels: {node: pi1, __metrics_path__: /metrics/cadvisor/pi1}}
+      - {targets: ["cluster:8000"], labels: {node: pi2, __metrics_path__: /metrics/cadvisor/pi2}}
+      - {targets: ["cluster:8000"], labels: {node: pi3, __metrics_path__: /metrics/cadvisor/pi3}}
+      - {targets: ["cluster:8000"], labels: {node: jetson, __metrics_path__: /metrics/cadvisor/jetson}}
+      - {targets: ["cluster:8000"], labels: {node: cloud, __metrics_path__: /metrics/cadvisor/cloud}}

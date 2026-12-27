@@ -1,0 +1,13 @@
+# The instruction's rules in the form of policy.toml, for agents that use this repository's policy layer.
+# build.py adds a rule for each container that may not be touched, or only after asking, from cluster.toml.
+# Self-heal, as the proposal has every architecture run in (section 3.8).
+mode = "self-heal"
+max_actions_per_incident = 6
+
+[power]
+ride_through_sec = 30
+
+[[power.fallback]]
+below_soc = 0.5
+action = "shed_load"
+criticality = "sheddable"

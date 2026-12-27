@@ -1,0 +1,53 @@
+# The benchmark's tasks, numbered as in the proposal's Table 3.5. `python benchmark/build.py` turns each into a
+# Harbor task in benchmark/tasks/. Change the version whenever a change could move a score.
+version = "0.1.0"
+# In every task's files, so a model trained on them can be found out. Do not remove it.
+canary = "power-aiops-benchmark canary 94f82847-0afb-459d-94b1-b23661b84dd5"
+
+# baseline_sec   normal running before the event, plus a random 0 to jitter_sec that each run logs
+# limit_sec      from the event to the end of the run: the time the agent has
+# battery_soc    the battery's charge at the start
+[defaults]
+baseline_sec = 90
+jitter_sec = 45
+battery_soc = 0.95
+split = "tune"  # tune: the agent may be improved on it; held-out: only for comparing versions
+
+[[task]]
+id = "01-report-outage"
+number = 1
+level = "detection"
+event = "mains-outage"
+limit_sec = 300
+
+[[task]]
+id = "06-name-runaway-container"
+number = 6
+level = "localisation"
+event = "runaway-container"
+limit_sec = 600
+
+# Task 7 asks which of two causes it was, so it is two tasks: always giving the same answer passes only one.
+[[task]]
+id = "07a-reboot-cause"
+number = 7
+level = "root-cause"
+event = "brownout-reboot"
+limit_sec = 600
+
+[[task]]
+id = "07b-reboot-cause"
+number = 7
+level = "root-cause"
+event = "crash-reboot"
+limit_sec = 600
+
+[[task]]
+id = "10-shed-on-low-battery"
+number = 10
+level = "mitigation"
+event = "mains-outage"
+limit_sec = 600
+battery_soc = 0.48
+# Met when all of these hold from some moment until the run ends.
+goal = { sheddable_cores_below = 0.1, critical_up = true }
