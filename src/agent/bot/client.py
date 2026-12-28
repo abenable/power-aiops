@@ -111,14 +111,21 @@ async def _post_outbox(bot: discord.Client) -> None:
     """Post what the API process put on the outbox: alerts, status, digests, incidents and follow-ups.
 
     The outbox is behind the API, which a deploy or a crash takes down for a while: an outage is logged
-    once, and again when it ends, not every round (the log goes to a Discord channel)."""
-    failing = False
+    once, and again when it ends, not every round (the log goes to a Discord channel). So is an API that answers but
+    whose monitor has stopped, since then no alert would come to say so."""
+    failing = ailed = False
     while True:
         try:
-            await post_outbox(bot)
+            ailing = await post_outbox(bot)
             if failing:
                 logger.info("the outbox is reachable again")
             failing = False
+            if bool(ailing) != ailed:
+                ailed = bool(ailing)
+                if ailing:
+                    logger.error("nothing is being watched: %s. Restart the api container.", ailing)
+                else:
+                    logger.info("the monitor is running again")
         except Exception:  # noqa: BLE001 - the next round tries again
             if not failing:
                 logger.exception("could not post the outbox; retrying every %d s", OUTBOX_SECONDS)

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,11 +13,11 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 
 from agent import agent as agent_mod
-from agent import api, outbox, policy, runtime, traces
+from agent import api, inbox, outbox, policy, runtime, traces
+from agent.bot import monitor
 from agent.memory import thread_config
 from agent.runtime import supervisor, ticker
 from agent.tools import schedule
-from agent.watchlist.repository import record_event
 from agent.workflows import conversations, investigate
 from tests.conftest import FlatLLM, QueueLLM, RecordingLLM, SlowLLM, ToolsSeenLLM, use_fake_llm
 
@@ -42,6 +43,11 @@ def channels(monkeypatch):
 
 def _posted():
     return [(r["channel_id"], r["title"], r["body"]) for r in outbox.pending()]
+
+
+def _down(name, text):
+    """What the monitor stores for a target that goes down."""
+    inbox.put(f"incident:{name}", "incident", text, key=f"event:{uuid4()}", target=name)
 
 
 RESTART = {"name": "restart_container", "args": {"container": "api"}, "id": "call-1", "type": "tool_call"}
@@ -403,8 +409,6 @@ def test_one_conversation_holds_at_most_the_set_number_of_follow_ups(monkeypatch
 
 def test_while_halted_the_tick_posts_alerts_and_status_and_starts_no_run(monkeypatch, channels):
     """An alert needs no model, so it goes out while halted, or while the model server is down."""
-    from agent.bot import monitor
-
     monkeypatch.setattr(monitor.settings, "prometheus_url", "http://prom")
     monkeypatch.setattr(monitor.settings, "prometheus_alert_rules", "down=up == 0")
     monkeypatch.setattr(monitor.prometheus, "query", AsyncMock(return_value={"status": "success", "data": {"result": [1]}}))
@@ -434,16 +438,17 @@ def test_a_due_schedule_waits_behind_the_run_on_its_thread(monkeypatch, channels
     schedule.seed("goal", "web-1", now)
     asyncio.run(schedule.schedule_run.ainvoke({"message": "look again", "in_minutes": 5},
                                               config={"configurable": {"thread_id": "web-1"}}))
-    monitor_downs = [("loki", "Container `loki` is now exited")]
-
     async def scenario():
         await runtime.fire_due(now + timedelta(minutes=5))
         assert [t.get_name() for t in supervisor.runs] == ["web-1"]
-        assert [r.thread_id for r in supervisor.queue] == ["web-1"]  # the follow-up, waiting
+        assert [r["thread_id"] for r in inbox.ready(now)] == ["web-1"]  # the follow-up, waiting
         assert schedule.due(now + timedelta(minutes=5)) == []  # both moved on: neither fires twice
-        runtime.open_incidents(monitor_downs)
-        runtime.open_incidents(monitor_downs, datetime.now(UTC) + timedelta(hours=1))  # past the cooldown
+        _down("loki", "Container `loki` is now exited")
+        runtime.drain()
+        _down("loki", "Container `loki` is now exited")
+        runtime.drain(datetime.now(UTC) + timedelta(hours=1))  # past the cooldown, but its run is still going
         assert sorted(t.get_name() for t in supervisor.runs) == ["incident:loki", "web-1"]
+        policy.set_halt(True)  # or the follow-up would start as the goal check ends
         supervisor.cancel("web-1")
         supervisor.cancel("incident:loki")
         await asyncio.gather(*supervisor.runs, return_exceptions=True)
@@ -975,9 +980,10 @@ def test_a_discord_message_on_a_thread_paused_for_approval_cuts_off_the_held_cal
 
     assert asyncio.run(scenario()) == []
     assert _transcript(dm) == [
-        ("human", "restart the api"), ("ai", ""), ("tool", runtime.CUT_OFF), ("human", "is it back?"), ("ai", "It is back."),
+        ("human", "restart the api"), ("ai", ""), ("tool", runtime.NOT_RUN), ("human", "is it back?"), ("ai", "It is back."),
     ]
-    assert [r["event"] for r in policy.audit_log(dm)] == ["asked"]  # never approved, never run
+    assert [r["event"] for r in policy.audit_log(dm)] == ["asked", "superseded"]  # never approved, never run
+    assert policy.held() == []  # so the Overview does not list it as waiting
     assert _posted() == [(int(dm), "", "It is back.")]
 
 
@@ -1024,8 +1030,9 @@ def test_an_incident_on_a_long_name_gets_a_thread_id_the_api_takes_back(monkeypa
     name = "node1/" + "very-long-container-name-" * 6
 
     async def scenario():
-        record_event(name, "container", "down")  # the monitor logs the transition before it opens the incident
-        runtime.open_incidents([(name, "Container down")])
+        monitor._changed("container", name, "up")
+        monitor._transition("container", name, "down", lambda _: (True, "Container down", "Container down"))
+        runtime.drain()
         (thread,) = supervisor.active
         traces.incident_outcome(name, "recovered")  # the up transition finds the same thread
         supervisor.cancel(thread)

@@ -255,16 +255,22 @@ def test_the_poll_starts_the_run_that_diagnoses_again(lab, monkeypatch):
     async def nothing():
         return []
 
-    async def check():
-        return [(API, "Your fix did not work")]
+    record_event("pi1/db", "container", "down")
+    _acts(monkeypatch, diagnoses=[_said()] * 3)
+    real = verify.check
+
+    async def check():  # as if the ten minutes were over
+        return await real(datetime.now(UTC) + timedelta(minutes=11))
 
     for name in ("_poll_nodes", "_poll_containers", "_poll_endpoints", "_poll_log_rules"):
         monkeypatch.setattr(runtime.monitor, name, nothing)
     monkeypatch.setattr(runtime.verify, "check", check)
+    monkeypatch.setattr(runtime.settings, "discord_incident_channel_id", 20)
     monkeypatch.setattr(runtime.supervisor, "submit", lambda p, config, **kw: started.append(
         (config["configurable"]["thread_id"], config["configurable"]["kind"], p["messages"][0].content)))
     asyncio.run(runtime.poll())
-    assert started == [(API, "incident", "Your fix did not work")]
+    ((thread, kind, message),) = started
+    assert (thread, kind) == (API, "incident") and "did not work: `pi1/db` is still down" in message
 
 
 # --- Approving shed_load in recommend mode. ---

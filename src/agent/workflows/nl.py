@@ -37,8 +37,10 @@ async def handle_message(bot: discord.Client, message: discord.Message) -> None:
         "DM" if is_dm else f"#{getattr(message.channel, 'name', message.channel.id)}",
         question[:200],
     )
+    # What it replies to, and the forum post it is in (whose id is its first message's).
+    answers = [i for i in (getattr(message.reference, "message_id", None), message.channel.id) if i]
     try:
-        await submit(question, thread_id=str(message.channel.id), **who(message.author, message.guild))
+        await submit(question, thread_id=str(message.channel.id), reply_to=answers, **who(message.author, message.guild))
     except Exception as exc:
         logger.exception("natural-language handling failed")
         await message.reply(f"Something went wrong answering that: {refusal(exc)}")

@@ -1,5 +1,7 @@
 """Builds and caches the power-aiops agent shared by every workflow."""
 
+import time
+
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     ModelRetryMiddleware,
@@ -13,15 +15,18 @@ from langchain.chat_models import init_chat_model
 from langchain_core.messages import SystemMessage
 from langgraph.config import get_config
 
+from agent import traces
 from agent.config.settings import settings
 from agent.memory import checkpointer
-from agent.policy import PolicyMiddleware, brake, off_surface
+from agent.policy import PolicyMiddleware, brake, withheld
 from agent.tools import ALL_TOOLS, configured_tools
 from agent.tools.actions import ACTIONS
+from agent.tools.memory import operator_notes
 from agent.tools.schedule import QUIET_KINDS
 from agent.traces import trace
 
 _LLM_TIMEOUT = 30.0
+_MODEL_RETRIES = 2
 
 _TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
 
@@ -77,6 +82,9 @@ def system_prompt(tools: list) -> str:
     if any(getattr(t, "name", "") in ACTIONS for t in tools):
         for old, new in _READ_ONLY:
             prompt = prompt.replace(old, new)
+    # What the operator wrote for the agent (``org.md``). Only a person can write it, so it may stand in the prompt.
+    if notes := operator_notes():
+        prompt += f"\n[OPERATOR NOTES]\n{notes}\n"
     return prompt
 
 
@@ -88,16 +96,46 @@ async def _tool_error(exc: Exception, request) -> str:
     return f"(tool '{request.tool_call['name']}' failed: {exc})"
 
 
+class ModelDown(Exception):
+    """The model did not answer, after its retries: the run has no answer, and trying it again at once would not help."""
+
+
+@wrap_model_call
+async def model_down(request, handler):
+    """A model that stays down ends the run as failed. Its error is not an answer: it is not kept as a finding, and
+    what the run was for can be tried again."""
+    try:
+        return await handler(request)
+    except Exception as exc:
+        raise ModelDown(f"Model call failed after {_MODEL_RETRIES + 1} attempts with {type(exc).__name__}: {exc}") from exc
+
+
+class Summarizer(SummarizationMiddleware):
+    """Summarization whose own model calls are in ``run_steps`` too, so the hourly cap counts them."""
+
+    async def _acreate_summary(self, messages_to_summarize):
+        started, status, detail = time.monotonic(), "error", ""
+        try:
+            summary = await super()._acreate_summary(messages_to_summarize)
+            status = "done"
+            return summary
+        except Exception as exc:
+            detail = str(exc)
+            raise
+        finally:
+            traces.step("model", settings.summarizer_model_id, status, rule="summary", detail=detail, started=started)
+
+
 @wrap_model_call
 async def bind_by_run(request, handler):
     """The tools this run is offered, from its config. ``stay_quiet`` only on goal checks and runs the agent
-    scheduled: incident and digest runs, and every run a person started, always answer. On a shared Discord
-    channel no tool that acts and no network tool (``off_surface``); every other surface keeps them all.
+    scheduled: incident and digest runs, and every run a person started, always answer. A shared Discord channel,
+    a digest and the dream do without some (``withheld``); every other run keeps them all.
     The system prompt is rebuilt from what is left, so a run with no acting tool is told it is read-only."""
     quiet = get_config().get("configurable", {}).get("kind") in QUIET_KINDS
 
     def offered(name: str) -> bool:
-        return (quiet or name != "stay_quiet") and not off_surface(name)
+        return (quiet or name != "stay_quiet") and not withheld(name)
 
     tools = [t for t in request.tools if offered(getattr(t, "name", ""))]
     return await handler(request.override(tools=tools, system_message=SystemMessage(content=system_prompt(tools))))
@@ -111,7 +149,8 @@ def _build_agent(saver, tools: list):
         system_prompt=system_prompt(tools),
         middleware=[
             PolicyMiddleware(tools),
-            ModelRetryMiddleware(max_retries=2),
+            model_down,
+            ModelRetryMiddleware(max_retries=_MODEL_RETRIES, on_failure="error"),
             ToolCallLimitMiddleware(
                 run_limit=settings.max_tool_steps,
                 exit_behavior="end",
@@ -124,7 +163,7 @@ def _build_agent(saver, tools: list):
             # Reads only: retrying an action could run it twice.
             ToolRetryMiddleware(max_retries=1, tools=[t for t in tools if t.name not in ACTIONS]),
             ToolErrorMiddleware(aon_error=_tool_error),
-            SummarizationMiddleware(
+            Summarizer(
                 model=init_chat_model(settings.summarizer_model_id, timeout=_LLM_TIMEOUT),
                 trigger=("tokens", settings.max_context_tokens),
                 keep=("messages", 20),

@@ -1,18 +1,19 @@
-"""The safe default while the model is unreachable in an outage (power plan, section 5).
+"""The safe default while the agent cannot act in an outage (power plan, section 5).
 
-An outage may take the campus link or the model's own server down with it. While mains has
-been off for longer than the policy's ``ride_through_sec`` and the model's endpoint has failed
-two checks in a row, the bot runs the policy's ``[[power.fallback]]`` steps as the charge falls
+An outage may take the campus link or the model's own server down with it. The agent is as absent
+when its key is refused, when it is halted, or when it has spent its model calls for the hour
+(``agent_down``). While mains has been off for longer than the policy's ``ride_through_sec`` and the
+agent has been found down two checks in a row, the API's tick runs the policy's ``[[power.fallback]]`` steps as the charge falls
 below each threshold, each once per outage, and logs them to the audit log under thread
 ``fallback``. Once mains has been back for ``ride_through_sec``, it undoes its own steps in
 reverse; an undo that fails stays queued and is tried again at every check until it works.
 An undo that works is added to the outcome of the recent incident run on each target it put back.
 
 The fallback does only what the policy lets run without a person: a step runs only where the
-verdict for its target is ``run``, since nobody can approve while the model is down. Listing a
+verdict for its target is ``run``, since it cannot ask anyone. Listing a
 step doesn't override observe, recommend or a protecting rule. No step touches the agent's own
 host (``ctl``). The undo runs in any mode: it only puts back what the fallback itself changed.
-The halt does not stop it: it calls no model.
+The halt does not stop it, but stands in for the agent it stopped: to stop every action, set observe.
 
 It is a ``StateGraph`` with no model, checkpointed by the agent's own saver on the thread
 ``fallback``. Its state is the steps fired this outage and the undos still owed. Each step is
@@ -35,7 +36,7 @@ from langgraph.types import Command
 from agent import traces
 from agent.config.settings import SERVICE, settings
 from agent.memory import checkpointer, thread_config
-from agent.policy import FallbackStep, Policy, _target, decide, load_policy, record
+from agent.policy import FallbackStep, Policy, _target, decide, load_policy, model_blocked, record
 from agent.tools.actions import own_host, power_cap, resume, shed
 from agent.tools.power import power_json
 
@@ -44,7 +45,7 @@ logger = logging.getLogger(__name__)
 THREAD = "fallback"
 GOOGLE_MODELS = "https://generativelanguage.googleapis.com/v1beta/models"
 
-_failures = 0  # failed model checks in a row; a restart only delays the next step by two checks
+_failures = 0  # checks in a row that found the agent down; a restart only delays the next step by two checks
 
 
 class State(TypedDict, total=False):
@@ -52,6 +53,7 @@ class State(TypedDict, total=False):
     fired: list[str]  # the keys of the steps run this outage
     undo: list[dict]  # {"id", "action", "args"} to put back once mains is back, oldest first
     pending: dict | None  # the step marked fired and not yet run: {"call", "mode"}
+    why: str  # what keeps the agent from acting (``agent_down``), for the audit log
 
 
 def _key(step: FallbackStep) -> str:
@@ -61,13 +63,26 @@ def _key(step: FallbackStep) -> str:
 
 
 async def model_reachable() -> bool:
-    """True when the model's server answers at all; an auth error still means it is up."""
-    url = GOOGLE_MODELS if settings.llm_provider == "google" else f"{settings.llm_base_url.rstrip('/')}/models"
+    """True when the model's server answers and takes the agent's key. A server with no ``/models`` still answers."""
+    if settings.llm_provider == "google":
+        url, headers = GOOGLE_MODELS, {"x-goog-api-key": settings.google_api_key}
+    else:
+        url, headers = f"{settings.llm_base_url.rstrip('/')}/models", {"Authorization": f"Bearer {settings.llm_api_key}"}
     try:
         async with httpx.AsyncClient(timeout=4.0) as client:
-            return (await client.get(url)).status_code < 500
+            status = (await client.get(url, headers=headers)).status_code
     except (httpx.HTTPError, OSError):
         return False
+    return status < 500 and status not in (400, 401, 403)  # Google answers 400 to a key it does not know
+
+
+async def agent_down() -> str:
+    """Why no run of the agent could act on this outage now, or "" when one could."""
+    if rule := model_blocked():
+        return "the agent halted" if rule == "halt" else "the agent out of model calls for the hour"
+    if not await model_reachable():
+        return "the model unreachable or refusing the agent's key"
+    return "the model failing every call" if traces.model_failing() else ""
 
 
 def _call(action: str, args: dict, call_id: str = "") -> dict:
@@ -115,13 +130,14 @@ async def _undo(mode: str, entry: dict) -> bool:
 
 def _graph(policy_now: Callable[[], Policy]) -> StateGraph:
     async def check(state: State) -> Command:
-        """Undo once mains is back, or count a failed model check and go for the next step.
+        """Undo once mains is back, or count a check that found the agent down and go for the next step.
         ``step`` runs the graph only for a reading past the ride-through that may need one of them."""
         global _failures
         if state["power"]["mains"]["up"]:
             return Command(goto="restore")
-        _failures = 0 if await model_reachable() else _failures + 1
-        return Command(goto="pick" if _failures >= 2 else END)
+        why = await agent_down()
+        _failures = _failures + 1 if why else 0
+        return Command(goto="pick" if _failures >= 2 else END, update={"why": why})
 
     def pick(state: State) -> Command:
         """Mark the next due step fired, before it runs: a crash mid-step must not run it again."""
@@ -139,7 +155,7 @@ def _graph(policy_now: Callable[[], Policy]) -> StateGraph:
             record(THREAD, call, "refused", policy.mode, refusal, actor=SERVICE)
             return Command(goto="pick", update={"fired": fired, "pending": None})
         record(THREAD, call, "started", policy.mode,
-               f"charge {soc:.0%} is below {due.below_soc:.0%}, on battery with the model unreachable", actor=SERVICE)
+               f"charge {soc:.0%} is below {due.below_soc:.0%}, on battery with {state['why']}", actor=SERVICE)
         undo = state.get("undo", [])
         if due.action == "set_node_power_cap":
             # Queued before the call: a timed-out SSH may still have capped the node.

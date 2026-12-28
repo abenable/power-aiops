@@ -6,7 +6,7 @@ conversation. ``delegate`` hands work to a background run now. None of these too
 """
 
 import sqlite3
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 
 from langchain_core.messages import HumanMessage
@@ -66,9 +66,16 @@ def due(now: datetime) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def set_next(row_id: int, when: datetime | None) -> None:
-    """Move a schedule to its next firing; ``None`` deletes it (a one-shot that has fired)."""
+def upcoming() -> list[dict]:
+    """Every schedule, the next to fire first."""
     with _db() as db:
+        return [dict(r) for r in db.execute("SELECT * FROM schedules WHERE enabled = 1 ORDER BY next_at, id")]
+
+
+def set_next(row_id: int, when: datetime | None, conn: sqlite3.Connection | None = None) -> None:
+    """Move a schedule to its next firing; ``None`` deletes it (a one-shot that has fired). ``conn`` puts it in the
+    caller's transaction."""
+    with _db() if conn is None else nullcontext(conn) as db:
         if when is None:
             db.execute("DELETE FROM schedules WHERE id = ?", (row_id,))
         else:

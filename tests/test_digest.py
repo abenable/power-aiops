@@ -130,7 +130,9 @@ def test_a_digest_still_posts_its_lists_when_the_run_fails(quiet_infra, reports,
     use_fake_llm(monkeypatch, RecordingLLM([]))
 
     async def run():
-        await runtime._deliver(await get_agent(), runtime._config(runtime.DAILY, "digest"), RuntimeError("model down"))
+        config = runtime._config(runtime.DAILY, "digest")
+        config["configurable"]["run_id"] = "r1"
+        await runtime._deliver(await get_agent(), runtime.Run(None, config, "background", None), RuntimeError("model down"))
 
     asyncio.run(run())
     ((channel_id, title, body),) = _posted()

@@ -12,11 +12,9 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
-from agent import outbox, policy, traces
+from agent import inbox, outbox, policy, traces
 from agent.config.settings import DB_PATH, SERVICE, settings
-from agent.memory import short_thread_id
 from agent.tools import actions, docker
-from agent.watchlist.repository import events_since
 
 logger = logging.getLogger(__name__)
 
@@ -85,13 +83,13 @@ async def _holds(did: dict) -> tuple[bool, str]:
     return not wrong, "; ".join(wrong)
 
 
-def _incident(thread: str, now: datetime) -> dict | None:
-    """The last transition of the target ``thread`` is an incident of. None on any other thread, and for mains,
-    which no action of the agent brings back."""
-    if not thread.startswith("incident:") or thread == policy.MAINS:
+def _incident(row: dict, now: datetime) -> dict | None:
+    """The last transition of the target the action was to bring back: one still down, if any is. None on a thread that
+    is not an incident, and for mains, which no action of the agent brings back."""
+    if row["thread_id"] == policy.MAINS:
         return None
-    return next((e for e in reversed(events_since(now - timedelta(days=30)))
-                 if short_thread_id(f"incident:{e['target']}") == thread), None)
+    last = policy.last_transitions(row["thread_id"], now, row["target"])
+    return next((e for e in last if e["state"] == "down"), last[-1] if last else None)
 
 
 async def _undo(row: dict, did: dict) -> str:
@@ -131,7 +129,7 @@ async def _check(row: dict, now: datetime) -> tuple[str, str] | None:
     if age < SETTLE:
         return None
     holds, why = await _holds(did)
-    event = _incident(row["thread_id"], now)
+    event = _incident(row, now)
     down = event is not None and event["state"] == "down"
     undo = holds and down and did.get("undo")
     if (not holds or down) and age < (UNDO_AFTER if undo else FAIL_AFTER):
@@ -161,13 +159,15 @@ async def _check(row: dict, now: datetime) -> tuple[str, str] | None:
                 "left in place and does no good, call the undo above. If you find no fix, say plainly that a person "
                 "is needed and what they should check first."))
     traces.outcome(row["run_id"], text)
-    with _db() as db:  # last: a crash before here checks it again, and an undo done twice changes nothing
+    with inbox.transaction() as db:  # last: a crash before here checks it again, and an undo done twice changes nothing
+        if follow_up and settings.discord_incident_channel_id:
+            inbox.put(row["thread_id"], "incident", follow_up[1], key=f"check:{row['thread_id']}:{row['call_id']}", conn=db)
         db.execute("DELETE FROM checks WHERE thread_id = ? AND call_id = ?", (row["thread_id"], row["call_id"]))
     return follow_up
 
 
 async def check(now: datetime | None = None) -> list[tuple[str, str]]:
-    """Settle every action that can be judged by now: ``(thread, message)`` for each incident run to start."""
+    """Settle every action that can be judged by now: ``(thread, message)`` for each incident run now in the inbox."""
     now = now or datetime.now(UTC)
     with _db() as db:
         db.row_factory = sqlite3.Row
