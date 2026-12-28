@@ -289,6 +289,45 @@ def test_an_approved_shed_covers_what_the_policy_would_ask_about_but_not_what_it
     assert lab.calls == ["pause pi1/batch", "pause pi2/render"]  # never the mislabelled pi2/prometheus
 
 
+def _excluded_for(monkeypatch, lab):
+    record_event("pi1/db", "container", "down")
+    _acts(monkeypatch, _call("exclude_node", node="pi1"), diagnoses=[_said("hardware", "pi1")] * 3)
+    paused = {n for n, s in lab.state.items() if s == "paused"}
+    assert paused and paused == set(actions._excluded()["pi1"])
+    return paused
+
+
+def test_an_excluded_node_goes_back_in_service_when_that_did_not_help(lab, monkeypatch):
+    paused = _excluded_for(monkeypatch, lab)
+    ((_, message),) = _later(minutes=11)
+    assert "It was undone with `include_node` with node=pi1" in message
+    assert all(lab.state[n] == "running" for n in paused) and actions._excluded() == {}
+
+
+def test_what_an_undo_could_not_resume_stays_listed_for_include_node(lab, monkeypatch):
+    stuck, *_ = sorted(_excluded_for(monkeypatch, lab))
+    lab.fail.add(stuck)
+    ((_, message),) = _later(minutes=11)
+    assert "Undoing it failed" in message and actions._excluded() == {"pi1": [stuck]}
+
+
+def test_exclude_node_leaves_alone_a_container_the_policy_would_ask_about(lab, monkeypatch):
+    """confirm mode runs exclude_node unasked, but that is no approval for a container pinned at recommend."""
+    text = policy.POLICY_PATH.read_text()
+    first = text.index("[[rule]]")
+    policy.POLICY_PATH.write_text(f'{text[:first]}[[rule]]\ntarget = "pi1/batch"\nmode = "recommend"\n\n{text[first:]}')
+    paused = _excluded_for(monkeypatch, lab)
+    assert "pi1/batch" not in paused and lab.state["pi1/batch"] == "running"
+
+
+def test_putting_a_node_back_is_not_held_by_the_action_limit(lab, monkeypatch):
+    _excluded_for(monkeypatch, lab)
+    text = policy.POLICY_PATH.read_text()
+    policy.POLICY_PATH.write_text(text.replace("max_actions_per_incident = 3", "max_actions_per_incident = 1"))
+    _acts(monkeypatch, _call("include_node", "c2", node="pi1"), diagnoses=[])
+    assert _events()[-2:] == ["started", "done"] and actions._excluded() == {}
+
+
 # --- Past incidents. ---
 
 

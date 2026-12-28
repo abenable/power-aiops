@@ -256,12 +256,28 @@ def _audit(thread_id):
     return [r["event"] for r in policy.audit_log(thread_id)]
 
 
-def test_observe_gives_the_agent_no_actions_and_keeps_the_read_only_prompt():
+def test_observe_gives_the_agent_no_actions_and_says_why_it_cannot_act():
     assert not {t.name for t in configured_tools()} & set(ACTIONS)
+    observing = agent_mod.system_prompt(configured_tools())
+    for text in (
+        "3. Observe mode: the operating policy is set to observe, so every action is switched off",
+        "That mode, not a limit of yours, is why you cannot act",
+        "name the exact action and target you would use (e.g. `update_packages` on `pi2`)",
+        "the equivalent command an operator could run by hand",
+        "an admin can change the mode on the web app's Actions page (Discord `/mode` shows the current mode)",
+        "none of which you can call now: `restart_container`,",
+        "`update_packages`, `exclude_node`, `include_node`, `reboot_node`.",
+    ):
+        assert text in observing, text
+    assert "read-only" not in observing and "{" + "step3}" not in observing and "{actions}" not in observing
     _set_policy('mode = "recommend"')
-    # Every action, except those whose access level is not configured (tools/network.py).
-    assert {a for a in ACTIONS if network.bound(a)} <= {t.name for t in configured_tools()}
-    assert "read-only" not in agent_mod.system_prompt(configured_tools())
+    # Every action, except those whose access level is not configured (tools/network.py) and node actions without NODES.
+    assert {a for a in ACTIONS if network.bound(a) and a not in actions.NODE_ACTIONS} <= {t.name for t in configured_tools()}
+    assert "3. Act:" in agent_mod.system_prompt(configured_tools())
+    # Above observe but narrowed to reads, it does not blame the mode.
+    narrowed = agent_mod.system_prompt([t for t in configured_tools() if t.name not in ACTIONS])
+    assert "3. No actions here: this conversation was limited to tools that only read" in narrowed
+    assert "observe" not in narrowed
 
 
 def test_self_heal_runs_a_named_action_and_logs_it(monkeypatch):
@@ -293,7 +309,7 @@ def test_a_shared_discord_channel_is_offered_no_action_and_no_network_tool(monke
     assert all(o == dm for o in others)  # the same tools as configured_tools() binds, and the policy decides
 
 
-def test_a_shared_discord_channel_gets_the_read_only_prompt(monkeypatch):
+def test_a_shared_discord_channel_is_told_it_can_take_no_action(monkeypatch):
     """The prompt follows the tools the run is offered, so a channel run is not told it can act."""
     _set_policy('mode = "recommend"')
     seen: list[str] = []
@@ -302,8 +318,8 @@ def test_a_shared_discord_channel_gets_the_read_only_prompt(monkeypatch):
     channel = seen[0]
     seen.clear()
     asyncio.run(investigate.investigate("status?", "t-web", surface="web"))
-    assert "read-only infrastructure-operations" in channel
-    assert "read-only infrastructure-operations" not in seen[0]
+    assert "3. No actions here" in channel and "3. Act:" not in channel
+    assert "3. Act:" in seen[0] and "3. No actions here" not in seen[0]
 
 
 def test_a_tool_a_shared_channel_lacks_is_refused_if_the_model_calls_it_anyway(monkeypatch):
@@ -685,3 +701,119 @@ def test_stopping_says_how_to_undo_it_and_starting_a_running_container_changes_n
     ]
     assert "cannot be undone" in stopped and 'start_container(container="pi1/lab-api")' in stopped
     assert "already running" in started
+
+
+# --- Node actions: targets, the shipped rules, and the same gate, limit and audit as containers ---
+
+NODE_ARGS = {"restart_unit": {"node": "pi2", "unit": "chrony.service"}}
+
+
+@pytest.mark.parametrize("action", actions.NODE_ACTIONS)
+def test_each_node_action_targets_its_node_or_unit(action):
+    args = NODE_ARGS.get(action, {"node": "pi2"})
+    expected = "node:pi2/chrony.service" if "unit" in args else "node:pi2"
+    assert policy._target({"name": action, "id": "1", "args": args}) == expected
+    # An argument the tool does not take (here a container) cannot change the target.
+    assert policy._target({"name": action, "id": "1", "args": {**args, "container": "pi1/lab-api"}}) == expected
+
+
+def test_node_action_reversibility():
+    assert {a for a in actions.NODE_ACTIONS if ACTIONS[a]} == {"exclude_node", "include_node"}
+
+
+def _shipped(mode, *extra):
+    shipped = parse_policy(SHIPPED)
+    return replace(shipped, mode=mode, rules=(*shipped.rules, *extra))
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("action", actions.NODE_ACTIONS)
+def test_the_shipped_policy_never_acts_on_ctl(mode, action):
+    target = "node:ctl/docker.service" if action == "restart_unit" else "node:ctl"
+    named = Rule(action, "*", "self-heal")  # an operator's rule after the shipped ones changes nothing
+    assert decide(_shipped(mode, named), action, target)[0] == "refuse"
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_shipped_policy_pins_reboot_at_recommend_and_keeps_the_jetsons_packages(mode):
+    named = (Rule("reboot_node", "node:pi2", "self-heal"), Rule("update_packages", "node:jetson", "self-heal"))
+    reboot = decide(_shipped(mode, *named), "reboot_node", "node:pi2")
+    assert reboot[0] == ("refuse" if mode == "observe" else "ask")
+    assert reboot[1] == ("observe" if mode == "observe" else "recommend")
+    assert decide(_shipped(mode, *named), "update_packages", "node:jetson")[0] == "refuse"
+
+
+def test_node_actions_on_a_spare_node_follow_the_modes():
+    # confirm: reversible runs, irreversible asks; self-heal: irreversible runs only if a rule names it.
+    expect = {
+        "observe": {"exclude_node": "refuse", "update_packages": "refuse", "restart_unit": "refuse"},
+        "recommend": {"exclude_node": "ask", "update_packages": "ask", "restart_unit": "ask"},
+        "confirm": {"exclude_node": "run", "include_node": "run", "update_packages": "ask", "restart_unit": "ask"},
+        "self-heal": {"include_node": "run", "update_packages": "ask", "prune_images": "ask", "vacuum_journal": "ask"},
+    }
+    for mode, verdicts in expect.items():
+        for action, verdict in verdicts.items():
+            target = "node:pi2/chrony.service" if action == "restart_unit" else "node:pi2"
+            assert decide(_shipped(mode), action, target)[0] == verdict, (mode, action)
+    named = _shipped("self-heal", Rule("update_packages", "node:pi2", "self-heal"))
+    assert decide(named, "update_packages", "node:pi2")[0] == "run"
+    assert decide(named, "update_packages", "node:pi1")[0] == "ask"  # the rule names pi2 only
+
+
+def _node_agent_asks_for(monkeypatch, *calls) -> list[str]:
+    """Like _agent_asks_for, for exclude_node and update_packages on a cluster."""
+    from agent.config.settings import settings
+
+    monkeypatch.setattr(settings, "nodes", "ctl=unix:///var/run/docker.sock pi2=100.110.92.62")
+    ran: list[str] = []
+
+    @tool
+    async def exclude_node(node: str) -> str:
+        """Pause a node's workloads."""
+        ran.append(f"exclude_node {node}")
+        return f"Excluded `{node}`."
+
+    @tool
+    async def update_packages(node: str) -> str:
+        """Upgrade a node's packages."""
+        ran.append(f"update_packages {node}")
+        return f"Upgraded 2 package(s) on `{node}`."
+
+    for fake in (exclude_node, update_packages):
+        monkeypatch.setitem(agent_mod._TOOLS_BY_NAME, fake.name, fake)
+    monkeypatch.setattr(agent_mod, "_AGENT", None)  # a cached agent would keep the last fake model
+    use_fake_llm(monkeypatch, QueueLLM([
+        *(AIMessage(content="", tool_calls=[c]) for c in calls),
+        AIMessage(content="Done."),
+    ]))
+    return ran
+
+
+def _node_call(name, node="pi2", call_id="n1"):
+    return {"name": name, "args": {"node": node}, "id": call_id, "type": "tool_call"}
+
+
+def test_node_actions_count_against_the_incident_limit_and_are_audited(monkeypatch):
+    _set_policy('mode = "confirm"\nmax_actions_per_incident = 1\n[[rule]]\ntarget = "node:ctl"\nmode = "observe"\n')
+    ran = _node_agent_asks_for(
+        monkeypatch, _node_call("exclude_node", "ctl", "n0"), _node_call("exclude_node", call_id="n1"),
+        _node_call("exclude_node", call_id="n2"),
+    )
+    _events("pi2 runs hot", "node-limit")
+    assert ran == ["exclude_node pi2"]
+    rows = policy.audit_log("node-limit")
+    assert [(r["event"], r["target"]) for r in rows] == [
+        ("refused", "node:ctl"), ("started", "node:pi2"), ("done", "node:pi2"), ("refused", "node:pi2"),
+    ]
+    assert "used all 1" in rows[-1]["detail"]
+
+
+def test_an_approved_upgrade_runs_once_and_is_audited(monkeypatch):
+    _set_policy('mode = "recommend"')
+    ran = _node_agent_asks_for(monkeypatch, _node_call("update_packages"))
+    held = dict(_events("run a system update on pi2", "upgrade"))["approval_required"]["tool_calls"]
+    assert held[0]["policy"]["reason"] == "`update_packages` on `node:pi2` is in recommend mode and cannot be undone"
+    assert ran == []
+    resumed = dict(_events(None, "upgrade", decisions={"n1": True}))
+    assert "error" not in resumed and ran == ["update_packages pi2"]
+    assert _audit("upgrade") == ["asked", "approved", "started", "done"]

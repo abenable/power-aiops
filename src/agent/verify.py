@@ -104,7 +104,10 @@ async def _undo(row: dict, did: dict) -> str:
         return f"It was left in place, because undoing it needs a person: {reason}. Undo it with {how}."
     try:
         if did.get("state") == "paused":  # exactly the ones it paused, not every one of the class
-            if left := await actions.resume(did["names"]):
+            left = await actions.resume(did["names"])
+            if name == "include_node":
+                actions.forget_excluded(args["node"], [n for n in did["names"] if n not in left])
+            if left:
                 raise RuntimeError("; ".join(f"{n}: {why}" for n, why in left.items()))
         elif name == "set_node_power_cap":
             await actions.power_cap(args["node"], args["level"])

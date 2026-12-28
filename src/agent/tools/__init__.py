@@ -2,7 +2,7 @@
 
 from agent.config.settings import settings
 from agent.tools import network
-from agent.tools.actions import ACTION_TOOLS
+from agent.tools.actions import ACTION_TOOLS, NODE_ACTIONS
 from agent.tools.docker import docker_logs, docker_status, list_services
 from agent.tools.loki import get_loki_label_values, query_loki, query_loki_range
 from agent.tools.memory import MEMORY_TOOLS
@@ -48,8 +48,8 @@ def configured_tools() -> list:
         *SCHEDULE_TOOLS,
         *MEMORY_TOOLS,
     ]
-    # Network tools come only at the access level (and with the settings) each needs.
-    return [t for t in tools if network.bound(t.name)]
+    # Network tools come only at the access level (and with the settings) each needs; node actions only with NODES.
+    return [t for t in tools if network.bound(t.name) and (settings.nodes or t.name not in NODE_ACTIONS)]
 
 __all__ = [
     "ACTION_TOOLS",
