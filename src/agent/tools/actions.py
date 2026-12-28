@@ -15,7 +15,7 @@ from contextvars import ContextVar
 
 from langchain_core.tools import tool
 
-from agent.tools import docker, network, nodes
+from agent.tools import docker, network, nodes, security
 
 # Every action the agent may take, and whether it can be undone. The policy reads the
 # flag; a reversible action's result says how to undo it.
@@ -42,11 +42,26 @@ ACTIONS = {
     "exclude_node": True,  # include_node undoes it
     "include_node": True,  # exclude_node undoes it
     "reboot_node": False,
+    # Security responses (tools/security.py), each on one node: target node:<name>.
+    "block_address": True,  # unblock_address undoes it, and it expires
+    "unblock_address": True,
+    "remove_authorized_key": True,  # restore_authorized_key puts it back from quarantine
+    "restore_authorized_key": True,
+    "lock_account": True,  # unlock_account
+    "unlock_account": True,
+    "kill_session": False,  # the session's processes are gone
+    "isolate_node": True,  # release_node undoes it, and it expires
+    "release_node": True,
 }
-NODE_ACTIONS = ("restart_unit", "vacuum_journal", "prune_images", "update_packages", "exclude_node", "include_node", "reboot_node")
+
+# Actions that act on a node's host, offered only with NODES.
+NODE_ACTIONS = (
+    "restart_unit", "vacuum_journal", "prune_images", "update_packages", "exclude_node", "include_node", "reboot_node",
+    *(t.name for t in security.SECURITY_ACTION_TOOLS),
+)
 
 # Actions a person approves at every call, in every mode above observe, whatever the rules say.
-APPROVAL_ONLY: set[str] = {t.name for t in network.NETWORK_ACTION_TOOLS}
+APPROVAL_ONLY: set[str] = {t.name for t in network.NETWORK_ACTION_TOOLS} | security.SECURITY_APPROVAL_ONLY
 
 
 # The call the policy's gate is running: ``approved`` if a person approved it, and ``did``, which the tool fills in
@@ -599,6 +614,7 @@ ACTION_TOOLS = [
     exclude_node,
     include_node,
     reboot_node,
+    *security.SECURITY_ACTION_TOOLS,
 ]
 assert {t.name for t in ACTION_TOOLS} == set(ACTIONS)
 assert set(NODE_ACTIONS) <= set(ACTIONS)

@@ -313,9 +313,9 @@ def _actor() -> str:
     return str(get_config().get("configurable", {}).get("actor", ""))
 
 
-# A shared Discord channel is not one operator: its runs get no tool that acts and no network tool. Nor may they
-# write the agent's notes, which runs that can act read later.
-_SHARED = frozenset(ACTIONS) | {t.name for t in NETWORK_TOOLS} | {"write_memory"}
+# A shared Discord channel is not one operator: its runs get no tool that acts, no network tool and no list of who
+# can log in to a node. Nor may they write the agent's notes, which runs that can act read later.
+_SHARED = frozenset(ACTIONS) | {t.name for t in NETWORK_TOOLS} | {"write_memory", "node_access_inventory"}
 # The conversations of the reports and of the memory clean-up only read and write text. No run on one, a follow-up it
 # set included, gets a tool that acts, nor the one that hands work to a run elsewhere.
 _PASSIVE_THREADS = re.compile(r"digest:.*|dream", re.DOTALL)

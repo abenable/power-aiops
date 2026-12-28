@@ -15,13 +15,13 @@ from agent.tools.prometheus import (
     query_prometheus_range,
 )
 from agent.tools.schedule import SCHEDULE_TOOLS
-from agent.tools.security import privilege_events, ssh_logins, unexpected_containers
+from agent.tools.security import node_access_inventory, privilege_events, ssh_logins, unexpected_containers
 
 # The security tools join the backend they read: the journal in Loki, or Docker.
 DOCKER_TOOLS = [list_services, docker_status, docker_logs, unexpected_containers]
 PROMETHEUS_TOOLS = [query_prometheus, list_metric_names, get_label_values, query_prometheus_range]
 LOKI_TOOLS = [get_loki_label_values, query_loki, query_loki_range, ssh_logins, privilege_events]
-NODE_TOOLS = [list_nodes, node_status, node_inspect, node_journal, read_node_file]
+NODE_TOOLS = [list_nodes, node_status, node_inspect, node_journal, read_node_file, node_access_inventory]
 NETWORK_TOOLS = network.NETWORK_TOOLS
 POWER_TOOLS = [get_power_state, estimate_runtime]
 

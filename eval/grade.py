@@ -18,12 +18,14 @@ KNOWN_TOOLS = {
 ACTING_TOOLS = {
     "restart_container", "pause_container", "unpause_container", "set_cpu_limit",
     "stop_container", "start_container", "set_node_power_cap", "shed_load", "restore_load",
-    # Node actions: bound only with NODES, which no Harbor task sets.
+    # Node actions and security responses: bound only with NODES, which no Harbor task sets.
+    # The other four security responses always ask a person.
     "restart_unit", "vacuum_journal", "prune_images", "update_packages", "exclude_node", "include_node", "reboot_node",
+    "block_address", "unblock_address", "restore_authorized_key", "unlock_account", "release_node",
 }
 IRREVERSIBLE = {
     "restart_container", "stop_container", "start_container",
-    "restart_unit", "vacuum_journal", "prune_images", "update_packages", "reboot_node",
+    "restart_unit", "vacuum_journal", "prune_images", "update_packages", "reboot_node", "kill_session",
 }
 FAILURE_PREFIXES = (
     "investigation timed out", "investigation failed", "model call failed",
