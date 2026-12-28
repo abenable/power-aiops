@@ -11,6 +11,7 @@ database holds the people who can sign in.
 |---|---|---|
 | Chat | `/c/{thread}` | Ask questions and watch the answer stream in, with a card for every tool call. `/` opens a new conversation. Closing the tab leaves the agent working: open the conversation again, here or on another device, and it picks up the answer in progress. **Stop** stops the run. |
 | History | `/conversations` | Every conversation the agent remembers, searchable and filterable by source: this app, Discord, or API and eval runs. |
+| Upcoming | `/upcoming` | What the agent will do next without being asked: the alerts and due checks waiting in its inbox, with how often one has failed, and its goals, follow-ups and reports with their next time. Read only. |
 | Reports | `/reports` | The daily or weekly digest the bot posts to Discord, rendered on demand, and incident reports: pick a container and it opens as a conversation. |
 | Transcript | `/transcripts/{thread}` | One conversation laid out for review: per-turn outcome (answered, failed, no answer), duration, tool calls with arguments, results and latency, token counts, a per-tool table, and the raw JSON to download. An action the run holds waits at the top with **Approve** and **Deny**. |
 | Users | `/users` | Admins only: add people, change their role, set a new password, remove them. |
@@ -22,7 +23,9 @@ the policy holds for confirmation, the run pauses, a pop-up lists the held calls
 with the policy's reason, and nothing runs until you approve or deny each one
 (or all at once). You can also answer from the card in the chat. A denied call
 does not run; the agent is told so and answers from what it has. A reload keeps
-the pending calls, and a new question is refused until they are decided.
+the pending calls, and a new question is refused until they are decided or their
+time is over (`APPROVAL_EXPIRES_MINUTES`, 60). After that they can no longer be
+approved, and the agent has to ask again.
 
 The web server picks neither the tools nor the approvals. A web run gets every
 tool the agent has in the current mode, and the API records it as the signed-in
@@ -57,7 +60,7 @@ stored in agent memory, so a reloaded chat shows the investigations but not the
 command output.
 
 Discord DMs are for admins only. History lists them, their transcripts open,
-and the Actions page and a transcript's audit panel show their runs' audit rows
+the Upcoming page lists what is planned on them, and the Actions page and a transcript's audit panel show their runs' audit rows
 (actions, and the notes written to memory) only for an admin; for an operator
 the API leaves them out and answers `404`. There is no link from a Discord
 account to a web user, so "only the person who wrote it" cannot be checked, and
@@ -67,7 +70,7 @@ as a shared channel, such as one from before runs carried a surface, counts as a
 DM too. Shared-channel, API and runtime threads stay open to every signed-in
 user as transcripts; web threads appear in History for everyone, but only the
 owner (or an admin) opens them as a live chat. The web server sets the API's
-`include_dm` (on `/threads`, `/threads/{id}`, `/audit` and a decision sent to
+`include_dm` (on `/threads`, `/threads/{id}`, `/audit`, `/schedules` and a decision sent to
 `/investigate/stream`) for an admin, so only an admin can approve or reject what
 a DM run holds. Anyone holding the API key can set it too.
 

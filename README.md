@@ -61,7 +61,7 @@ HTTP clients ─────┘     │                                         
 ```
 
 The API process holds the agent, its conversation memory (a SQLite checkpointer in
-`data/agent.db`), the policy and every credential. The bot holds only the Discord token
+`data/memory.db`), the policy and every credential. The bot holds only the Discord token
 and `API_KEY`, and sends everything to the API. The web app keeps its own small database
 of the people who can sign in, and nothing else.
 
@@ -103,6 +103,7 @@ mode, halt the agent and manage users.
 | Chat (`/chat`, `/c/<thread>`) | Streamed answers with a card per tool call, approval of held actions, and the bot's commands |
 | History (`/conversations`) | Every conversation the agent remembers, from the web, Discord or the API |
 | Transcripts (`/transcripts/<thread>`) | One conversation laid out for review: tool calls, timings, tokens, raw JSON |
+| Upcoming | What the agent will do next: waiting alerts, its goals, follow-ups and reports |
 | Reports | The daily or weekly digest, and incident reports per container |
 | Actions | The audit log, the mode, the policy's rules and the actions it allows |
 | Nodes | Each machine, up or down, its Docker state over SSH and its Prometheus readings |
@@ -122,7 +123,8 @@ it checks the nodes, the watched containers, the HTTP endpoints and the log rule
 something changes state (a container stops, an endpoint stops answering, a rule starts
 firing, a node goes down), the alert goes to the `outbox` table without a model call,
 and the bot posts it. Alerts still go out while the model is down. The tick then starts
-an incident run that looks into the cause.
+an incident run that looks into the cause. What waits for a run is stored in an inbox, so a
+restart, a halt or a model that is down delays it and does not lose it.
 
 Timed work lives in the `schedules` table:
 
@@ -136,8 +138,8 @@ Timed work lives in the `schedules` table:
 
 The agent keeps notes that outlast a conversation in Markdown files under
 `data/memory/`: its own (`agent.md`), one per person, and an operator's file it can read
-but not change (`org.md`). It reads them only through `read_memory`, so a note never
-lands in the system prompt, and every write goes in the audit log. See
+but not change (`org.md`). Only the operator's file is in the system prompt; it reads the
+others through `read_memory`, and every write goes in the audit log. See
 [monitoring.md](docs/monitoring.md) for the monitor and schedules, and
 [architecture.md](docs/architecture.md#memory-files) for memory.
 
@@ -155,7 +157,7 @@ a backend that was never set up for one that is down.
 | Network | `network_status`, `interface_status`, `path_check`, `tailnet_status`, `tailnet_devices`, `router_view` | each at the level `ROUTER_ACCESS` or `TAILNET_ACCESS` allows |
 | Power | `get_power_state`, `estimate_runtime` | `POWER_URL` is set |
 | Its own work | `schedule_run`, `set_goal`, `delegate`, `stay_quiet` | always; `stay_quiet` only on goal checks and the agent's own schedules |
-| Memory | `read_memory`, `write_memory`, `search_incidents` | always |
+| Memory | `read_memory`, `write_memory`, `search_incidents` | always; `write_memory` not in a shared Discord channel |
 | Actions | below | the mode is above observe |
 
 With `NODES` set, the agent reaches each node's Docker over SSH and names containers

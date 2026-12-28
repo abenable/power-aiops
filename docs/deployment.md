@@ -14,14 +14,17 @@ from `web/`:
 
 | Container | Runs |
 |---|---|
-| `bot` | The Discord bot: `python -m agent bot`. A client of the API with only the Discord settings and `API_KEY` (below) |
+| `bot` | The Discord bot: `python -m agent bot`. A client of the API with only the Discord settings and its API key (below) |
 | `api` | The HTTP API: `python -m agent api`, see [api.md](api.md) |
 | `web` | The web app, on `WEB_HOST:WEB_PORT` (default `127.0.0.1:3000`), behind a sign-in |
 
 The API binds `127.0.0.1` unless `API_HOST` is set, because host networking
 would otherwise expose it on every interface. It refuses any other address
 while `API_KEY` is empty. It has a Compose healthcheck
-against `/health`. To run the bot alone, `docker compose up -d bot`.
+against `/health`, which also fails when the monitor has stopped or hangs. Compose
+marks the container unhealthy but does not restart it; the bot logs an error to the log
+channel, and `docker compose restart api` starts it again. Only one API can run on the same
+`data/`: a second one exits with an error. To run the bot alone, `docker compose up -d bot`.
 
 The bot gets no `.env`, no `data/`, no `policy.toml` and no Docker socket. Its
 `environment:` passes it `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, the log and
@@ -29,7 +32,12 @@ reports channel ids, `API_KEY` and `API_PORT` from `.env`, and nothing else, so
 the node SSH key, the router and Tailscale secrets, the Prometheus and Loki
 credentials and the LLM key stay in `api`. Everything the bot shows or changes
 (questions, status, the watch list, the outbox, the mode) goes through the API,
-so a bot without the API answers every command with the error.
+so a bot without the API answers every command with the error. `api` reads `.env`, but
+Compose blanks `DISCORD_BOT_TOKEN` and `BETTER_AUTH_SECRET` in it.
+
+To give the bot a key that cannot approve actions or raise the mode, set `BOT_API_KEY`
+in `.env` beside `API_KEY` (`openssl rand -hex 32`) and run `docker compose up -d`; see
+[api.md](api.md#the-bots-key).
 
 `web` needs `BETTER_AUTH_SECRET` in `.env` (make one with
 `openssl rand -base64 32`, at least 32 characters) and exits at start without it. After the first
@@ -110,7 +118,7 @@ The same environment variables apply, so `PROMETHEUS_URL`, `LOKI_URL`, and
 
 | File | Losing it means |
 |---|---|
-| `agent.db` | The watch list, the transition history behind the digests, and the audit log are gone. |
+| `agent.db` | The watch list, the transition history behind the digests, the audit log, the schedules and goals, and the alerts still waiting for a run or a post are gone. |
 | `memory.db` | Every channel's conversation context is gone; the bot answers fresh. |
 | `web/auth.db` | Everyone who can sign in to the web app is gone; create the first admin again. |
 | `memory/` | The agent's notes (`agent.md`, `users/`) and the operator's `org.md` are gone; the agent starts with empty files. |

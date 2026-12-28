@@ -21,13 +21,19 @@ already waiting in that channel, or the channel has had
 `MAX_RUNS_PER_THREAD_PER_HOUR` runs in the last hour, 20 by default), the bot
 replies with the reason. If an admin halts the agent while your question is
 running or waiting, the bot posts the halt sentence in the channel once, so you
-are not left waiting for an answer.
+are not left waiting for an answer. Messages you send while your last one still
+waits its turn are answered together.
+
+Mention the bot in a reply to one of its alerts or reports, or in a report's forum
+post, and the agent knows which one you mean.
 
 A shared channel is not one person, so there the agent only looks: it has no
-tool that acts on a container and no network tool, whatever the mode. A
+tool that acts on a container, no network tool, and cannot write its notes, whatever the mode. A
 schedule set from that channel and a run it delegates get no action either. In
 a DM it has every tool, and the operating policy decides, as on the web, which
 actions run, which wait for approval in the web chat and which are refused.
+A request for approval names the action and its target, and lapses after 60
+minutes (`APPROVAL_EXPIRES_MINUTES`); ask again if it is still needed.
 Each question runs as you (`user:discord:<your id>`), and the audit log tags
 any action the run takes with that name. Your DMs with the bot show in the web
 app's History for admins only.
