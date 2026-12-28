@@ -106,7 +106,7 @@ To run outside a container at all:
 
 ```bash
 uv sync
-uv run agent bot          # or: uv run python -m agent bot
+uv run power-aiops bot    # or: uv run python -m agent bot
 ```
 
 The same environment variables apply, so `PROMETHEUS_URL`, `LOKI_URL`, and

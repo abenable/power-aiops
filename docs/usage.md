@@ -84,8 +84,9 @@ because Discord renders neither.
 
 ## Limits worth knowing
 
-It cannot change anything. Every tool is a read, so it will recommend a restart
-but cannot perform one.
+In a shared channel it only looks and recommends. In a DM it can also act, within
+the [operating policy](architecture.md#actions-and-the-operating-policy). By default
+every action waits until an admin approves it in the web app.
 
 A run has a tool budget, `MAX_TOOL_STEPS`, which defaults to 20 tool calls.
 Hitting it ends the run with an explanation instead of looping. Across all

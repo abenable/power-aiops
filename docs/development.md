@@ -10,13 +10,13 @@ uv run power-aiops bot
 ```
 
 Python 3.13+. Packaging is setuptools with `package-dir = {"" = "src"}`; the
-console script `agent = agent.__main__:main` is what makes `agent bot` work.
+console script `power-aiops = agent.__main__:main` is what makes `power-aiops bot` work.
 
 ## Layout
 
 ```
 src/agent/
-  __main__.py       CLI entry: `agent bot` and `python -m agent bot`
+  __main__.py       CLI entry: `power-aiops bot` and `python -m agent bot`
   agent.py          the agent: one create_agent call, cached
   memory.py         SQLite checkpointer, thread_config
   normalize.py      separator-agnostic name matching, AmbiguousName
