@@ -93,7 +93,7 @@ target = "node:jetson"
 mode = "observe"
 ```
 
-Built that way, with each action's reversibility in `ACTIONS`: `exclude_node` and `include_node` can be undone, the other five cannot. So observe refuses every node action; recommend holds each for approval; confirm runs `exclude_node`/`include_node` and asks before the rest; self-heal runs those two and runs an irreversible one only if a rule names it (never `reboot_node`, which the shipped rule keeps at recommend, since the first matching rule wins).
+Built that way, with each action's reversibility in `ACTIONS`: `exclude_node` and `include_node` can be undone, the other five cannot. So observe refuses every node action; recommend holds each for approval; confirm runs `include_node` and asks before the rest (a shipped rule keeps `exclude_node` at recommend, since it pauses everything on the node); self-heal runs `include_node` and runs an irreversible one only if a rule names it (never `reboot_node`, which the shipped rule keeps at recommend, since the first matching rule wins).
 
 The agent never does these on its own: reboot, restart `docker.service`, act on `ctl`, change packages, write config. No shipped rule names them for self-heal, and reboot is pinned at recommend.
 

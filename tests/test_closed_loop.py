@@ -290,6 +290,11 @@ def test_an_approved_shed_covers_what_the_policy_would_ask_about_but_not_what_it
 
 
 def _excluded_for(monkeypatch, lab):
+    """The agent excludes pi1 by itself, which needs the shipped rule that asks a person raised."""
+    asks = 'action = "exclude_node"\nmode = "recommend"'
+    text = policy.POLICY_PATH.read_text()
+    assert asks in text
+    policy.POLICY_PATH.write_text(text.replace(asks, asks.replace("recommend", "confirm")))
     record_event("pi1/db", "container", "down")
     _acts(monkeypatch, _call("exclude_node", node="pi1"), diagnoses=[_said("hardware", "pi1")] * 3)
     paused = {n for n, s in lab.state.items() if s == "paused"}

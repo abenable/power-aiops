@@ -130,6 +130,12 @@ action = "update_packages"
 target = "node:jetson"
 mode = "observe"
 
+# Taking a node out of service pauses everything it runs, so a person approves it, in every
+# mode. Putting it back (include_node) follows the mode. Raise this rule to let confirm run it.
+[[rule]]
+action = "exclude_node"
+mode = "recommend"
+
 # Deferrable work holds jobs in progress: a person approves shedding it.
 [[rule]]
 action = "shed_load"

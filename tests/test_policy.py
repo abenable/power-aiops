@@ -750,8 +750,8 @@ def test_node_actions_on_a_spare_node_follow_the_modes():
     expect = {
         "observe": {"exclude_node": "refuse", "update_packages": "refuse", "restart_unit": "refuse"},
         "recommend": {"exclude_node": "ask", "update_packages": "ask", "restart_unit": "ask"},
-        "confirm": {"exclude_node": "run", "include_node": "run", "update_packages": "ask", "restart_unit": "ask"},
-        "self-heal": {"include_node": "run", "update_packages": "ask", "prune_images": "ask", "vacuum_journal": "ask"},
+        "confirm": {"exclude_node": "ask", "include_node": "run", "update_packages": "ask", "restart_unit": "ask"},
+        "self-heal": {"exclude_node": "ask", "include_node": "run", "update_packages": "ask", "prune_images": "ask", "vacuum_journal": "ask"},
     }
     for mode, verdicts in expect.items():
         for action, verdict in verdicts.items():
