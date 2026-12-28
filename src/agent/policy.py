@@ -45,7 +45,7 @@ MODES = ("observe", "recommend", "confirm", "self-heal")
 ACTION_WINDOW = timedelta(hours=6)
 INCIDENT_GAP = timedelta(minutes=30)
 # Putting back what was paused is never counted or held back by the limit (a limit of 0 still stops it).
-UNCOUNTED = ("restore_load", "unpause_container")
+UNCOUNTED = ("restore_load", "unpause_container", "include_node")
 MAINS = "incident:mains"  # the runs of a power cut: its cause is known, and the policy names the steps
 
 
@@ -488,7 +488,8 @@ def _start(thread: str, call: dict, mode: str, limit: int, actor: str = "") -> b
     with _audit_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         (taken,) = conn.execute(
-            "SELECT COUNT(*) FROM audit WHERE thread_id = ? AND event = 'started' AND at >= ? AND action NOT IN (?, ?)",
+            "SELECT COUNT(*) FROM audit WHERE thread_id = ? AND event = 'started' AND at >= ? "
+            f"AND action NOT IN ({', '.join('?' * len(UNCOUNTED))})",
             (thread, since, *UNCOUNTED),
         ).fetchone()
         if limit < 1 or (taken >= limit and call["name"] not in UNCOUNTED):
