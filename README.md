@@ -161,8 +161,8 @@ step, with no restart.
 
 Some limits hold on top of the mode:
 
-- **Some actions wait for a person in every mode**: rebooting a machine or taking it out of service,
-  every security action, and every router or tailnet change.
+- **Some actions wait for a person in every mode**, with the rules shipped in `policy.toml`: rebooting
+  a machine or taking it out of service, every security action, and every router or tailnet change.
 - **It leaves itself alone.** The rules in `policy.toml` protect its own containers, the monitoring
   it relies on, and the operating system of the testbed's controller.
 - **It must be sure.** Before an action nobody asked for, it diagnoses the problem three separate
