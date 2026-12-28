@@ -277,7 +277,7 @@ def test_self_heal_runs_a_named_action_and_logs_it(monkeypatch):
     assert {r["actor"] for r in policy.audit_log("heal")} == {"user:discord:42"}
 
 
-SHARED = set(ACTIONS) | {t.name for t in network.NETWORK_TOOLS}
+SHARED = set(ACTIONS) | {t.name for t in network.NETWORK_TOOLS} | {"write_memory"}
 
 
 def test_a_shared_discord_channel_is_offered_no_action_and_no_network_tool(monkeypatch):

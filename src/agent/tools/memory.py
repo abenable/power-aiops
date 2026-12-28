@@ -2,9 +2,9 @@
 
 Markdown under ``data/memory/``, one ``## key`` section per note, so a person can open and correct
 them: ``agent.md`` (the agent's own; the weekly dream run compacts into it), ``users/{actor}.md``
-(the person on the run) and ``org.md`` (the operator's, read-only to the agent). None is put in the
-system prompt: a note is a tool result the model weighs, so a line copied from a log into a note
-cannot steer every run. Every write is a row in the audit log. Neither tool is an action, so
+(the person on the run) and ``org.md`` (the operator's, read-only to the agent). Only ``org.md`` is in
+the system prompt: a person wrote it. A note of the agent's own is a tool result the model weighs, so a
+line copied from a log into a note cannot steer every run. Every write is a row in the audit log. Neither tool is an action, so
 observe mode keeps them.
 """
 
@@ -52,6 +52,13 @@ def _file(scope: str, config: RunnableConfig) -> Path | str:
 def _note(text: str, key: str) -> re.Match | None:
     """The ``## key`` section, heading and body (group 1), up to the next ``## `` heading."""
     return re.search(rf"^## {re.escape(key)}[ \t]*$\n?(.*?)(?=^## |\Z)", text, re.MULTILINE | re.DOTALL)
+
+
+def operator_notes() -> str:
+    """The operator's notes, for the system prompt of every run; "" when there are none."""
+    path = MEMORY_DIR / "org.md"
+    text = path.read_text().strip() if path.exists() else ""
+    return text if len(text) <= _CAP else f"{text[:_CAP]}\n(cut at {_CAP} characters; read the rest with read_memory, scope `org`)"
 
 
 @tool

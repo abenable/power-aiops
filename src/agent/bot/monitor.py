@@ -2,28 +2,37 @@
 
 The runtime's tick (``agent/runtime.py``) runs them. Each target's last state is a row in
 ``monitor_state``, so a restart sees what was already down and alerts only on the next
-transition. A transition goes to the event log and its alert to the outbox, with no model
-call, so it still goes out while the model is unreachable or the agent is halted. Each poll
-returns its down transitions, ``(name, alert text)``, for the tick to open incidents on.
+transition. A transition's new state, its line in the event log, its alert on the outbox and
+the incident in the inbox are one transaction: a crash keeps all of them or none, and then the
+next poll sees the transition again. None of it calls a model, so an alert still goes out while
+the model is unreachable or the agent is halted; the incident waits. Each poll returns its down
+transitions, ``(name, alert text)``.
 """
 
+import functools
 import logging
 import sqlite3
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import httpx2 as httpx
 
-from agent import outbox, traces
+from agent import inbox, outbox, traces
 from agent.config.settings import DB_PATH, settings
-from agent.policy import Policy
+from agent.memory import short_thread_id
+from agent.policy import MAINS, Policy
 from agent.tools import docker, loki, nodes, prometheus, security
-from agent.watchlist.repository import list_watched_containers, record_event
+from agent.watchlist.repository import list_watched_containers, record_event, tables
 
 logger = logging.getLogger(__name__)
 
 RULE_INTERVAL_SECONDS = 5  # PromQL rules and the power fallback, apart from the slower polls
 INCIDENT_COOLDOWN_SECONDS = 600  # a rule flapping on the 5 s loop opens one investigation, not one per flap
+# A target that changes this often in FLAP_MINUTES is flapping: that is posted once, and then nothing more about it
+# until it has held for as long. Every change still goes to the event log.
+FLAP_CHANGES, FLAP_MINUTES = 6, 10
 
 
 @contextmanager
@@ -34,16 +43,17 @@ def _db():
             "CREATE TABLE IF NOT EXISTS monitor_state (kind TEXT NOT NULL, target TEXT NOT NULL, "
             "state TEXT NOT NULL, PRIMARY KEY (kind, target))"
         )
+        tables(conn)  # the event log, which each transition is written to and flapping is read from
         with conn:
             yield conn
     finally:
         conn.close()
 
 
-def _changed(kind: str, target: str, state: str) -> str | None:
+def _changed(kind: str, target: str, state: str, conn: sqlite3.Connection | None = None) -> str | None:
     """Store ``target``'s state and return the one before it when it changed; None when it did not,
     or the first time the target is seen, which records a baseline and alerts on nothing."""
-    with _db() as db:
+    with _db() if conn is None else nullcontext(conn) as db:
         row = db.execute("SELECT state FROM monitor_state WHERE kind = ? AND target = ?", (kind, target)).fetchone()
         db.execute(
             "INSERT INTO monitor_state VALUES (?, ?, ?) ON CONFLICT (kind, target) DO UPDATE SET state = excluded.state",
@@ -76,26 +86,77 @@ def incident_due(name: str, now: datetime) -> bool:
     return True
 
 
-def _alert(target: str, kind: str, down: bool, text: str, title: str) -> list[tuple[str, str]]:
-    """Log one transition and queue its alert: down to the alert channel, up to the status channel.
-    An up is also the outcome of the incident run its down opened, if that run is recent."""
-    logger.info("%s %s: %s", kind, target, "down" if down else "up")
-    record_event(target, kind, "down" if down else "up")
-    channel = settings.discord_alert_channel_id if down else settings.discord_status_channel_id
-    if channel:
-        outbox.put(channel, text, title=title, severity="critical" if down else "info")
-    if not down:  # after the alert: a trace that fails must not hold it back
-        traces.incident_outcome(target, f"recovered: the {kind} `{target}` is up again", recovered=True)
+def _transition(kind: str, target: str, state: str, say: Callable[[str], tuple[bool, str, str] | None],
+                event: str = "") -> list[tuple[str, str]]:
+    """Store ``target``'s state and, when it changed, tell it. ``say`` gets the state before and returns whether the
+    target is down now, the alert's text and its title, or None for a change nobody needs to hear of."""
+    with _db() as db:
+        was = _changed(kind, target, state, db)
+        told = say(was) if was else None
+        if told is None:
+            return []
+        down, text, title = told
+        _alert(db, target, event or kind, down, text, title)
+    if not down:  # after the commit: a trace that fails must not hold the alert back
+        traces.incident_outcome(target, f"recovered: the {event or kind} `{target}` is up again", recovered=True)
     return [(target, text)] if down else []
+
+
+def _alert(db: sqlite3.Connection, target: str, kind: str, down: bool, text: str, title: str, incident: bool = True) -> None:
+    """Log one transition and queue its alert, in the caller's transaction: down to the alert channel, up to the
+    status channel. A down also goes in the inbox, for a run on ``incident:{target}``."""
+    state = "down" if down else "up"
+    logger.info("%s %s: %s", kind, target, state)
+    row_id = record_event(target, kind, state, db)
+    thread = short_thread_id(f"incident:{target}")  # a long name still gives an id the API and the web take
+    channel = settings.discord_alert_channel_id if down else settings.discord_status_channel_id
+    changes = _flapping(db, target, kind) if kind != "power" else 0
+    if changes == FLAP_CHANGES:
+        _post(f"`{target}` is flapping: it changed {changes} times in {FLAP_MINUTES} minutes, and is {state} now. No more is "
+              f"posted about it until it has held for {FLAP_MINUTES} minutes.", "Flapping", db, thread)
+    elif channel and not changes:
+        outbox.put(channel, text, title=title, severity="critical" if down else "info", thread_id=thread, conn=db)
+    if down and incident and settings.discord_incident_channel_id:
+        inbox.put(thread, "incident", text, key=f"event:{row_id}", target=target, conn=db)
+
+
+def _flapping(db: sqlite3.Connection, target: str, kind: str) -> int:
+    """How often a flapping target has changed, ``FLAP_CHANGES`` at the change that makes it one; 0 for any other."""
+    name = f"{kind}:{target}"
+    if db.execute("SELECT 1 FROM monitor_state WHERE kind = 'flap' AND target = ?", (name,)).fetchone():
+        return FLAP_CHANGES + 1
+    (changes,) = db.execute("SELECT COUNT(*) FROM events WHERE target = ? AND kind = ? AND at >= datetime('now', ?)",
+                            (target, kind, f"-{FLAP_MINUTES} minutes")).fetchone()
+    if changes < FLAP_CHANGES:
+        return 0
+    db.execute("INSERT INTO monitor_state VALUES ('flap', ?, 'flapping')", (name,))
+    return FLAP_CHANGES
+
+
+def settle_flaps() -> None:
+    """Say how each flapping target ended up once it has held for ``FLAP_MINUTES``, and post its changes again."""
+    with _db() as db:
+        for (name,) in db.execute("SELECT target FROM monitor_state WHERE kind = 'flap'").fetchall():
+            kind, _, target = name.partition(":")
+            last = db.execute("SELECT state, at < datetime('now', ?) FROM events WHERE target = ? AND kind = ? "
+                              "ORDER BY rowid DESC LIMIT 1", (f"-{FLAP_MINUTES} minutes", target, kind)).fetchone()
+            if last and not last[1]:
+                continue
+            db.execute("DELETE FROM monitor_state WHERE kind = 'flap' AND target = ?", (name,))
+            down = bool(last) and last[0] == "down"
+            if channel := settings.discord_alert_channel_id if down else settings.discord_status_channel_id:
+                outbox.put(channel, f"`{target}` stopped flapping: it has been {'down' if down else 'up'} for {FLAP_MINUTES} minutes.",
+                           title="Still down" if down else "Stopped flapping", severity="critical" if down else "info",
+                           thread_id=short_thread_id(f"incident:{target}"), conn=db)
 
 
 NOTICE_MINUTES = 30  # how long before an announced cut its run starts
 
 
-def _post(text: str, title: str) -> None:
+def _post(text: str, title: str, db: sqlite3.Connection, thread: str) -> None:
     """An alert that is not a transition: nothing for the event log."""
     if settings.discord_alert_channel_id:
-        outbox.put(settings.discord_alert_channel_id, text, title=title, severity="critical")
+        outbox.put(settings.discord_alert_channel_id, text, title=title, severity="critical", thread_id=thread, conn=db)
 
 
 def _plan(policy: Policy, soc: float) -> str:
@@ -108,54 +169,68 @@ def _plan(policy: Policy, soc: float) -> str:
     return "\n".join(lines) or "- none set"
 
 
-def power_events(power: dict, policy: Policy) -> list[str]:
-    """The messages of the runs this power reading calls for, on ``incident:mains``, with each alert queued.
+def power_events(power: dict, policy: Policy) -> None:
+    """Queue the alerts this power reading calls for, and in the inbox the runs, on ``incident:mains``.
 
     One when mains has been off for longer than ``ride_through_sec``, one as the charge falls below each of the
     policy's steps, one when mains is back for as long, and one ``NOTICE_MINUTES`` before an announced cut.
-    The agent acts on them through the policy, as always; ``fallback`` covers a model that can't be reached.
+    No cooldown, unlike other incidents: the charge falling, or mains coming back, is news to a run already on the
+    outage. The agent acts on them through the policy, as always; ``fallback`` covers an agent that cannot.
     """
+    with _db() as db:
+        back = _power_events(db, power, policy)
+    if back:
+        traces.incident_outcome("mains", "recovered: the power `mains` is up again", recovered=True)
+
+
+def _power_events(db: sqlite3.Connection, power: dict, policy: Policy) -> bool:
+    """The body of ``power_events``, in one transaction. Whether mains came back."""
     mains, soc = power["mains"], power["battery"]["soc"]
-    out = []
+
+    def run(message: str) -> None:
+        if settings.discord_incident_channel_id:
+            # A key of its own: the state stored with it is what tells it once.
+            inbox.put(MAINS, "incident", message, key=f"power:{uuid4()}", conn=db)
+
     start = (power.get("next_shedding") or {}).get("start")
     near = bool(start and mains["up"]
                 and 0 < (datetime.fromisoformat(start) - datetime.now(UTC)).total_seconds() <= NOTICE_MINUTES * 60)
     # Kept through the outage it announced, so a cut is told once.
-    if (near or mains["up"]) and _changed("power", "notice", start if near else "none") and near:
+    if (near or mains["up"]) and _changed("power", "notice", start if near else "none", db) and near:
         text = f"Load shedding is announced for {start}. Now {power['summary']}."
-        _post(text, "Power cut announced")
-        out.append(f"{text}\n\nCheck get_power_state and what is running. Say how long the battery should last, what "
-                   "should be saved or finished before the cut, and what to pause first. Pause nothing yet.")
+        _post(text, "Power cut announced", db, MAINS)
+        run(f"{text}\n\nCheck get_power_state and what is running. Say how long the battery should last, what "
+            "should be saved or finished before the cut, and what to pause first. Pause nothing yet.")
     if mains["for_sec"] <= policy.ride_through_sec:  # a generator cutover, or mains not steady yet
-        return out
-    with _db() as db:
-        row = db.execute("SELECT state FROM monitor_state WHERE kind = 'power' AND target = 'mains'").fetchone()
+        return False
+    row = db.execute("SELECT state FROM monitor_state WHERE kind = 'power' AND target = 'mains'").fetchone()
     was = row[0] if row else "on"
     if mains["up"]:
-        _changed("power", "mains", "on")
-        if was != "on":
-            _alert("mains", "power", False, f"Mains is back. Now {power['summary']}.", "Mains back")
-            out.append(f"Mains is back and steady. Now {power['summary']}.\n\nResume what you paused for this outage on "
-                       "this conversation (restore_load, or the other level of a power cap), and nothing you did not "
-                       "pause. The outage fallback puts back its own steps. Then check that the critical services are "
-                       "up, and say in a few lines what the outage did and what is still paused.")
-        return out
+        _changed("power", "mains", "on", db)
+        if was == "on":
+            return False
+        _alert(db, "mains", "power", False, f"Mains is back. Now {power['summary']}.", "Mains back")
+        run(f"Mains is back and steady. Now {power['summary']}.\n\nResume what you paused for this outage on "
+            "this conversation (restore_load, or the other level of a power cap), and nothing you did not "
+            "pause. The outage fallback puts back its own steps. Then check that the critical services are "
+            "up, and say in a few lines what the outage did and what is still paused.")
+        return True
     level = max(sum(soc < s.below_soc for s in policy.fallback), int(was.removeprefix("off:")) if was != "on" else 0)
     if was == f"off:{level}":
-        return out
-    _changed("power", "mains", f"off:{level}")
+        return False
+    _changed("power", "mains", f"off:{level}", db)
     if was == "on":
-        text, title = f"Mains is off. Now {power['summary']}.", "Mains off"
-        _alert("mains", "power", True, text, title)
+        text = f"Mains is off. Now {power['summary']}."
+        _alert(db, "mains", "power", True, text, "Mains off", incident=False)  # its run is the one below, with the steps
     else:
-        text, title = f"The battery is down to {soc:.0%}. Now {power['summary']}.", "Battery low"
-        _post(text, title)
-    out.append(f"{text}\n\nThe policy's steps for this outage:\n{_plan(policy, soc)}\n\n"
-               "Check get_power_state. Take each step that is due and not already taken, if you have its tool; the "
-               "policy decides whether it runs or waits for approval. If you do not have the tool, recommend the step. "
-               "Take no step that is not due, and never pause a critical or unlabelled service. Then check that the "
-               "draw fell, and say what was done, what waits for approval, and how long the battery should last.")
-    return out
+        text = f"The battery is down to {soc:.0%}. Now {power['summary']}."
+        _post(text, "Battery low", db, MAINS)
+    run(f"{text}\n\nThe policy's steps for this outage:\n{_plan(policy, soc)}\n\n"
+        "Check get_power_state. Take each step that is due and not already taken, if you have its tool; the "
+        "policy decides whether it runs or waits for approval. If you do not have the tool, recommend the step. "
+        "Take no step that is not due, and never pause a critical or unlabelled service. Then check that the "
+        "draw fell, and say what was done, what waits for approval, and how long the battery should last.")
+    return False
 
 
 def _endpoints() -> dict[str, str]:
@@ -207,6 +282,13 @@ def in_scope(name: str, watched: set[str]) -> bool:
     return (not name_filter) or (name_filter in name.lower()) or (name in watched) or (bare in watched)
 
 
+def _container(name: str, c: dict, was: str) -> tuple[bool, str, str] | None:
+    state = c.get("State", "unknown")
+    if was == "running":
+        return True, f"Container `{name}` is now {state} ({c.get('Status', '')})", "Container down"
+    return (False, f"Container `{name}` is back running (was {was})", "Container up") if state == "running" else None
+
+
 async def _poll_containers() -> list[tuple[str, str]]:
     """Track containers each cycle and alert when one stops running."""
     if not settings.docker_monitor:
@@ -225,12 +307,7 @@ async def _poll_containers() -> list[tuple[str, str]]:
         if not in_scope(name, watched):
             continue
         seen.add(name)
-        state = c.get("State", "unknown")
-        prev = _changed("container", name, state)
-        if prev == "running":
-            downs += _alert(name, "container", True, f"Container `{name}` is now {state} ({c.get('Status', '')})", "Container down")
-        elif prev and state == "running":
-            downs += _alert(name, "container", False, f"Container `{name}` is back running (was {prev})", "Container up")
+        downs += _transition("container", name, c.get("State", "unknown"), functools.partial(_container, name, c))
     _prune("container", seen)
     return downs
 
@@ -251,12 +328,9 @@ async def _poll_nodes() -> list[tuple[str, str]]:
     downs: list[tuple[str, str]] = []
     for row in rows:
         name, down = row["name"], row["down"]
-        if not _changed("node", name, "down" if down else "up"):
-            continue
-        if down:
-            downs += _alert(name, "node", True, f"Node `{name}` is down: its metrics stopped and its containers can't be checked", "Node down")
-        else:
-            _alert(name, "node", False, f"Node `{name}` is back up", "Node up")
+        told = ((True, f"Node `{name}` is down: its metrics stopped and its containers can't be checked", "Node down") if down
+                else (False, f"Node `{name}` is back up", "Node up"))
+        downs += _transition("node", name, "down" if down else "up", lambda _, told=told: told)
     return downs
 
 
@@ -276,12 +350,9 @@ async def _poll_endpoints() -> list[tuple[str, str]]:
     downs: list[tuple[str, str]] = []
     for name, url in endpoints.items():
         up = await probe(url)
-        if not _changed("endpoint", name, "up" if up else "down"):
-            continue
-        if up:
-            _alert(name, "endpoint", False, f"Endpoint `{name}` is reachable again (<{url}>)", "Endpoint up")
-        else:
-            downs += _alert(name, "endpoint", True, f"Endpoint `{name}` is unreachable (<{url}>)", "Endpoint down")
+        told = ((False, f"Endpoint `{name}` is reachable again (<{url}>)", "Endpoint up") if up
+                else (True, f"Endpoint `{name}` is unreachable (<{url}>)", "Endpoint down"))
+        downs += _transition("endpoint", name, "up" if up else "down", lambda _, told=told: told)
     _prune("endpoint", set(endpoints))
     return downs
 
@@ -309,12 +380,9 @@ async def _poll_alert_rules() -> list[tuple[str, str]]:
         firing = await _rule_firing(promql)
         if firing is None:
             continue
-        if not _changed("rule", name, "down" if firing else "up"):
-            continue
-        if firing:
-            downs += _alert(name, "rule", True, f"PromQL rule `{name}` is firing:\n```\n{promql}\n```", "Alert rule firing")
-        else:
-            _alert(name, "rule", False, f"PromQL rule `{name}` has resolved", "Alert rule resolved")
+        told = ((True, f"PromQL rule `{name}` is firing:\n```\n{promql}\n```", "Alert rule firing") if firing
+                else (False, f"PromQL rule `{name}` has resolved", "Alert rule resolved"))
+        downs += _transition("rule", name, "down" if firing else "up", lambda _, told=told: told)
     _prune("rule", set(rules))
     return downs
 
@@ -338,11 +406,7 @@ async def _poll_log_rules() -> list[tuple[str, str]]:
             continue
         firing = bool(result)
         # Stored, so a restart (every deploy) mid-event neither repeats the alert nor drops one.
-        if not _changed("log_rule", name, "down" if firing else "up"):
-            continue
-        if firing:
-            text = f"Security rule `{name}` is firing on {security.rule_sources(result)}:\n```\n{logql}\n```"
-            downs += _alert(name, "rule", True, text, "Security rule firing")
-        else:
-            _alert(name, "rule", False, f"Security rule `{name}` has resolved", "Security rule resolved")
+        told = ((True, f"Security rule `{name}` is firing on {security.rule_sources(result)}:\n```\n{logql}\n```", "Security rule firing")
+                if firing else (False, f"Security rule `{name}` has resolved", "Security rule resolved"))
+        downs += _transition("log_rule", name, "down" if firing else "up", lambda _, told=told: told, event="rule")
     return downs

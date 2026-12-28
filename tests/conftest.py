@@ -120,7 +120,7 @@ def tmp_database(tmp_path, monkeypatch):
     """Point the repository, the audit log, the policy, the checkpointer, the memory
     files and the runtime's tables at temp files, and keep the tick from starting with the API."""
     import agent.watchlist.repository as repo
-    from agent import incidents, memory, outbox, policy, runtime, traces, verify
+    from agent import inbox, incidents, memory, outbox, policy, runtime, traces, verify
     from agent import agent as agent_mod
     from agent.bot import monitor
     from agent.tools import memory as memory_files
@@ -133,13 +133,15 @@ def tmp_database(tmp_path, monkeypatch):
     monkeypatch.setattr(policy, "POLICY_PATH", tmp_path / "policy.toml")
     monkeypatch.setattr(memory, "MEMORY_DB_PATH", tmp_path / "memory.db")
     monkeypatch.setattr(memory, "_CHECKPOINTER", InMemorySaver())
+    monkeypatch.setattr(memory, "_thinned_at", None)
     monkeypatch.setattr(agent_mod, "_AGENT", None)
     monkeypatch.setattr(runtime, "DB_PATH", test_path)
     monkeypatch.setattr(memory_files, "MEMORY_DIR", tmp_path / "memory")
-    for module in (outbox, monitor, schedule, traces, verify, incidents):
+    for module in (inbox, outbox, monitor, schedule, traces, verify, incidents):
         monkeypatch.setattr(module, "DB_PATH", test_path)
     # Tests run one tick() or poll() at a time; the loop would poll whatever the environment configures.
     monkeypatch.setattr(runtime, "ticker", _no_tick)
+    monkeypatch.setattr(runtime.supervisor, "ticker", None)  # one a test left behind has ended with its loop
     # Each test has its own event loop: nothing queued or in flight carries over.
     for name, empty in (("runs", set()), ("active", {}), ("queue", [])):
         monkeypatch.setattr(runtime.supervisor, name, empty)
@@ -147,4 +149,4 @@ def tmp_database(tmp_path, monkeypatch):
 
 
 async def _no_tick():
-    pass
+    await asyncio.Event().wait()  # there, as the real one is, or /health says that nothing is watched

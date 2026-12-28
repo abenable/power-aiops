@@ -34,7 +34,8 @@ def save(run_id: str, target: str, finding: str) -> None:
         row = db.execute(f"SELECT at, message FROM runs WHERE id IN ({traces.TURN}) AND message IS NOT NULL", (run_id,)).fetchone()
         at, message = row or ("", "")
         # Only the alert: the instructions after it are the same in every incident, and would match them all.
-        alert = message.removeprefix("This alert was just posted:\n\n").split("\n\n")[0]
+        alert = re.sub(r"\A(?:This alert was|These \d+ alerts were) just posted:\n\n", "", message).split("\n\n")[0]
+        db.execute("DELETE FROM incidents WHERE run_id = ?", (run_id,))  # a restart as the run ended closes it again
         db.execute("INSERT INTO incidents (target, alert, finding, run_id, at) VALUES (?, ?, ?, ?, ?)",
                    (target, alert, finding, run_id, at))
 

@@ -147,7 +147,7 @@ def main() -> None:
                         if row["channel_id"] == ALERTS and (event := event_of(row["title"], row["body"])):
                             file(event, summary=row["body"])
                         elif row["channel_id"] == INCIDENTS and row["title"].startswith("Incident"):
-                            thread = "incident:" + row["title"].partition(" \u2014 ")[2]
+                            thread = row["thread_id"]
                             while answer_approvals(thread):  # approving one step can bring the next
                                 pass
                             file_incident(thread, words)

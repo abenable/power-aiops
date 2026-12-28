@@ -125,7 +125,8 @@ def test_a_flapping_rule_opens_one_investigation_in_ten_minutes(monkeypatch):
     async def run():
         for step in range(130):  # 650 s of 5 s checks, the rule flipping each time
             firing[0] = step % 2 == 0
-            runtime.open_incidents(await monitor._poll_alert_rules(), now + timedelta(seconds=5 * step))
+            await monitor._poll_alert_rules()
+            runtime.drain(now + timedelta(seconds=5 * step))
 
     asyncio.run(run())
     assert opened == ["incident:brownout", "incident:brownout"]  # at once, and again once 600 s had passed

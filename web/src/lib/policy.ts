@@ -32,8 +32,9 @@ export type Policy = {
 // agent changing one of its memory files (action write_memory, target memory/<file>). `ended` is a run the halt
 // or the hourly model-call cap ended before its next model call (action halt or spend).
 // `agreed` and `split` are the three diagnoses before an action the agent chose itself. `verified` and `no_effect`
-// are the check after an action, and `undone` and `undo_failed` what became of one that did not help.
-export type AuditEvent = 'asked' | 'approved' | 'rejected' | 'refused' | 'started' | 'done' | 'failed' | 'mode' | 'halt' | 'unhalt' | 'memory' | 'ended' | 'agreed' | 'split' | 'verified' | 'no_effect' | 'undone' | 'undo_failed'
+// are the check after an action, and `undone` and `undo_failed` what became of one that did not help. `expired` is a
+// request nobody approved in time, and `superseded` one that a newer message on its conversation replaced.
+export type AuditEvent = 'asked' | 'approved' | 'rejected' | 'refused' | 'started' | 'done' | 'failed' | 'mode' | 'halt' | 'unhalt' | 'memory' | 'ended' | 'agreed' | 'split' | 'verified' | 'no_effect' | 'undone' | 'undo_failed' | 'expired' | 'superseded'
 export const CONTROL_EVENTS = new Set<AuditEvent>(['mode', 'halt', 'unhalt'])
 
 export type AuditEntry = {
@@ -53,3 +54,26 @@ export type Halt = { halted: boolean; at?: string; by?: string }
 
 // One recorded up/down transition (GET /events).
 export type AgentEvent = { target: string; kind: string; state: string; at: string }
+
+// GET /schedules: what the agent will do next. `schedules` fire at `next_at`; `waiting` are events in its inbox that
+// a run has not finished with (an alert, a due follow-up), `next_at` being when a failed one is tried again.
+export type Schedule = {
+  id: number
+  kind: 'goal' | 'agent' | 'digest' | 'dream' | 'status'
+  thread_id: string
+  message: string
+  every_minutes: number | null
+  next_at: string
+}
+export type InboxEvent = {
+  id: number
+  at: string
+  kind: string
+  thread_id: string
+  target: string
+  message: string
+  status: 'waiting' | 'running'
+  attempts: number
+  next_at: string | null
+  detail: string
+}

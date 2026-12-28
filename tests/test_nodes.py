@@ -151,7 +151,7 @@ def test_monitor_alerts_once_when_a_node_goes_down(monkeypatch):
         monitor, "settings", Settings(_env_file=None, nodes="pi1=h", discord_alert_channel_id=1, discord_status_channel_id=2)
     )
     events = []
-    monkeypatch.setattr(monitor, "record_event", lambda *a: events.append(a))
+    monkeypatch.setattr(monitor, "record_event", lambda *a: events.append(a[:3]))
 
     downs = []
     for down in (False, True, True, False):

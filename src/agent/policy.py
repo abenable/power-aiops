@@ -25,9 +25,9 @@ from langchain.agents.middleware import HumanInTheLoopMiddleware, before_model
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.config import get_config
 
-from agent import traces
+from agent import inbox, traces
 from agent.config.settings import AGENT_ID, DB_PATH, POLICY_PATH, SERVICE, settings
-from agent.diagnose import diagnose
+from agent.diagnose import diagnose, fits
 from agent.memory import short_thread_id
 from agent.scrub import scrub
 from agent.tools.actions import ACTIONS, APPROVAL_ONLY, CALL
@@ -313,14 +313,26 @@ def _actor() -> str:
     return str(get_config().get("configurable", {}).get("actor", ""))
 
 
-# A shared Discord channel is not one operator: its runs get no tool that acts and no network tool.
-_SHARED = frozenset(ACTIONS) | {t.name for t in NETWORK_TOOLS}
+# A shared Discord channel is not one operator: its runs get no tool that acts and no network tool. Nor may they
+# write the agent's notes, which runs that can act read later.
+_SHARED = frozenset(ACTIONS) | {t.name for t in NETWORK_TOOLS} | {"write_memory"}
+# The conversations of the reports and of the memory clean-up only read and write text. No run on one, a follow-up it
+# set included, gets a tool that acts, nor the one that hands work to a run elsewhere.
+_PASSIVE_THREADS = re.compile(r"digest:.*|dream", re.DOTALL)
+_PASSIVE = frozenset(ACTIONS) | {"delegate"}
 
 
-def off_surface(name: str) -> bool:
-    """Whether the run's surface leaves this tool out. The agent's tool filter hides it from the model, and
-    the gate below refuses a call to it anyway, since the graph would otherwise run any tool it holds."""
-    return name in _SHARED and get_config().get("configurable", {}).get("surface") == "discord-channel"
+def withheld(name: str) -> str:
+    """Why this run may not have this tool, or "". The agent's tool filter hides it from the model, and the gate
+    below refuses a call to it anyway, since the graph would otherwise run any tool it holds."""
+    if name not in _SHARED | _PASSIVE:
+        return ""
+    run = get_config().get("configurable", {})
+    if run.get("surface") == "discord-channel" and name in _SHARED:
+        return f"`{name}` is not available in a shared Discord channel; ask in a DM or the web chat"
+    if name in _PASSIVE and _PASSIVE_THREADS.fullmatch(str(run.get("thread_id", ""))):
+        return f"`{name}` is not available on `{run['thread_id']}`, which only reads and reports"
+    return ""
 
 
 # Events whose detail a person wrote (a decision's message, a mode change); kept as written.
@@ -378,6 +390,64 @@ def _diagnosed(call: dict) -> tuple[bool, str] | None:
         row = conn.execute("SELECT event, detail FROM audit WHERE call_id = ? AND event IN ('agreed', 'split') "
                            "ORDER BY rowid DESC", (call["id"],)).fetchone()
     return (row[0] == "agreed", row[1]) if row else None
+
+
+# What ends an approval's wait: a decision, a refusal, the action itself, or that nobody can decide on it any more.
+_CLOSED = ("approved", "rejected", "refused", "started", "expired", "superseded")
+
+
+def held(thread: str | None = None) -> list[dict]:
+    """The calls waiting for a person's decision, oldest first; one thread's when given."""
+    with _audit_db() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM audit a WHERE event = 'asked' AND (? IS NULL OR thread_id = ?) AND NOT EXISTS (SELECT 1 FROM "
+            f"audit b WHERE b.thread_id = a.thread_id AND b.call_id = a.call_id AND b.event IN ({', '.join('?' * len(_CLOSED))})) "
+            "ORDER BY rowid", (thread, thread, *_CLOSED)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def given_up(thread: str, call_ids: list[str]) -> bool:
+    """Whether nobody can decide on these calls any more: the request expired, or a newer message replaced it."""
+    marks = ", ".join("?" * len(call_ids))
+    with _audit_db() as conn:
+        return conn.execute(f"SELECT 1 FROM audit WHERE thread_id = ? AND event IN ('expired', 'superseded') AND call_id IN ({marks})",
+                            (thread, *call_ids)).fetchone() is not None
+
+
+def last_transitions(thread: str, now: datetime, target: str = "") -> list[dict]:
+    """The last up or down of each target the incident on ``thread`` is about; only ``target``'s when it is one of
+    them. Empty on any other thread."""
+    if not thread.startswith("incident:"):
+        return []
+    about = inbox.targets(thread)
+    if target in about:
+        about = [target]
+    last = {e["target"]: e for e in events_since(now - timedelta(days=30))
+            if (e["target"] in about if about else short_thread_id(f"incident:{e['target']}") == thread)}
+    return list(last.values())
+
+
+def lapsed(thread: str, call: dict, now: datetime | None = None) -> str | None:
+    """Why a held call must not run any more though a person approves it, or None while it may: the time for it is
+    over, counted from the request and again from the approval, or the incident it was for is. Putting back what was
+    paused never lapses: what it is for is still there."""
+    if call["name"] in UNCOUNTED:
+        return None
+    now = now or datetime.now(UTC)
+    with _audit_db() as conn:
+        at = dict(conn.execute("SELECT event, at FROM audit WHERE thread_id = ? AND call_id = ? AND event IN ('asked', 'approved')",
+                               (thread, call["id"])).fetchall())
+    if "asked" not in at:
+        return None
+    minutes, since = settings.approval_expires_minutes, datetime.fromisoformat(at.get("approved", at["asked"]))
+    if minutes and now - since > timedelta(minutes=minutes):
+        return f"it was {'approved' if 'approved' in at else 'asked for'} more than {minutes} minutes ago (APPROVAL_EXPIRES_MINUTES)"
+    after = last_transitions(thread, now, _target(call))
+    asked = datetime.fromisoformat(at["asked"]).strftime("%Y-%m-%d %H:%M:%S")
+    if after and all(e["state"] == "up" for e in after) and any(e["at"] > asked for e in after):
+        return f"`{after[-1]['target']}` is up again since {max(e['at'] for e in after)[11:16]} UTC, after it was asked for"
+    return None
 
 
 def _alone(call: dict) -> bool:
@@ -471,7 +541,7 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
     def __init__(self, tools: list):
         def when(request) -> bool:
             call = request.tool_call
-            if call["name"] not in ACTIONS or off_surface(call["name"]):  # the gate refuses those without asking
+            if call["name"] not in ACTIONS or withheld(call["name"]):  # the gate refuses those without asking
                 return False
             # A call once held stays held, so the operator's decision is always taken when the
             # run resumes, even if the policy changed meanwhile; the gate re-checks it anyway.
@@ -486,12 +556,15 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
         """Diagnose three times before an action the agent chose itself, then ask or go on as the policy says.
         Logged per call, so a run that resumes after an approval keeps what was found and asks nothing twice."""
         last = next((m for m in reversed(state["messages"]) if isinstance(m, AIMessage)), None)
-        calls = [c for c in (last.tool_calls if last else []) if _alone(c) and not off_surface(c["name"])
+        calls = [c for c in (last.tool_calls if last else []) if _alone(c) and not withheld(c["name"])
                  and _diagnosed(c) is None and not _logged(_thread(), c, "asked") and verdict(c)[0] != "refuse"]
         if calls:
-            agreed, detail = await diagnose(state["messages"])
+            agreed, detail, blamed = await diagnose(state["messages"])
             for call in calls:
-                record(_thread(), call, "agreed" if agreed else "split", detail=detail, actor=_actor())
+                # Agreeing on a cause is no reason to act on something else.
+                ok = agreed and fits(_target(call), blamed)
+                why = detail if ok or not agreed else f"{detail}; but this acts on `{_target(call)}`"
+                record(_thread(), call, "agreed" if ok else "split", detail=why, actor=_actor())
         return self.after_model(state, runtime)
 
     def _create_action_and_config(self, tool_call, config, state, runtime):
@@ -531,8 +604,7 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
     async def _gate(self, request, handler, step: dict):
         """Run, or refuse, one tool call. Puts the rule that decided it and a refusal in ``step``."""
         call = request.tool_call
-        if off_surface(call["name"]):
-            reason = f"`{call['name']}` is not available in a shared Discord channel; ask in a DM or the web chat"
+        if reason := withheld(call["name"]):
             if call["name"] in ACTIONS:
                 record(_thread(), call, "refused", "", reason, actor=_actor())
             step.update(rule=reason, status="refused")
@@ -554,6 +626,8 @@ class PolicyMiddleware(HumanInTheLoopMiddleware):
             decision, reason = "ask", "it was not diagnosed three times"
         if decision == "ask" and not approved:
             decision, reason = "refuse", reason + ", and the operator has not approved it"
+        if decision != "refuse" and approved and (over := lapsed(thread, call)):  # a restart or a halt held the run back
+            decision, reason = "refuse", f"its approval no longer holds, because {over}"
         step["rule"] = reason
         if decision == "refuse":
             record(thread, call, "refused", mode, reason, actor=actor)
@@ -634,26 +708,40 @@ def _ended(conn, rule: str, reason: str) -> str:
     return reason
 
 
+def _blocked(conn) -> tuple[str, str] | None:
+    """The rule that forbids a model call now (``halt`` or ``spend``) and what to say, or None."""
+    limit = settings.max_model_calls_per_hour  # read at every call, so a new value needs no rebuild
+    now = datetime.now(UTC)
+    if conn.execute("SELECT 1 FROM halt").fetchone():
+        return "halt", HALTED
+    # A row dated after now is from before the clock stepped back (no RTC on the Pis); it would block the cap.
+    (count,) = conn.execute(
+        "SELECT COUNT(*) FROM run_steps WHERE kind = 'model' AND status != 'refused' AND at > ? AND at <= ?",
+        ((now - timedelta(hours=1)).isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
+    ).fetchone()
+    if count < limit:
+        return None
+    return "spend", (
+        f"Stopped: the agent has made {count} model calls in the last hour, its limit "
+        f"(MAX_MODEL_CALLS_PER_HOUR = {limit}), so this run ended before its next one. "
+        "It can answer again once the oldest of those calls is an hour old."
+    )
+
+
+def model_blocked() -> str | None:
+    """Which of the agent's own brakes keeps it from the model now: ``halt``, ``spend`` or None. Logs nothing."""
+    with _audit_db() as conn:
+        found = _blocked(conn)
+    return found and found[0]
+
+
 def _brake() -> str | None:
     """Why the next model call may not happen, or None once it is logged in ``run_steps``, where the cap counts it.
     A refused call is logged too, with the rule (``halt`` or ``spend``), and is not counted."""
-    limit = settings.max_model_calls_per_hour  # read at every call, so a new value needs no rebuild
-    now = datetime.now(UTC)
     with _audit_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if conn.execute("SELECT 1 FROM halt").fetchone():
-            return _ended(conn, "halt", HALTED)
-        # A row dated after now is from before the clock stepped back (no RTC on the Pis); it would block the cap.
-        (count,) = conn.execute(
-            "SELECT COUNT(*) FROM run_steps WHERE kind = 'model' AND status != 'refused' AND at > ? AND at <= ?",
-            ((now - timedelta(hours=1)).isoformat(timespec="seconds"), now.isoformat(timespec="seconds")),
-        ).fetchone()
-        if count >= limit:
-            return _ended(conn, "spend", (
-                f"Stopped: the agent has made {count} model calls in the last hour, its limit "
-                f"(MAX_MODEL_CALLS_PER_HOUR = {limit}), so this run ended before its next one. "
-                "It can answer again once the oldest of those calls is an hour old."
-            ))
+        if found := _blocked(conn):
+            return _ended(conn, *found)
         traces.step("model", settings.model_id, "started", conn=conn)  # ``traces.trace`` fills in how it went
     return None
 
@@ -665,4 +753,5 @@ def brake(state, runtime) -> dict | None:
     if reason is None:
         return None
     logger.warning("ended the run on thread %s: %s", _thread(), reason)
-    return {"jump_to": "end", "messages": [AIMessage(content=reason)]}
+    # Marked, so the runtime does not take it for an answer (``runtime._cut_short``).
+    return {"jump_to": "end", "messages": [AIMessage(content=reason, response_metadata={"braked": True})]}

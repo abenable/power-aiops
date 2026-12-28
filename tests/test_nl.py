@@ -38,6 +38,7 @@ class _FakeMessage:
         self.author = _FakeUser()
         self.mentions = mentions or []
         self.channel = _FakeChannel()
+        self.reference = None  # not a reply
         self.replies = []
         self.reactions = []
 
@@ -69,7 +70,7 @@ def test_a_dm_is_queued_through_the_api_and_marked_seen(monkeypatch):
 
     asyncio.run(nl.handle_message(_FakeBot(), message))
 
-    assert seen == [("why is loki down?", "999", {"actor": "user:discord:42", "surface": "discord-dm"})]
+    assert seen == [("why is loki down?", "999", {"reply_to": [999], "actor": "user:discord:42", "surface": "discord-dm"})]
     assert message.replies == [] and message.reactions == ["\N{EYES}"]  # the answer comes on the outbox
 
 
@@ -81,7 +82,7 @@ def test_mention_strips_the_mention_text(monkeypatch):
     asyncio.run(nl.handle_message(bot, message))
 
     # A shared channel: the run gets no action and no network tool.
-    assert seen == [("check prometheus", "999", {"actor": "user:discord:42", "surface": "discord-channel"})]
+    assert seen == [("check prometheus", "999", {"reply_to": [999], "actor": "user:discord:42", "surface": "discord-channel"})]
 
 
 def test_empty_question_prompts_instead_of_calling_investigate(monkeypatch):

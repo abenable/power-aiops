@@ -21,7 +21,7 @@ Blank is treated as unset for string settings, so a placeholder like
 
 Under Compose the bot reads no `.env`. It gets `DISCORD_BOT_TOKEN`,
 `DISCORD_GUILD_ID`, `DISCORD_LOG_CHANNEL_ID`, `DISCORD_REPORTS_CHANNEL_ID`,
-`API_KEY` and `API_PORT` from `docker-compose.yml`, which takes them from
+`API_KEY` (the value of `BOT_API_KEY` when that is set) and `API_PORT` from `docker-compose.yml`, which takes them from
 `.env`. The alert, status and incident channels are used by `api`, which puts
 each post on the outbox for the bot.
 
@@ -46,9 +46,10 @@ through the environment; see [architecture.md](architecture.md#the-model).
 |---|---|---|
 | `MAX_TOOL_STEPS` | `20` | Tool calls allowed per run. The call that would exceed it is not executed and the run ends. Counts **tool calls**, not model turns. |
 | `MAX_CONCURRENT_RUNS` | `2` | Runs of the agent in flight at once, across conversations. Further runs queue; when a slot frees, a person's question starts before scheduled, incident and delegated work. Each conversation has one run at a time whatever this says. Raise it if the model server can take more parallel requests. |
-| `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached, logged in the audit as event `ended`, action `spend`. `0` allows none. Calls by the summarizer are not counted; a retry counts once it has happened. |
-| `MAX_RUNS_PER_THREAD_PER_HOUR` | `20` | Runs started with a new message on one conversation (a Discord channel or DM, a web chat, an incident thread) in the last hour, counted from the `runs` table. Past it the supervisor refuses the next one with `Busy`, so one busy channel cannot use up `MAX_MODEL_CALLS_PER_HOUR`, which the heartbeat, incidents and digests share. People's messages, scheduled follow-ups and a delegated run's answer all count, and a refused follow-up or answer is dropped (logged). An approval decision does not, and neither does a run resumed at startup. Read at every submit. `0` refuses every new message. |
+| `MAX_MODEL_CALLS_PER_HOUR` | `120` | Model calls allowed across all runs in the last hour, counted from the `model` rows in `run_steps`. A hook checks the count before each call and ends the run with an explanation once it is reached, logged in the audit as event `ended`, action `spend`. `0` allows none. A call by the summarizer and a retry count once they have happened. |
+| `MAX_RUNS_PER_THREAD_PER_HOUR` | `20` | Runs started with a new message on one conversation (a Discord channel or DM, a web chat, an incident thread) in the last hour, counted from the `runs` table. Past it the supervisor refuses the next one with `Busy`, so one busy channel cannot use up `MAX_MODEL_CALLS_PER_HOUR`, which the heartbeat, incidents and digests share. People's messages, scheduled follow-ups and a delegated run's answer all count; a refused follow-up or answer waits in the inbox and is tried again. An approval decision does not, and neither does a run resumed at startup. Read at every submit. `0` refuses every new message. |
 | `MAX_FOLLOW_UPS_PER_THREAD` | `5` | Follow-ups one conversation may have waiting at once: the rows `schedule_run` made on its thread, repeating ones included. Past it, `schedule_run` refuses a new one and lists the thread's rows to move or delete. `0` allows none, and no goals (`set_goal`). |
+| `APPROVAL_EXPIRES_MINUTES` | `60` | Minutes an action held for a person may still be approved, and that an approval holds if a restart delays the run. After that the request is closed as `expired` and the agent has to ask again. A request on an incident also closes when the incident is over. Undoing a pause (`restore_load`, `unpause_container`) never expires. `0`: no time limit. |
 | `MAX_CONTEXT_TOKENS` | `12000` | Threshold at which `SummarizationMiddleware` compresses older turns into a summary. |
 | `AGENT_ENV` | `production` | Stored on every run as `agent_env`, so runs from a lab or a test database can be told apart from the real ones. Any string. |
 | `LOKI_MAX_LIMIT` | `500` | Hard cap on log lines any Loki query may return. |
@@ -147,7 +148,9 @@ cut. See [monitoring.md](monitoring.md#power). Leave the `mains_off`, `battery_l
 above out, or each event alerts twice.
 
 The outage fallback runs the `[[power.fallback]]` steps in `policy.toml` while mains is off and the
-model can't be reached. It does only what the policy lets run without a person: listing a step
+agent cannot act: two checks in a row found the model unreachable, refusing the agent's key or failing
+its last three calls, the agent halted, or its model calls for the hour used up. The audit row says which.
+It does only what the policy lets run without a person: listing a step
 doesn't override observe, recommend or a protecting rule, and no step touches `ctl`. It runs in
 the API process. Its state (the steps fired and the undos owed) is a checkpoint on the thread
 `fallback` in `data/memory.db`. A check that has nothing to do (mains up with nothing owed, or an
@@ -180,7 +183,8 @@ daily one, both at the same hour.
 |---|---|---|
 | `API_HOST` | `127.0.0.1` | Interface `power-aiops api` binds. Without `API_KEY` it refuses to start on anything but loopback. |
 | `API_PORT` | `8000` | Port `power-aiops api` binds, and the port the bot calls on `127.0.0.1`. Compose passes it to the bot. |
-| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. Compose passes it to the bot, which sends it on every call. |
+| `API_KEY` | unset | When set, every route except `/health` requires a matching `X-API-Key`. Unset leaves the API open. Compose passes it to the bot, which sends it on every call, unless `BOT_API_KEY` is set. |
+| `BOT_API_KEY` | unset | A second key for the Discord bot, used only with `API_KEY` set. It opens the routes the bot uses and nothing else, only for people on Discord, and can lower the mode to observe but not raise it. Compose passes it to the bot in place of `API_KEY`. See [api.md](api.md#the-bots-key). |
 
 ## The web app
 
@@ -202,6 +206,7 @@ into the container as `/app/data`).
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | `sqlite:///data/agent.db` | The watch list and event log. Relative paths resolve against the repo root. The checkpoints (`memory.db`) and the memory files (`memory/`) sit in the same folder. |
+| `CHECKPOINT_KEEP_DAYS` | `7` | Days every step of a conversation is kept in `memory.db`. Once a day older steps are dropped, except those a transcript needs; no message is lost. `0` keeps every step. |
 
 Conversation checkpoints live in `memory.db` beside it, derived rather than
 configured separately, and opened only by `agent/memory.py`.

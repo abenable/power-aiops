@@ -1,9 +1,11 @@
 """The run supervisor and the tick: the one place in the API process where a run of the agent starts.
 
 Every run goes through ``supervisor.submit``: ``investigate()``, the streamed web chat, the
-resume of a run that a crash or a restart cut off, delegated runs, and the runs the tick starts
-(schedules and incidents). Discord and the web are clients of this process (they call the API), so
-no other process builds the agent. What the tick has for Discord goes on the outbox, which the bot posts.
+resume of a run that a crash or a restart cut off, delegated runs, and the runs nobody is waiting on
+(schedules, incidents, the answers of delegated runs). Those are events: they are stored in the inbox
+(``agent.inbox``) first, and ``drain`` starts a run on what waits there. Discord and the web are clients
+of this process (they call the API), so no other process builds the agent, and a lock on the data keeps a
+second API process out. What the tick has for Discord goes on the outbox, which the bot posts.
 
 Runs queue: one at a time on each thread, at most ``MAX_CONCURRENT_RUNS`` at once, a person's
 (``interactive``) ahead of the tick's and delegated ones (``background``). What a run streams is kept
@@ -13,25 +15,29 @@ in ``run_events``, so a client that left can come back and read what it missed.
 import asyncio
 import json
 import logging
-import re
 import sqlite3
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from agent import incidents, outbox, traces, verify
-from agent.agent import get_agent
+from agent import inbox, incidents, memory, outbox, policy, traces, verify
+from agent.agent import ModelDown, get_agent
 from agent.bot import digest, fallback, monitor
 from agent.config.settings import DB_PATH, SERVICE, settings
-from agent.memory import checkpointer, close_memory, short_thread_id, thread_config
-from agent.policy import HALTED, audit_log, halted, load_policy, set_halt
+from agent.memory import checkpointer, close_memory, thread_config
+from agent.policy import HALTED, MAINS, audit_log, halted, load_policy, set_halt
 from agent.scrub import scrub
 from agent.tools import schedule
 from agent.tools.schedule import QUIET_KINDS
 from agent.watchlist.repository import events_since
+
+fcntl = None
+with suppress(ImportError):  # not on Windows, where the lock is left out
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +48,17 @@ _RETENTION = "-1 days"  # stream events are for rejoining a run; the transcript 
 STOPPED = "This run was stopped before it finished: a person stopped it, or sent a newer message on the conversation."
 CUT_OFF = (
     "(this call was cut off: the run stopped before its result came back, so it may or may not have run. "
-    "The person has sent a new message.)"
+    "A newer message has come in since.)"
 )
+NOT_RUN = (
+    "(this call did not run: the run was waiting for a person's approval, which had not come when a newer message "
+    "did. Ask for it again if it is still needed.)"
+)
+JOINED_MAX = 8000  # characters of a person's waiting messages that one run takes together
+TOGETHER = 3  # this many targets down at once are one incident until shown otherwise: one run on all of them
+LATE = timedelta(minutes=5)  # an event that waited longer says so to the run it gets
+HOLD = timedelta(minutes=10)  # before a thread that has had its hourly share is tried again
+LOCK_WAIT = 15.0  # seconds for the process before this one to finish stopping
 
 
 def _db() -> sqlite3.Connection:
@@ -102,6 +117,7 @@ class Run:
     started: str = ""  # when it started, as the audit writes times
     # Why it ended if it is cancelled. Set when it is cancelled, so a halt lifted meanwhile does not change it.
     stopped: str = STOPPED
+    cut_short: str | None = None  # what one of the agent's brakes said, when it ended the run before its answer
 
     @property
     def id(self) -> str:
@@ -169,15 +185,28 @@ def _asked_this_hour(thread_id: str) -> int:
     return count
 
 
-def _answer_cut_off(state, payload):
-    """A new message on a thread whose last run stopped mid-call (an interrupt, a stop, a halt) first answers
-    those calls, so the model never sees a tool call with no result. A call that ran is not undone."""
-    if not (isinstance(payload, dict) and payload.get("messages")):
-        return payload
+def _answer_cut_off(state, run: Run):
+    """A new message on a thread whose last run stopped mid-call (an interrupt, a stop, a halt, an approval nobody
+    gave) first answers those calls, so the model never sees a tool call with no result. A call that ran is not
+    undone; one that waited for approval never ran, and the audit log says that nobody can decide on it any more."""
+    if not (isinstance(run.payload, dict) and run.payload.get("messages")):
+        return run.payload
     from agent.workflows.investigate import _unanswered  # here: investigate imports this module
 
-    cut = [ToolMessage(content=CUT_OFF, tool_call_id=c["id"], name=c["name"], status="error") for c in _unanswered(state)]
-    return {**payload, "messages": [*cut, *payload["messages"]]} if cut else payload
+    calls, waited = _unanswered(state), {r["call_id"] for r in policy.held(run.thread_id)}
+    for call in calls:
+        if call["id"] in waited:
+            policy.record(run.thread_id, call, "superseded", detail="a newer message came in before anyone decided on it",
+                          actor=run.config["configurable"].get("actor", ""))
+    said = NOT_RUN if state.interrupts else CUT_OFF  # paused before any of the turn's calls ran, or stopped among them
+    cut = [ToolMessage(content=said, tool_call_id=c["id"], name=c["name"], status="error") for c in calls]
+    return {**run.payload, "messages": [*cut, *run.payload["messages"]]} if cut else run.payload
+
+
+def _cut_short(state) -> str | None:
+    """What the halt or the hourly cap said if it ended the thread's last run (``policy.brake``); None for an answer."""
+    last = (state.values.get("messages") or [None])[-1]
+    return str(last.content) if last is not None and getattr(last, "response_metadata", {}).get("braked") else None
 
 
 class Supervisor:
@@ -188,7 +217,10 @@ class Supervisor:
         self.active: dict[str, Run] = {}  # by thread: one run at a time on each
         self.queue: list[Run] = []  # waiting, oldest first
         self.stopping = False
+        self.resuming = False
         self.ticker: asyncio.Task | None = None
+        self.beat = self.polled = 0.0  # when the tick last came round, and its slower poll last ended (monotonic)
+        self.lock = None  # the open lock file, while this process holds the data
 
     def submit(self, payload, config, *, priority="interactive", interrupt=False, parent=None, limit=True) -> asyncio.Future:
         """Queue one run of the agent on ``config``'s thread and return a future that settles when it ends.
@@ -232,6 +264,22 @@ class Supervisor:
             self.queue.append(run)
         self._dispatch()
         return run.done
+
+    def join(self, question: str, config: dict) -> str | None:
+        """Add a person's message to one of theirs still waiting for its turn on the thread, so that one run answers
+        both. Returns that run's id, or None when nothing of theirs waits there (or it is long already)."""
+        def who(c):
+            return [c["configurable"].get(k) for k in ("thread_id", "kind", "actor", "surface")]
+
+        for run in self.queue:
+            waiting = _message(run.payload)
+            if waiting is None or who(run.config) != who(config) or len(waiting) + len(question) > JOINED_MAX:
+                continue
+            run.payload = {"messages": [HumanMessage(content=f"{waiting}\n\n{question}")]}
+            with _db() as db:
+                db.execute("UPDATE runs SET message = ? WHERE id = ?", (scrub(_message(run.payload)), run.id))
+            return run.id
+        return None
 
     def busy(self, thread_id: str) -> bool:
         """Whether a run is in flight or waiting on ``thread_id``."""
@@ -290,7 +338,7 @@ class Supervisor:
             # Stopped by a person, an interrupt or a halt: nothing to resume. A shutdown keeps it running for the next start.
             status = "running" if self.stopping else "cancelled"
         else:
-            status = "failed" if task.exception() else "done"
+            status = "failed" if task.exception() or run.cut_short else "done"
         self._finish(run, status)
         if not run.done.done():
             if task.cancelled():
@@ -300,9 +348,14 @@ class Supervisor:
             else:
                 run.done.set_result(None)
         self._dispatch()
+        try:  # its thread is free: what waits in the inbox for it can go
+            drain()
+        except Exception:  # noqa: BLE001 - the next tick tries again
+            logger.exception("could not start what is waiting in the inbox")
 
     def _finish(self, run: Run, status: str) -> None:
-        """The run's row and its last events: why it stopped, if it was stopped, then ``done``."""
+        """The run's row, what becomes of the events it was for, and its last stream events: why it stopped, if it was
+        stopped, then ``done``."""
         if status == "cancelled":
             _append(run, "error", {"message": run.stopped})
         _append(run, "done", {"thread_id": run.thread_id, "run_id": run.id, "status": status})
@@ -310,6 +363,15 @@ class Supervisor:
             if status not in ("queued", "running"):  # those stay, for the next start
                 db.execute("UPDATE runs SET status = ? WHERE id = ?", (status, run.id))
             db.execute("DELETE FROM run_events WHERE at < datetime('now', ?)", (_RETENTION,))
+        if status in ("queued", "running"):
+            return
+        why = run.cut_short or (run.stopped if status == "cancelled" else "")
+        if why == HALTED:  # they wait for the halt to be lifted
+            inbox.settle(run.id, "released", "the agent was halted")
+        elif status == "failed" and run.config["configurable"].get("kind") != "digest":  # a digest's facts went out without the model
+            inbox.settle(run.id, "failed", why)
+        else:
+            inbox.settle(run.id, "done", why)
 
     async def _run(self, run: Run):
         from agent.workflows.investigate import Relay  # here: investigate imports this module
@@ -317,7 +379,7 @@ class Supervisor:
         agent = await get_agent()
         state = await agent.aget_state(run.config)
         before = state.config["configurable"].get("checkpoint_id")
-        payload = _answer_cut_off(state, run.payload)
+        payload = _answer_cut_off(state, run)
         relay, events = Relay(state), _Events(run)
         try:
             for attempt in (1, 2):
@@ -327,12 +389,10 @@ class Supervisor:
                             events(*event)
                     break
                 except Exception as exc:
-                    if attempt == 2:
-                        logger.exception("run on %s failed twice", run.thread_id)
+                    if attempt == 2 or isinstance(exc, ModelDown):
+                        logger.exception("run on %s failed", run.thread_id)
                         events("error", {"message": f"Investigation failed: {exc}"})
-                        await _deliver(agent, run.config, exc)
-                        await _close(agent, run, exc)
-                        await self._to_parent(run, agent, exc)
+                        await self._wrap_up(agent, run, exc)
                         raise
                     # Once; the middleware has already retried the model and the reads.
                     logger.warning("run on %s raised (%s); retrying it once", run.thread_id, exc)
@@ -344,9 +404,15 @@ class Supervisor:
                 events(*event)
         finally:
             events.flush()
-        await _deliver(agent, run.config)
-        await _close(agent, run)
-        await self._to_parent(run, agent)
+        run.cut_short = _cut_short(await agent.aget_state(run.config))
+        await self._wrap_up(agent, run)
+
+    async def _wrap_up(self, agent, run: Run, error: Exception | None = None) -> None:
+        """What follows a run that ended: its reply to Discord, its score and record, its answer to the run that
+        delegated it. Each is stored under the run's id, so a restart in the middle does it again and none twice."""
+        await _deliver(agent, run, error)
+        await _close(agent, run, error)
+        await self._to_parent(run, agent, error)
 
     async def _to_parent(self, run: Run, agent, error: Exception | None = None) -> None:
         """A delegated run has ended: its answer goes back to the conversation that delegated it, as a background run there."""
@@ -362,51 +428,56 @@ class Supervisor:
         answer = f"(it failed: {error})" if error else reply(await agent.aget_state(run.config), run.thread_id)
         message = (f"The background run `{run.thread_id}` that you delegated has finished. Its answer:\n\n{answer}\n\n"
                    "Carry on from it, and tell the person what it found.")
-        try:
-            # With the parent's kind, actor and surface: the answer lands where that conversation lives, under its rules.
-            self.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind, actor, surface),
-                        priority="background")
-        except (Halted, Busy) as exc:
-            logger.info("the answer of %s did not go back to %s: %s", run.thread_id, thread_id, exc)
+        # With the parent's kind, actor and surface: the answer lands where that conversation lives, under its rules.
+        inbox.put(thread_id, kind, message, key=f"answer:{run.id}", actor=actor, surface=surface)
 
     async def resume(self) -> list[str]:
-        """Continue every run a crash or a restart cut off, as the actor and on the surface it had, and requeue the
-        questions that were still waiting. Returns their threads.
+        """Continue every run a crash or a restart cut off, as the actor and on the surface it had, and ask again the
+        questions that were still waiting or had only just started. Returns their threads.
 
-        A thread paused for a person's approval stays parked until the web sends the decision.
-        A run its client stopped, or one that ended, is not resumed.
+        A run whose graph had ended is not run again: what it had not done yet (its post, its record) is. A thread
+        paused for a person's approval stays parked until the web sends the decision. A run its client stopped, or
+        one that ended, is not resumed.
         """
         with _db() as db:
             rows = db.execute(
-                "SELECT id, thread_id, kind, priority, actor, surface, parent, message, status FROM runs "
+                "SELECT id, at, thread_id, kind, priority, actor, surface, parent, message, status FROM runs "
                 "WHERE status IN ('queued', 'running') ORDER BY status DESC, at, rowid"
             ).fetchall()
-        agent = await get_agent()
-        resumed, restarted = [], set()
-        # A halt cancelled them (the process went down before their rows changed): they stay cancelled.
-        for run_id, thread_id, kind, priority, actor, surface, parent, message, status in [] if halted() else rows:
+        agent, stay = await get_agent(), halted()
+        resumed, ended = [], {}
+        for run_id, at, thread_id, kind, priority, actor, surface, parent, message, status in rows:
             config = _config(thread_id, kind, actor, surface)  # with its kind, so its reply is still delivered
-            if status == "queued" and message:
+            state = await agent.aget_state(config)
+            began = status == "running" and (state.metadata or {}).get("run_id") == run_id  # it wrote the last checkpoint
+            if began and (state.interrupts or not state.next):
+                config["configurable"] |= {"run_id": run_id, "parent": parent}
+                run = Run(None, config, priority, None, started=f"{at.replace(' ', 'T')}+00:00", cut_short=_cut_short(state))
+                await self._wrap_up(agent, run)
+                self._finish(run, "failed" if run.cut_short else "done")
+                ended[run_id] = None
+                continue
+            if stay:  # a halt cancelled them (the process went down before their rows changed): they stay cancelled
+                continue
+            if message and not began:
                 payload = {"messages": [HumanMessage(content=message)]}
             else:  # in flight, or a queued resume of one; a queued approval decision is sent again by the web
-                if thread_id in resumed:
-                    continue
-                state = await agent.aget_state(config)
-                if not state.next or state.interrupts:
+                if thread_id in resumed or not state.next or state.interrupts:
                     continue
                 payload = None
-            logger.info("%s the run cut off on thread %s", "requeuing" if status == "queued" else "resuming", thread_id)
+            logger.info("%s the run cut off on thread %s", "resuming" if payload is None else "asking again", thread_id)
             try:
                 self.submit(payload, config, priority=priority, parent=parent, limit=False)
             except Halted:  # a halt landed while resuming: the rest stay cancelled, like the runs it cancelled
                 break
-            restarted.add(run_id)
+            ended[run_id] = "restarted"
+            inbox.moved(run_id, config["configurable"].get("run_id", ""))
             if thread_id not in resumed:
                 resumed.append(thread_id)
         with _db() as db:
             db.executemany(
                 "UPDATE runs SET status = ? WHERE id = ?",
-                [("restarted" if r[0] in restarted else "cancelled", r[0]) for r in rows],
+                [(status, r[0]) for r in rows if (status := ended.get(r[0], "cancelled"))],
             )
         return resumed
 
@@ -462,12 +533,38 @@ class Supervisor:
         run = self.active.get(thread_id)
         return self.tail(thread_id, run_id=run.id) if run else None
 
+    async def _take_lock(self) -> None:
+        """Hold the data for this process: a second one would run the agent's runs and its tick twice. Waits a little
+        for one that is stopping. The system frees the lock of a process that died."""
+        path = DB_PATH.with_name("agent.lock")
+        if fcntl is None or (self.lock and self.lock.name == str(path)):
+            return
+        handle, until = path.open("w"), time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= until:
+                    handle.close()
+                    raise RuntimeError(f"another power-aiops API is running on this data ({path}); stop it first") from exc
+            await asyncio.sleep(0.2)
+        self.lock = handle
+
     async def start(self) -> None:
-        """Resume cut-off runs, seed the schedules, and start the tick."""
+        """Take the data, resume cut-off runs, seed the schedules, and start the tick."""
+        await self._take_lock()
+        self.resuming = True  # nothing new starts on a thread before the run cut off there is back
         try:
             await self.resume()
         except Exception:  # noqa: BLE001 - the API must still start; the threads stay as they are
             logger.exception("could not resume cut-off runs")
+        finally:
+            self.resuming = False
+        try:
+            inbox.release({r.id for r in (*self.queue, *self.active.values())})
+        except Exception:  # noqa: BLE001 - what waits already still gets its run
+            logger.exception("could not put back the events of the runs that did not resume")
         try:
             seed(datetime.now(UTC))
         except Exception:  # noqa: BLE001 - the tick still polls; the schedules are seeded at the next start
@@ -476,6 +573,7 @@ class Supervisor:
             await fallback.migrate(DB_PATH.with_name("fallback.json"))
         except Exception:  # noqa: BLE001 - the file stays, and the next start tries again
             logger.exception("could not carry fallback.json over into the fallback's state")
+        self.beat = self.polled = time.monotonic()
         self.ticker = asyncio.create_task(ticker())
 
     async def stop(self) -> None:
@@ -484,6 +582,7 @@ class Supervisor:
         if self.ticker:
             self.ticker.cancel()
             await asyncio.gather(self.ticker, return_exceptions=True)
+            self.ticker = None  # stopped on purpose, so not ``ailing``
         self.stopping = True
         self._drop(list(self.queue), "queued")  # their rows stay queued for the next start
         tasks = list(self.runs)
@@ -492,6 +591,9 @@ class Supervisor:
         await asyncio.gather(*tasks, return_exceptions=True)
         self.stopping = False
         await close_memory()
+        if self.lock:
+            self.lock.close()
+            self.lock = None
 
 
 supervisor = Supervisor()
@@ -550,7 +652,9 @@ def _destination(kind: str, thread_id: str) -> tuple[int | None, str]:
     if thread_id == DREAM:  # its record is the audit log and agent.md, not a post
         return None, ""
     if thread_id.startswith("incident:"):
-        return settings.discord_incident_channel_id, f"Incident \u2014 {thread_id.removeprefix('incident:')}"
+        others = len(inbox.targets(thread_id)) - 1
+        more = f" and {others} more" if others > 0 else ""
+        return settings.discord_incident_channel_id, f"Incident \u2014 {thread_id.removeprefix('incident:')}{more}"
     if thread_id == DAILY and kind not in QUIET_KINDS:  # a follow-up on it is not another report
         return settings.discord_reports_channel_id, f"Daily report \u2014 {now:%Y-%m-%d}"
     if thread_id == WEEKLY and kind not in QUIET_KINDS:
@@ -569,8 +673,19 @@ def _stayed_quiet(state) -> bool:
     return any(isinstance(m, ToolMessage) and m.name == "stay_quiet" and m.status != "error" for m in messages[last_human + 1 :])
 
 
-async def _deliver(agent, config, error: Exception | None = None) -> None:
+def _tried(run: Run) -> str | None:
+    """What a failed run's post says about trying again; None when there is nothing new to post about it."""
+    attempt = inbox.attempt(run.id)
+    if attempt is None or run.config["configurable"].get("kind") == "digest":
+        return ""
+    if attempt >= inbox.MAX_ATTEMPTS:
+        return f"\n\nIt was tried {attempt} times and is not tried again: a person has to look at this one."
+    return "\n\nIt will be tried again." if attempt == 1 else None
+
+
+async def _deliver(agent, run: Run, error: Exception | None = None) -> None:
     """Put the reply of a run the tick started on the outbox. A run a person started answers them directly."""
+    config = run.config
     kind, thread_id = config["configurable"].get("kind"), config["configurable"]["thread_id"]
     if not kind:
         return
@@ -585,16 +700,21 @@ async def _deliver(agent, config, error: Exception | None = None) -> None:
         if not channel:
             return
         body = f"(could not finish this run: {error})" if error else reply(state, thread_id)
+        if error or run.cut_short:
+            if (again := _tried(run)) is None:
+                return
+            body += again
         if kind == "digest":  # the facts go out under the summary, even when the model could not write one
             body += "\n\n" + await (digest.build_weekly() if thread_id == WEEKLY else digest.build_daily())
-        outbox.put(channel, body, title=title)
+        outbox.put(channel, body, title=title, key=f"run:{run.id}", thread_id=thread_id)
     except Exception:  # noqa: BLE001 - the run itself is done; its thread keeps the reply
         logger.exception("could not deliver the reply on thread %s", thread_id)
 
 
 async def _close(agent, run: Run, error: Exception | None = None) -> None:
     """A run ended on its own: copy the operator's rejections in it from the audit onto its row as its outcome,
-    and score its turn (``traces.score``). A run paused for approval is scored with the run that resumes it."""
+    and score its turn (``traces.score``). A run paused for approval is scored with the run that resumes it.
+    An incident's answer is kept as its finding, unless it is not one: an error, a brake, a limit reached."""
     from agent.workflows.investigate import reply  # here: investigate imports this module
 
     try:
@@ -605,15 +725,42 @@ async def _close(agent, run: Run, error: Exception | None = None) -> None:
         if error is None and state.interrupts:
             return
         kind = run.config["configurable"].get("kind")
-        if error:
-            answer = f"Investigation failed: {error}"
+        if failed := error or run.cut_short:
+            answer = f"Investigation failed: {failed}"
         else:  # a run that stayed quiet answered by posting nothing, whatever its last message says
             answer = "(stayed quiet)" if kind in QUIET_KINDS and _stayed_quiet(state) else reply(state, run.thread_id)
-        traces.score(run.id, kind, answer, state.values.get("messages", []))
-        if error is None and kind == "incident":
-            incidents.save(run.id, run.thread_id.removeprefix("incident:"), answer)
+        checks = traces.score(run.id, kind, answer, state.values.get("messages", []))
+        if kind == "incident" and not checks["errored"]:
+            about = ", ".join(inbox.targets(run.thread_id)) or run.thread_id.removeprefix("incident:")
+            incidents.save(run.id, about, answer)
     except Exception:  # noqa: BLE001 - the run itself is done
         logger.exception("could not score the run on thread %s", run.thread_id)
+
+
+async def expire_approvals(now: datetime | None = None) -> None:
+    """Close every request for approval that nobody may grant any more (``policy.lapsed``) and say so where it was
+    asked. The conversation goes on from there at its next message, which answers the calls that did not run."""
+    from agent.workflows.investigate import _unanswered  # here: investigate imports this module
+
+    held = [r for r in policy.held() if not supervisor.busy(r["thread_id"])]
+    agent = await get_agent() if held else None
+    for thread in dict.fromkeys(r["thread_id"] for r in held):
+        calls = [{"id": r["call_id"], "name": r["action"], "args": json.loads(r["args"])} for r in held if r["thread_id"] == thread]
+        state = await agent.aget_state(thread_config(thread))
+        paused_on = {c["id"] for c in _unanswered(state)} if state.interrupts else set()
+        for call in [c for c in calls if c["id"] not in paused_on]:  # the run it belonged to is long gone, with nothing to tell
+            policy.record(thread, call, "superseded", detail="the run that asked for it has ended", actor=SERVICE)
+            calls.remove(call)
+        over = [policy.lapsed(thread, c, now) for c in calls]
+        if not all(over) or supervisor.busy(thread):  # they are decided on together, and perhaps just were
+            continue
+        kind = (paused_as(thread) or (None,))[0]
+        channel, title = _destination(kind, thread) if kind else (None, "")
+        for call, why in zip(calls, over, strict=True):
+            if channel:
+                outbox.put(channel, f"`{call['name']}` on `{policy._target(call)}` did not run, and can no longer be approved: {why}.",
+                           title=title, key=f"expired:{thread}:{call['id']}", thread_id=thread)
+            policy.record(thread, call, "expired", detail=why, actor=SERVICE)
 
 
 # --- The tick: the monitor, the outage fallback and the schedules, in the API process. ---
@@ -655,20 +802,26 @@ def _next(row: dict, now: datetime) -> datetime | None:
 
 
 async def _fire(row: dict, now: datetime) -> None:
-    kind, thread_id = row["kind"], row["thread_id"]
+    """Move a due schedule on and store what it is for, in one transaction: it fires once, whatever stops in between."""
+    kind, thread_id, after = row["kind"], row["thread_id"], _next(row, now)
     if kind == "status":
         # No model: the snapshot as it is, so it posts while halted or while the model is down.
-        if channel := settings.discord_status_channel_id:
-            body = "\n".join(await digest._snapshot())
-            outbox.put(channel, body, title=f"Status \u2014 {now:%Y-%m-%d %H:%M} UTC", severity="info")
+        channel = settings.discord_status_channel_id
+        body = "\n".join(await digest._snapshot()) if channel else ""
+        with inbox.transaction() as db:
+            schedule.set_next(row["id"], after, db)
+            if channel:
+                outbox.put(channel, body, title=f"Status \u2014 {now:%Y-%m-%d %H:%M} UTC", severity="info", conn=db)
         return
-    if halted():
-        logger.info("halted: skipped the %s run on %s", kind, thread_id)
+    key = f"schedule:{row['id']}:"
+    # A repeating one whose last firing still waits (a halt, a busy thread) has nothing to add to it.
+    if (after and inbox.holds(key)) or (kind == "digest" and not settings.discord_reports_channel_id):
+        logger.info("skipping the %s run on %s: %s", kind, thread_id,
+                    "DISCORD_REPORTS_CHANNEL_ID is unset" if kind == "digest" and not settings.discord_reports_channel_id
+                    else "the one before it is still waiting")
+        schedule.set_next(row["id"], after)
         return
     if kind == "digest":
-        if not settings.discord_reports_channel_id:
-            logger.info("skipping the %s: DISCORD_REPORTS_CHANNEL_ID is unset", thread_id)
-            return
         message = await digest.question(thread_id.removeprefix("digest:"), now)
     elif kind == "goal":
         message = (f"Goal check. You set this goal on this conversation: {row['message']}\n"
@@ -682,85 +835,129 @@ async def _fire(row: dict, now: datetime) -> None:
                    "If it turns out nothing needs a person, call stay_quiet.")
     # As the service, not the person who asked for it; one set up in a shared channel keeps that channel's tools.
     surface = "discord-channel" if row.get("surface") == "discord-channel" else "schedule"
-    supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread_id, kind, surface=surface),
-                      priority="background")
+    with inbox.transaction() as db:
+        schedule.set_next(row["id"], after, db)
+        inbox.put(thread_id, kind, message, key=key + row["next_at"], surface=surface, conn=db)
 
 
 async def fire_due(now: datetime | None = None) -> None:
-    """Fire every schedule that is due, and move each to its next time first, so a crash never fires one twice.
-
-    A run whose thread is busy waits behind the run there.
-    """
+    """Fire every schedule that is due, and start what can start."""
     now = now or datetime.now(UTC)
     for row in schedule.due(now):
-        schedule.set_next(row["id"], _next(row, now))
         try:
             await _fire(row, now)
         except Exception:  # noqa: BLE001 - one schedule failing leaves the others
-            logger.exception("schedule #%s (%s on %s) failed", row["id"], row["kind"], row["thread_id"])
+            logger.exception("schedule #%s (%s on %s) failed; it is tried again", row["id"], row["kind"], row["thread_id"])
+            schedule.set_next(row["id"], now + HOLD)
+    drain(now)
 
 
-def open_incidents(downs: list[tuple[str, str]], now: datetime | None = None) -> None:
-    """A background run on ``incident:{name}`` for each down transition, after its alert is on the outbox.
+# --- The inbox: from what waits there to runs. ---
 
-    None while halted or without an incident channel, none beside a run already in flight or waiting on
-    that thread, and at most one per thread per cooldown.
+
+_DECIDE = (
+    "Decide whether {it} needs an investigation. If {it} does, first call search_incidents with what the alert says, to "
+    "see what similar incidents turned out to be and what fixed them; this one may still have another cause. Then check "
+    "the affected services' logs and metrics and give a short likely cause and next steps. If not, say why in one line."
+)
+
+
+def _question(rows: list[dict], now: datetime) -> str:
+    """One message with everything these events say."""
+    alerts, parts = [r for r in rows if r["target"]], []
+    if len(alerts) == 1:
+        parts.append(f"This alert was just posted:\n\n{alerts[0]['message']}\n\n{_DECIDE.format(it='it')}")
+    elif alerts:
+        listed = "\n".join(f"- {r['message']}" for r in alerts[:40]) + (f"\n- and {len(alerts) - 40} more" if len(alerts) > 40 else "")
+        shared = ("They may well have one cause, so look first for what these have in common: a node, the network, or a service "
+                  "they all use. ") if len({r["target"] for r in alerts}) > 1 else ""
+        parts.append(f"These {len(alerts)} alerts were just posted:\n\n{listed}\n\n{shared}{_DECIDE.format(it='this')}")
+    parts += [r["message"] for r in rows if not r["target"]]
+    since = min(datetime.fromisoformat(r["at"]) for r in rows)
+    if now - since > LATE:
+        parts.append(f"This has waited since {since:%Y-%m-%d %H:%M} UTC, so check first what still holds.")
+    return "\n\n".join(parts)
+
+
+def _waits(thread_id: str, rows: list[dict], now: datetime) -> bool:
+    """Whether these events must wait: for the run on their thread, or for the person deciding on what it holds,
+    since a new run there would withdraw the request. A power cut does not wait: its steps change with the charge."""
+    if supervisor.busy(thread_id):
+        return True
+    if thread_id == MAINS or not policy.held(thread_id):
+        return False
+    patience = timedelta(minutes=settings.approval_expires_minutes or 60)
+    return now - datetime.fromisoformat(rows[0]["at"]) < patience
+
+
+def _open(who: tuple, rows: list[dict], now: datetime) -> None:
+    """Start one run on these events."""
+    thread_id, kind, actor, surface = who
+    ids, config = [r["id"] for r in rows], _config(thread_id, kind or None, actor, surface)
+    try:
+        supervisor.submit({"messages": [HumanMessage(content=_question(rows, now))]}, config, priority="background")
+    except Halted:
+        return
+    except Busy as exc:
+        logger.info("no run on %s yet: %s", thread_id, exc)
+        inbox.hold(ids, now + HOLD, str(exc))
+        return
+    inbox.claim(ids, thread_id, config["configurable"].get("run_id"))
+
+
+def drain(now: datetime | None = None) -> None:
+    """Start a run on what waits in the inbox: one on each thread that is free, with all that waits for it.
+
+    Nothing while halted: it waits for the halt to be lifted. An alert whose incident had a run less than a cooldown
+    ago gets no other, and ``TOGETHER`` or more new incidents at once get one between them, on the first one's thread.
     """
     now = now or datetime.now(UTC)
-    for name, alert in downs:
-        if not settings.discord_incident_channel_id or halted():
-            return
-        thread = short_thread_id(f"incident:{name}")  # a long name still gives an id the API and the web take
-        if supervisor.busy(thread):
-            logger.info("%s already has a run, not another", thread)
+    if supervisor.stopping or supervisor.resuming or halted():
+        return
+    groups: dict[tuple, list[dict]] = {}
+    for row in inbox.ready(now):
+        groups.setdefault((row["thread_id"], row["kind"], row["actor"], row["surface"]), []).append(row)
+    new = {}
+    for who, rows in groups.items():
+        if _waits(who[0], rows, now):
             continue
-        if not monitor.incident_due(name, now):
-            logger.info("incident:%s had a run less than %d s ago, not again", name, monitor.INCIDENT_COOLDOWN_SECONDS)
-            continue
-        message = (f"This alert was just posted:\n\n{alert}\n\nDecide whether it needs an investigation. If it "
-                   "does, first call search_incidents with what the alert says, to see what similar incidents turned "
-                   "out to be and what fixed them; this one may still have another cause. Then check the affected services' logs and metrics and give a short likely cause and next "
-                   "steps. If not, say why in one line.")
-        try:
-            supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread, "incident"),
-                              priority="background")
-        except Busy as exc:  # the thread's submit rate: the alert is out, and the other incidents still open
-            logger.info("no run on %s: %s", thread, exc)
+        # One that had its turn before (its run failed, or was stopped by a halt or a restart) keeps it.
+        if any(not r["target"] or r["run_id"] or r["next_at"] for r in rows):
+            _open(who, rows, now)
+        elif monitor.incident_due(rows[0]["target"], now):
+            new[who] = rows
+        else:
+            logger.info("%s had a run less than %d s ago, not again", who[0], monitor.INCIDENT_COOLDOWN_SECONDS)
+            inbox.skip([r["id"] for r in rows], "its incident had a run moments before")
+    if len(new) >= TOGETHER:
+        new = {next(iter(new)): [r for rows in new.values() for r in rows]}
+    for who, rows in new.items():
+        _open(who, rows, now)
 
 
-async def _polled(*polls) -> list[tuple[str, str]]:
-    downs = []
+async def _polled(*polls) -> None:
     for poll_once in polls:
         try:
-            downs += await poll_once()
+            await poll_once()
         except Exception:  # noqa: BLE001 - one poll failing leaves the others
             logger.exception("%s failed", poll_once.__name__)
-    return downs
 
 
 async def _rules() -> None:
     try:
-        open_incidents(await _polled(monitor._poll_alert_rules))
-    except Exception:  # noqa: BLE001
-        logger.exception("could not open incidents")
+        await _polled(monitor._poll_alert_rules)
+        drain()
+    except Exception:  # noqa: BLE001 - the next tick tries again
+        logger.exception("could not start what is waiting in the inbox")
 
 
 async def _power() -> None:
-    """The outage fallback, then a run on ``incident:mains`` for each power event in the same reading.
-
-    No cooldown and no skip while one is going, unlike ``open_incidents``: the charge falling, or mains coming
-    back, is news to a run already on the outage, so it waits its turn behind it. The ride-through and the
-    thread's hourly run limit bound them.
-    """
+    """The outage fallback, then the alerts and the runs on ``incident:mains`` that the same reading calls for."""
     if not (power := await fallback.tick()):
         return
     try:
-        for message in monitor.power_events(power, load_policy()):
-            if settings.discord_incident_channel_id and not halted():
-                supervisor.submit({"messages": [HumanMessage(content=message)]}, _config("incident:mains", "incident"),
-                                  priority="background")
-    except Busy as exc:
-        logger.info("no run on incident:mains: %s", exc)
+        monitor.power_events(power, load_policy())
+        drain()
     except Exception:  # noqa: BLE001 - the next tick reads the power again
         logger.exception("could not handle the power reading")
 
@@ -774,26 +971,34 @@ async def tick() -> None:
 
 
 async def poll() -> None:
-    """The slower beat, every ``MONITOR_INTERVAL_SECONDS``: nodes, containers, endpoints, log rules, then the actions to verify and the schedules."""
-    downs = await _polled(monitor._poll_nodes, monitor._poll_containers, monitor._poll_endpoints, monitor._poll_log_rules)
+    """The slower beat, every ``MONITOR_INTERVAL_SECONDS``: nodes, containers, endpoints, log rules, then the actions to
+    verify, the approvals nobody gave, the schedules, and the old steps of conversations."""
+    await _polled(monitor._poll_nodes, monitor._poll_containers, monitor._poll_endpoints, monitor._poll_log_rules)
     try:
-        open_incidents(downs)
-    except Exception:  # noqa: BLE001
-        logger.exception("could not open incidents")
-    try:
-        for thread, message in await verify.check():  # after the polls, so it judges by what they just saw
-            if settings.discord_incident_channel_id and not halted():
-                try:
-                    supervisor.submit({"messages": [HumanMessage(content=message)]}, _config(thread, "incident"),
-                                      priority="background")
-                except Busy as exc:
-                    logger.info("no run on %s: %s", thread, exc)
+        monitor.settle_flaps()
     except Exception:  # noqa: BLE001 - the next poll tries again
-        logger.exception("could not check the actions taken")
-    try:
-        await fire_due()
-    except Exception:  # noqa: BLE001 - the next poll tries again
-        logger.exception("could not fire the schedules")
+        logger.exception("could not settle the flapping targets")
+    # After the polls, so ``verify`` judges by what they just saw.
+    await _polled(verify.check, expire_approvals, fire_due)
+    memory.thin_soon()
+
+
+STALE_SECONDS = 300  # the tick waits 10 s at most on each rule; this long without a beat, it hangs
+STALE_POLL_SECONDS = 900  # a poll asks every node over SSH, one after another
+
+
+def ailing() -> str | None:
+    """What is wrong with the tick, or None while it keeps its beat. Without it nothing is watched, whatever the API answers."""
+    if supervisor.ticker is None:
+        return None
+    if supervisor.ticker.done():
+        return "the monitor has stopped"
+    now = time.monotonic()
+    if now - supervisor.beat > STALE_SECONDS:
+        return f"the monitor has not come round for {int(now - supervisor.beat)} s"
+    if now - supervisor.polled > max(settings.monitor_interval_seconds, 10) + STALE_POLL_SECONDS:
+        return f"the monitor's poll has not ended for {int(now - supervisor.polled)} s"
+    return None
 
 
 async def ticker() -> None:
@@ -805,7 +1010,12 @@ async def ticker() -> None:
             if (polling is None or polling.done()) and time.monotonic() - last >= max(settings.monitor_interval_seconds, 10):
                 last = time.monotonic()
                 polling = asyncio.create_task(poll())
-            await tick()
+                polling.add_done_callback(lambda _: setattr(supervisor, "polled", time.monotonic()))
+            try:
+                await tick()
+            except Exception:  # noqa: BLE001 - one bad round must not end the watch
+                logger.exception("the tick failed")
+            supervisor.beat = time.monotonic()
             await asyncio.sleep(monitor.RULE_INTERVAL_SECONDS)
     finally:
         if polling:

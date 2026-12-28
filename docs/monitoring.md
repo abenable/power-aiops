@@ -9,15 +9,23 @@ whose post fails stays for the next round, so an alert written while Discord
 or the bot is down goes out once they are back. A row posted more than a
 minute after it was written starts with the time it was written, since
 Discord shows only when a message was posted. Rows older than a day are
-dropped, posted or not.
+dropped, posted or not; one that was never posted is logged as an error.
+
+A post that fails is tried again after 5 seconds, then after twice as long each
+time, up to 5 minutes, and a long report goes on from the part it had reached. A
+post Discord will never take (the channel is gone or closed to the bot, or
+Discord rejects the message) is dropped with a warning in the log.
 
 Delivery is at least once. The bot marks a row delivered through the API after
 posting it. If that call fails (the API is restarting), the bot keeps the row's
 id and marks it again at the start of the next round, before it reads the
-outbox, so the row is not posted twice. A row can still post twice in two
-cases: the bot restarts between the post and the mark, or a long report or
-answer fails partway, since the next round posts all of it again. An alert is
+outbox, so the row is not posted twice. A row can still post twice when the bot
+restarts between the post and the mark. An alert is
 never dropped to avoid a duplicate.
+
+The ids of the messages it posted are kept for 30 days (`posts`). When a person
+mentions the bot in a reply to an alert or a report, or in a report's forum post, the agent is told what that post said. The answer comes on the
+person's own conversation, with that channel's tools.
 
 ## The monitor
 
@@ -31,13 +39,24 @@ place. A restart reads it, so a container that was already down before a
 deploy does not alert again, and one that went down while the API was
 restarting alerts on the first poll after it.
 
-Every transition is handled the same way, with no model call. The tick writes
-it to the event log and puts the alert on the outbox first. On a down
-transition it then starts a background run of the agent on the thread
+Every transition is handled the same way, with no model call. The new state, its
+line in the event log, the alert on the outbox and, for a down, the incident in the
+[inbox](architecture.md#the-inbox) are one transaction. A crash keeps all of them
+or none, and then the next poll sees the transition again. The tick then starts a
+background run of the agent on the thread
 `incident:<name>` (see [Incidents](#incidents)). Because nothing sits between
 the transition and the alert, the alert still goes out when the model server
 is unreachable, which on unreliable power is when an outage is most likely,
 and while the agent is halted.
+
+A target that changes 6 times in 10 minutes is flapping. The sixth change posts
+one alert that says so, and nothing more is posted about that target until it has
+held for 10 minutes; then one post says whether it stayed up or down. Every change
+still goes to the event log, so the digests count them all.
+
+`GET /health` answers `503` when the tick has stopped or hangs, and the bot logs an
+error to the log channel, since then no alert would come to say so. Compose shows
+`api` as unhealthy but does not restart it: `docker compose restart api` does.
 
 ### Containers
 
@@ -116,7 +135,7 @@ most 5 seconds, and an unreachable Loki ends that cycle's rules at the first.
 ## Incidents
 
 After a down transition's alert is on the outbox, the tick starts a background
-run on the thread `incident:<name>`. When that id would be longer than the 100
+run on the thread `incident:<name>`, from the event in the inbox. When that id would be longer than the 100
 characters the API and the web accept as a thread id, it is cut to 91 and ends
 with `~` and 8 hex digits of a hash of the full id, so the same target always
 gets the same thread and its transcript still opens. The run's message is the alert text, and
@@ -129,11 +148,17 @@ Each target keeps its thread, so the next incident continues what the agent
 found last time. A thread gets at most one run every 600 seconds, so a rule
 flapping on the 5-second beat opens one investigation, not one per flap. The
 time of the last run is stored in `monitor_state`, so a restart keeps the
-cooldown. No incident run starts while the agent is halted or when
-`DISCORD_INCIDENT_CHANNEL_ID` is unset. Nor does one start while the thread
-still has a run going or waiting: that run is already on the incident.
+cooldown. No incident run starts when
+`DISCORD_INCIDENT_CHANNEL_ID` is unset. One that comes while the agent is halted,
+or while the thread has a run going or holds an action for a person, waits in the
+inbox. A run that fails is tried again (see
+[architecture.md](architecture.md#the-inbox)).
 Incident runs are background work, so a person's question takes the next free
 slot ahead of them.
+
+When three or more targets go down at once, as when a node or the network fails,
+they get one run between them, on the first one's thread. It is told to look first
+for what they have in common, and its post is titled `Incident — <name> and N more`.
 
 When the target comes back, the up transition adds a recovery note to the
 outcome of the latest run on its incident thread from the last day, once, so a
@@ -157,8 +182,9 @@ takes them with its own tools, so the policy decides whether each runs, waits
 for approval or is refused. In recommend mode a step waits for a person. When
 mains is back it resumes only what it paused. These runs have no 600-second
 cooldown and wait behind a run already on the outage, since each one is news to
-it. While the model can't be reached the runs fail and the
-[outage fallback](configuration.md) takes the steps the policy lets run without
+it. While the agent cannot act (the model can't be reached or refuses its key, the
+agent is halted, or it has used its model calls for the hour) the
+[outage fallback](configuration.md#power) takes the steps the policy lets run without
 a person.
 
 ## The watch list
@@ -184,17 +210,22 @@ next, its thread, its message, its kind (`goal`, `digest`, `status`,
 `dream` or `agent`) and whether it is enabled. The runtime seeds four rows on its first
 start, and the tick fires whatever is due on its slower beat, so a schedule
 fires within `MONITOR_INTERVAL_SECONDS` of its time. A row moves to its next
-time before it fires, so a crash never fires one twice. A process that was down
+time in the same transaction that puts its message in the
+[inbox](architecture.md#the-inbox), so a crash neither fires one twice nor loses
+one. A process that was down
 at a row's time fires it once on its next poll; it does not fire a backlog.
-While the agent is halted a due row is skipped (a one-shot one is dropped), and
-the status clock still posts, since it calls no model. A row whose thread still
-has a run going queues behind it, so a follow-up due with a goal check runs
-after that check, not beside it. Schedules start background runs.
+What falls due while the agent is halted, or while its thread has a run going,
+waits in the inbox, one firing of each row. The status clock still posts while
+halted, since it calls no model. Schedules start background runs.
+
+The web app's Upcoming page and `GET /schedules` list every row and what waits in
+the inbox.
 
 Every scheduled run, and every incident run, acts as `service:power-aiops`, not
 as the person who was last on the thread or who asked the agent to schedule it.
 An `agent` or `goal` row also keeps the surface it was set from: one set in a shared
-Discord channel fires on `discord-channel`, with no action and no network tool;
+Discord channel fires on `discord-channel`, with no action, no network tool and no
+`write_memory`;
 every other row fires on `schedule`. See
 [architecture.md](architecture.md#who-a-run-is-for).
 
@@ -268,7 +299,8 @@ dream whose model was unreachable still counts as the last dream, so the next
 one starts after it. The agent reads `data/memory/agent.md` with `read_memory` and
 rewrites it with `write_memory`, dropping notes that a newer correction
 contradicts. Each of those writes is an audit row on the thread `dream`. The run
-posts nothing: its record is the audit log and the file. Channel threads are not
+posts nothing: its record is the audit log and the file. It gets no action and no
+`delegate`, since what it reads comes from logs and chat. Channel threads are not
 rewritten. See [architecture.md](architecture.md#memory).
 
 ## Scheduled digests
@@ -277,7 +309,8 @@ Each digest is a run of the agent on its own thread, `digest:daily` or
 `digest:weekly`, so the next report sees what the last one found. The run's
 message is a request for a short summary followed by the lists below, built with
 no model. The post to `DISCORD_REPORTS_CHANNEL_ID` is the agent's summary with
-the lists under it. If the run fails, the lists still go out under the error.
+the lists under it. If the run fails, the lists still go out under the error, and it is
+not tried again. No run on these threads gets an action or `delegate`.
 Unset that channel and no digest runs.
 
 The daily digest gives current state, then every transition in the last 24

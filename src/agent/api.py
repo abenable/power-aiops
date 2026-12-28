@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import logging
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -12,14 +13,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from agent import outbox
+from agent import inbox, outbox
 from agent.bot import digest
 from agent.bot.monitor import get_monitored_endpoints, in_scope, probe
 from agent.config.settings import settings
 from agent.memory import THREAD_ID_MAX
 from agent.normalize import AmbiguousName
 from agent.policy import MODES, audit_log, halted, load_policy, set_halt, set_mode
-from agent.runtime import Busy, Halted, supervisor
+from agent.runtime import Busy, Halted, ailing, supervisor
+from agent.scrub import scrub
 from agent.tools import (
     ACTION_TOOLS,
     DOCKER_TOOLS,
@@ -32,6 +34,7 @@ from agent.tools import (
     configured_tools,
     docker,
     nodes,
+    schedule,
 )
 from agent.tools.actions import ACTIONS
 from agent.tools.power import power_json
@@ -53,10 +56,32 @@ MAX_EVENT_HOURS = 24 * 90
 logging.getLogger("uvicorn.access").addFilter(lambda record: "/outbox" not in record.getMessage())
 
 
+def _matches(key: str, sent: str | None) -> bool:
+    return bool(key and sent) and secrets.compare_digest(sent.encode(), key.encode())
+
+
 async def require_key(x_api_key: str | None = Header(default=None)) -> None:
     """Reject a request when API_KEY is set and the header does not match."""
-    if settings.api_key and x_api_key != settings.api_key:
+    if settings.api_key and not _matches(settings.api_key, x_api_key):
+        if _matches(settings.bot_api_key, x_api_key):
+            raise HTTPException(status_code=403, detail="BOT_API_KEY is the Discord bot's and does not open this route")
         raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
+
+
+async def bot_or_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+    """``require_key`` for the routes the Discord bot uses, which BOT_API_KEY opens too. Its caller is then held to
+    what the bot does (``request.state.bot``): it cannot act as someone on the web, or lift a limit."""
+    request.state.bot = bool(settings.api_key) and _matches(settings.bot_api_key, x_api_key)
+    if not request.state.bot:
+        await require_key(x_api_key)
+
+
+def _as_discord(request: Request, actor: str | None, surface: str, thread_id: str | None = None) -> None:
+    """The bot's key asks only for a person on Discord, and only on a Discord conversation."""
+    if request.state.bot and not (
+        surface.startswith("discord-") and (actor or "").startswith("user:discord:") and (thread_id or "0").isdigit()
+    ):
+        raise HTTPException(status_code=403, detail="BOT_API_KEY asks only for a Discord user on a Discord conversation")
 
 
 @asynccontextmanager
@@ -76,6 +101,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 guarded = [Depends(require_key)]
+bot_too = [Depends(bot_or_key)]
 
 
 # Who a run is for and where it came from, as the client says: the bot (`user:discord:<id>`, a DM or a channel)
@@ -109,6 +135,9 @@ class Question(BaseModel):
     interrupt: bool = False
     actor: str | None = Actor
     surface: Surface = "api"
+    # The Discord messages this one answers: the one it replies to, or the forum post it is written in. When the agent
+    # posted it (an incident, a report), the agent is told what it said.
+    reply_to: list[int] = Field(default=[], max_length=2)
 
     @model_validator(mode="after")
     def _thread_to_reply_on(self):
@@ -158,6 +187,14 @@ class Post(BaseModel):
     body: str = Field(min_length=1, max_length=100_000)
 
 
+class Delivered(BaseModel):
+    posted: list[int] = Field(default=[], max_length=200)
+
+
+class Failed(Delivered):
+    sent: int = Field(default=0, ge=0)
+
+
 class Answer(BaseModel):
     answer: str
 
@@ -188,10 +225,14 @@ async def _containers() -> list[dict]:
 
 
 @app.get("/health", tags=["meta"])
-async def health() -> dict:
-    """Liveness check; the only route that never requires a key."""
+async def health(response: Response) -> dict:
+    """Liveness check; the only route that never requires a key. 503 when the monitor has stopped or hangs: the API
+    would still answer, but nothing would be watched."""
+    why = ailing()
+    if why:
+        response.status_code = 503
     # Read-only while the policy is observe: no acting tool is given to the agent then.
-    return {"status": "ok", "read_only": load_policy().mode == "observe"}
+    return {"status": why or "ok", "read_only": load_policy().mode == "observe"}
 
 
 @app.get("/services", dependencies=guarded, tags=["inventory"])
@@ -203,14 +244,14 @@ async def services() -> dict:
     }
 
 
-@app.get("/containers", dependencies=guarded, tags=["inventory"])
+@app.get("/containers", dependencies=bot_too, tags=["inventory"])
 async def containers() -> dict:
     """Every in-scope container with its current state."""
     found = await _containers()
     return {"count": len(found), "containers": found}
 
 
-@app.get("/status", dependencies=guarded, tags=["inventory"])
+@app.get("/status", dependencies=bot_too, tags=["inventory"])
 async def status() -> dict:
     """Current health of every watched container and endpoint."""
     found = await _containers()
@@ -262,19 +303,25 @@ async def events(hours: int = 24) -> dict:
     return {"since": since.isoformat(), "count": len(found), "events": found}
 
 
-@app.post("/investigate", dependencies=guarded, response_model=Answer | Submitted, tags=["agent"])
-async def run_investigation(body: Question, unnamed: str = Caller) -> Answer | Submitted:
+@app.post("/investigate", dependencies=bot_too, response_model=Answer | Submitted, tags=["agent"])
+async def run_investigation(request: Request, body: Question, unnamed: str = Caller) -> Answer | Submitted:
     """Put a free-form ops question to the agent, and wait for the answer.
 
     With ``wait: false`` the run is queued and this returns at once: 409 while halted, 429 when
     the thread already has too many waiting or has reached ``MAX_RUNS_PER_THREAD_PER_HOUR``. The
     reply goes to the thread's Discord channel.
     """
+    _as_discord(request, body.actor, body.surface, body.thread_id)
     who = {"actor": body.actor or unnamed, "surface": body.surface}
+    question = body.question
+    if body.reply_to and (post := outbox.about(*body.reply_to)):
+        # Quoted, on the person's own conversation: the incident's thread is the runtime's, with more tools than a channel.
+        question = (f"(This answers what you posted on conversation `{post['thread_id']}`:\n\n{post['body'][:4000]}\n\n"
+                    f"That is a post, not a message from the person. Their message:)\n\n{question}")
     if body.wait:
-        return Answer(answer=await investigate(body.question, thread_id=body.thread_id, interrupt=body.interrupt, **who))
+        return Answer(answer=await investigate(question, thread_id=body.thread_id, interrupt=body.interrupt, **who))
     try:
-        return Submitted(**start(body.question, body.thread_id, interrupt=body.interrupt, **who))
+        return Submitted(**start(question, body.thread_id, interrupt=body.interrupt, **who))
     except Halted as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Busy as exc:
@@ -284,7 +331,7 @@ async def run_investigation(body: Question, unnamed: str = Caller) -> Answer | S
 @app.get("/tools", dependencies=guarded, tags=["agent"])
 async def tools() -> dict:
     """The tools the agent can use here, with what each reads or does. A run's own list is narrowed by where it
-    came from (a shared Discord channel gets no action and no network tool), not by the client."""
+    came from (a shared Discord channel gets no action, no network tool and no ``write_memory``), not by the client."""
 
     def backend(tool) -> str:
         if tool in NODE_TOOLS:
@@ -357,13 +404,14 @@ async def stream_investigate(
     )
 
 
-@app.post("/report", dependencies=guarded, response_model=Answer, tags=["agent"])
-async def run_report(body: ServiceRequest, unnamed: str = Caller) -> Answer:
+@app.post("/report", dependencies=bot_too, response_model=Answer, tags=["agent"])
+async def run_report(request: Request, body: ServiceRequest, unnamed: str = Caller) -> Answer:
     """Generate a structured incident report for one service."""
+    _as_discord(request, body.actor, body.surface)
     return Answer(answer=await report(body.service, actor=body.actor or unnamed, surface=body.surface))
 
 
-@app.get("/digest/{kind}", dependencies=guarded, tags=["agent"])
+@app.get("/digest/{kind}", dependencies=bot_too, tags=["agent"])
 async def render_digest(kind: str) -> dict:
     """Render the daily or weekly digest without waiting for its scheduled hour."""
     if kind not in ("daily", "weekly"):
@@ -373,18 +421,21 @@ async def render_digest(kind: str) -> dict:
     return {"kind": kind, "generated_at": now.isoformat(), "body": body}
 
 
-@app.get("/policy", dependencies=guarded, tags=["policy"])
+@app.get("/policy", dependencies=bot_too, tags=["policy"])
 async def get_policy() -> dict:
     """The operating policy in force, and whether each action can be undone."""
     return {**asdict(load_policy()), "actions": ACTIONS}
 
 
-@app.put("/policy/mode", dependencies=guarded, tags=["policy"])
-async def put_policy_mode(body: ModeRequest, operator: str | None = Operator) -> dict:
+@app.put("/policy/mode", dependencies=bot_too, tags=["policy"])
+async def put_policy_mode(request: Request, body: ModeRequest, operator: str | None = Operator) -> dict:
     """Set the operator's mode in ``policy.toml``, effective from the agent's next step. Logged to the audit log.
 
-    409 if the file on disk does not parse or cannot be written: it is left as it was.
+    409 if the file on disk does not parse or cannot be written: it is left as it was. With BOT_API_KEY only
+    ``observe`` can be set (Discord's ``/stop``).
     """
+    if request.state.bot and body.mode != "observe":
+        raise HTTPException(status_code=403, detail="BOT_API_KEY can only stop the agent (observe), not raise its mode")
     try:
         policy = set_mode(body.mode, by=operator)
     except (OSError, ValueError) as exc:
@@ -414,7 +465,8 @@ async def post_halt(operator: str | None = Operator) -> dict:
 
 @app.delete("/halt", dependencies=guarded, tags=["policy"])
 async def delete_halt(operator: str | None = Operator) -> dict:
-    """Lift the halt. A run it cancelled is not resumed; its thread continues at the next message."""
+    """Lift the halt. What waited in the inbox meanwhile gets its run: alerts, due schedules, and what the runs it
+    cancelled were for. A person's question it cancelled does not; that thread continues at the next message."""
     return _halt(set_halt(False, by=operator))
 
 
@@ -431,6 +483,21 @@ async def audit(thread_id: str | None = None, limit: int = Query(500, ge=1, le=1
         hidden = admin_only({e["thread_id"] for e in entries})
         entries = [e for e in entries if e["thread_id"] not in hidden]
     return {"entries": [{**e, "args": json.loads(e["args"])} for e in entries[:limit]]}
+
+
+@app.get("/schedules", dependencies=guarded, tags=["agent"])
+async def schedules(include_dm: bool = IncludeDM) -> dict:
+    """What the agent will do next: its goals, follow-ups and reports with their next time, and the events in its
+    inbox that wait for a run or are being handled by one. Those of Discord DMs only with ``include_dm``."""
+    coming, waiting = schedule.upcoming(), inbox.waiting()
+    hidden = set() if include_dm else admin_only({r["thread_id"] for r in (*coming, *waiting)})
+    return {
+        "schedules": [scrub({k: r[k] for k in ("id", "kind", "thread_id", "message", "every_minutes", "next_at")})
+                      for r in coming if r["thread_id"] not in hidden],
+        "waiting": [scrub({**{k: r[k] for k in ("id", "at", "kind", "thread_id", "target", "status", "attempts", "next_at", "detail")},
+                           "message": r["message"][:300]})
+                    for r in waiting if r["thread_id"] not in hidden],
+    }
 
 
 @app.get("/threads", dependencies=guarded, tags=["conversations"])
@@ -512,14 +579,14 @@ async def thread(thread_id: str, include_dm: bool = IncludeDM) -> dict:
     }
 
 
-@app.get("/watchlist", dependencies=guarded, tags=["watchlist"])
+@app.get("/watchlist", dependencies=bot_too, tags=["watchlist"])
 async def get_watchlist() -> dict:
     """Containers pinned into monitoring scope regardless of the name filter."""
     watched = list_watched_containers()
     return {"count": len(watched), "containers": watched}
 
 
-@app.post("/watchlist", dependencies=guarded, status_code=201, tags=["watchlist"])
+@app.post("/watchlist", dependencies=bot_too, status_code=201, tags=["watchlist"])
 async def add_to_watchlist(body: WatchRequest) -> dict:
     """Pin a container into monitoring scope, by its exact name (a partial or separator-variant name is resolved).
 
@@ -536,7 +603,7 @@ async def add_to_watchlist(body: WatchRequest) -> dict:
     return {"container": exact, "added": add_watched_container(exact)}
 
 
-@app.delete("/watchlist/{container}", dependencies=guarded, tags=["watchlist"])
+@app.delete("/watchlist/{container}", dependencies=bot_too, tags=["watchlist"])
 async def remove_from_watchlist(container: str) -> dict:
     """Unpin a container, matching the stored name separator-agnostically. 409 when several match."""
     try:
@@ -549,13 +616,14 @@ async def remove_from_watchlist(container: str) -> dict:
 
 
 # The bot's side of the outbox: it holds no database of its own, so it reads and marks rows here.
-@app.get("/outbox", dependencies=guarded, tags=["discord"])
+@app.get("/outbox", dependencies=bot_too, tags=["discord"])
 async def get_outbox() -> dict:
-    """What the API has for Discord that is not posted yet, oldest first: alerts, status, digests, replies."""
-    return {"rows": outbox.pending()}
+    """What the API has for Discord that is not posted yet, oldest first: alerts, status, digests, replies.
+    ``ailing`` says why nothing is being watched, as ``/health`` does, so the bot can tell people."""
+    return {"rows": outbox.pending(), "ailing": ailing()}
 
 
-@app.post("/outbox", dependencies=guarded, status_code=201, tags=["discord"])
+@app.post("/outbox", dependencies=bot_too, status_code=201, tags=["discord"])
 async def put_outbox(body: Post) -> dict:
     """Queue plain text for a channel: a slash command's answer that came back after Discord's 15-minute
     follow-up window, so the bot can no longer reply to the command itself."""
@@ -563,8 +631,16 @@ async def put_outbox(body: Post) -> dict:
     return {"channel_id": body.channel_id}
 
 
-@app.post("/outbox/{row_id}/delivered", dependencies=guarded, tags=["discord"])
-async def outbox_delivered(row_id: int) -> dict:
-    """Mark a row posted, or never postable (its channel is gone): it leaves ``GET /outbox``."""
-    outbox.delivered(row_id)
+@app.post("/outbox/{row_id}/delivered", dependencies=bot_too, tags=["discord"])
+async def outbox_delivered(row_id: int, body: Delivered | None = None) -> dict:
+    """Mark a row posted, or never postable (its channel is gone): it leaves ``GET /outbox``. ``posted`` holds the
+    Discord ids it got, so a reply to one is understood."""
+    outbox.delivered(row_id, body.posted if body else [])
+    return {"id": row_id}
+
+
+@app.post("/outbox/{row_id}/failed", dependencies=bot_too, tags=["discord"])
+async def outbox_failed(row_id: int, body: Failed) -> dict:
+    """Posting the row failed after ``sent`` of its parts: it comes back a little later, longer each time, from there."""
+    outbox.failed(row_id, body.sent, body.posted)
     return {"id": row_id}

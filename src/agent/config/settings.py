@@ -81,7 +81,11 @@ class Settings(BaseSettings):
     max_runs_per_thread_per_hour: int = 20
     # Follow-ups one conversation may have waiting at once (schedule_run's rows on its thread). 0 also turns off set_goal.
     max_follow_ups_per_thread: int = 5
+    # How long an action held for a person may still be approved, and how long its approval holds. 0: for good.
+    approval_expires_minutes: int = 60
     max_context_tokens: int = 12000
+    # Every step of a conversation is kept this long; after that, only what its transcript needs. 0: all of it for good.
+    checkpoint_keep_days: int = 7
     # Stored on every run, so the runs of a lab and of production are told apart in one log.
     agent_env: str = "production"
     loki_max_limit: int = 500
@@ -112,6 +116,8 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_key: str = Field(default="", validation_alias="API_KEY")
+    # The Discord bot's own key: it can ask, read what the bot shows, post the outbox and stop the agent, nothing more.
+    bot_api_key: str = Field(default="", validation_alias="BOT_API_KEY")
 
     database_url: str = "sqlite:///data/agent.db"
 

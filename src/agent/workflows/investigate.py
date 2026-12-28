@@ -10,6 +10,7 @@ from langgraph.types import Command
 from agent import policy
 from agent.agent import get_agent
 from agent.bot.summarize import _joined, _text, discordify
+from agent.config.settings import settings
 from agent.memory import thread_config
 from agent.runtime import STOPPED, Busy, Halted, delegated_by, paused_as, supervisor
 from agent.scrub import scrub
@@ -84,9 +85,12 @@ async def investigate(
 
 def start(question: str, thread_id: str, *, interrupt: bool = False, actor: str = "local", surface: str = "api") -> dict:
     """Submit a question and return at once; the run's reply goes on the outbox, to the Discord channel
-    the thread belongs to. Raises ``Halted`` or ``Busy`` as ``submit`` does."""
+    the thread belongs to. One that comes while the same person's last still waits its turn there joins it, so
+    three quick messages get one answer. Raises ``Halted`` or ``Busy`` as ``submit`` does."""
     config = thread_config(thread_id, actor=actor, surface=surface)
     config["configurable"]["kind"] = "chat"
+    if not interrupt and (joined := supervisor.join(question, config)):
+        return {"thread_id": thread_id, "run_id": joined}
     supervisor.submit({"messages": [HumanMessage(content=question)]}, config, interrupt=interrupt)
     return {"thread_id": thread_id, "run_id": config["configurable"]["run_id"]}
 
@@ -99,10 +103,12 @@ def reply(state, thread_id: str) -> str:
     """
     if waiting := _awaiting(state):
         # Only the web can approve: in the chat for its own threads, on the transcript page for every other.
-        held = ", ".join(f"`{c['name']}` on `{c['args'].get('container', '?')}`" for c in waiting)
+        held = ", ".join(f"`{c['name']}` on `{policy._target(c)}`" for c in waiting)
+        # What puts back a paused service has no time limit (``policy.lapsed``).
+        minutes = settings.approval_expires_minutes if any(c["name"] not in policy.UNCOUNTED for c in waiting) else 0
         return discordify(
             f"Waiting for the operator's approval: {held}. Approve or reject it in the web app, "
-            f"conversation `{thread_id}` (History)."
+            f"conversation `{thread_id}` (History)" + (f", within {minutes} minutes." if minutes else ".")
         )
     answer = _text(state.values["messages"][-1].content)
     return discordify(scrub(answer)) if answer else "The model returned an empty answer."
@@ -130,8 +136,19 @@ def _unanswered(state) -> list[dict]:
 
 
 def _awaiting(state) -> list[dict]:
-    """Tool calls a paused run is holding for a person's decision."""
-    return _unanswered(state) if state.interrupts else []
+    """Tool calls a paused run is holding for a person's decision; none once the time for it is over."""
+    calls = _unanswered(state) if state.interrupts else []
+    thread = state.config["configurable"]["thread_id"]
+    return [] if calls and (policy.given_up(thread, [c["id"] for c in calls])
+                            or all(policy.lapsed(thread, c) for c in calls)) else calls
+
+
+def _too_late(state) -> str:
+    """Why there is nothing to decide on, for a decision that came."""
+    thread = state.config["configurable"]["thread_id"]
+    over = [why for c in _unanswered(state) if (why := policy.lapsed(thread, c))] if state.interrupts else []
+    return f"This can no longer be approved: {over[0]}. Ask for it again if it is still needed." if over else (
+        "No tool calls are waiting for approval.")
 
 
 class Relay:
@@ -223,7 +240,7 @@ async def stream_investigation(
         state = await (await get_agent()).aget_state(config)
         waiting = _awaiting(state)
         if decisions is not None and not waiting:
-            raise _Refused("No tool calls are waiting for approval.")
+            raise _Refused(_too_late(state))
         if decisions is None and waiting:
             raise _Refused("Approve or deny the pending tool calls first.")
         payload = (

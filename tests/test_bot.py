@@ -164,6 +164,14 @@ def test_the_bot_container_holds_only_the_discord_token_and_the_api_key():
     assert "env_file" not in bot and "volumes" not in bot
     secrets = {k for k in bot["environment"] if not k.startswith("DISCORD_") or k == "DISCORD_BOT_TOKEN"}
     assert secrets == {"DISCORD_BOT_TOKEN", "API_KEY", "API_PORT"}
+    assert bot["environment"]["API_KEY"] == "${BOT_API_KEY:-${API_KEY:-}}"  # its own, limited key when there is one
+
+
+def test_the_api_container_does_not_hold_the_other_services_secrets():
+    """It reads .env, which has them for the bot and the web; the model's tools run in it."""
+    api = yaml.safe_load((Path(__file__).parents[1] / "docker-compose.yml").read_text())["services"]["api"]
+    assert api["env_file"] == ".env"
+    assert api["environment"]["DISCORD_BOT_TOKEN"] == api["environment"]["BETTER_AUTH_SECRET"] == ""
 
 
 def test_the_bot_asks_the_api_for_what_needs_docker_or_the_database(monkeypatch):

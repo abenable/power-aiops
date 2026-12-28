@@ -16,13 +16,14 @@ import logging
 import sqlite3
 import time
 from contextlib import contextmanager, suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from langchain.agents.middleware import wrap_model_call
 from langchain_core.messages import AIMessage, messages_to_dict
 from langgraph.config import get_config
 
+from agent import inbox
 from agent.config.settings import DB_PATH, settings
 from agent.memory import short_thread_id
 from agent.scrub import scrub
@@ -128,6 +129,19 @@ def model_done(offered: list[str], started: float, status: str, detail: str = ""
         logger.exception("could not trace the model call")
 
 
+FAILING = 3  # model calls in a row that raised: what one run makes of a model that is down, with its retries
+
+
+def model_failing() -> bool:
+    """Whether the agent's last ``FAILING`` model calls of the last two hours all raised. Two hours covers the longest
+    wait between the tries of a failed event (``inbox.BACKOFF``)."""
+    since = (datetime.now(UTC) - timedelta(hours=2)).isoformat(timespec="seconds")
+    with _db() as db:
+        rows = db.execute("SELECT status FROM run_steps WHERE kind = 'model' AND status IN ('done', 'error') AND at >= ? "
+                          "ORDER BY id DESC LIMIT ?", (since, FAILING)).fetchall()
+    return len(rows) == FAILING and all(status == "error" for (status,) in rows)
+
+
 @wrap_model_call
 async def trace(request, handler):
     """Each model call: the tools it was offered, its token counts, its latency, and its error if it raised.
@@ -155,12 +169,13 @@ def outcome(run_id: str, text: str) -> None:
 
 
 def incident_outcome(target: str, text: str, recovered: bool = False) -> None:
-    """Add ``text`` to the latest run on ``incident:{target}`` from the last day, in flight or ended, that started in
+    """Add ``text`` to the latest run on ``target``'s incident from the last day, in flight or ended, that started in
     the target's outage: at or after its last down transition, with no up since (for ``recovered``, none but the up
     just logged). A target with no outage open, such as a node the fallback capped, gets no note. Called after an
     alert or an undo, so it logs a failure instead of raising."""
     try:
         init_db()  # the monitor's transition log, which nothing may have written yet
+        thread = inbox.thread_of(target) or short_thread_id(f"incident:{target}")
         with _db() as db:
             last = db.execute("SELECT state, at FROM events WHERE target = ? ORDER BY rowid DESC LIMIT 2", (target,)).fetchall()
             if recovered:
@@ -170,7 +185,7 @@ def incident_outcome(target: str, text: str, recovered: bool = False) -> None:
             row = db.execute(
                 "SELECT id FROM runs WHERE thread_id = ? AND at >= datetime('now', ?) AND at >= ? "
                 "ORDER BY at DESC, rowid DESC LIMIT 1",
-                (short_thread_id(f"incident:{target}"), RECENT, last[0][1]),
+                (thread, RECENT, last[0][1]),
             ).fetchone()
         if row:
             outcome(row[0], text)

@@ -8,8 +8,8 @@ from agent.config.settings import settings
 async def api_request(method: str, path: str, *, timeout=10, by: str | None = None, **kwargs) -> httpx.Response:
     """Call the API on this host; an error status raises. ``by`` is the audit log's who."""
     headers = {"X-Operator": by} if by else {}
-    if settings.api_key:
-        headers["X-API-Key"] = settings.api_key
+    if key := settings.bot_api_key or settings.api_key:  # its own, which opens only what the bot needs, when there is one
+        headers["X-API-Key"] = key
     async with httpx.AsyncClient(timeout=timeout) as client:
         r = await client.request(method, f"http://127.0.0.1:{settings.api_port}{path}", headers=headers, **kwargs)
     r.raise_for_status()
@@ -22,9 +22,11 @@ def who(user, guild) -> dict:
     return {"actor": f"user:discord:{user.id}", "surface": "discord-dm" if guild is None else "discord-channel"}
 
 
-async def submit(question: str, thread_id: str, **who) -> None:
-    """Queue a question on the agent through the API and return at once; the reply comes back on the outbox."""
-    await api_request("POST", "/investigate", json={"question": question, "thread_id": thread_id, "wait": False, **who})
+async def submit(question: str, thread_id: str, reply_to: list[int] = (), **who) -> None:
+    """Queue a question on the agent through the API and return at once; the reply comes back on the outbox.
+    ``reply_to``: the messages it answers, which may be posts of the agent."""
+    await api_request("POST", "/investigate", json={"question": question, "thread_id": thread_id, "wait": False,
+                                                    "reply_to": list(reply_to), **who})
 
 
 def refusal(exc: Exception) -> str:
