@@ -548,15 +548,8 @@ def test_each_response_names_its_node_as_the_policy_target(name):
 # The shipped policy's verdict for each response on pi2, by the operator's mode.
 SHIPPED_VERDICTS = {
     "observe": dict.fromkeys(RESPONSES, "refuse"),
-    "recommend": dict.fromkeys(RESPONSES, "ask"),
-    "confirm": {
-        "block_address": "ask", "unblock_address": "run", "remove_authorized_key": "ask", "restore_authorized_key": "run",
-        "lock_account": "ask", "unlock_account": "run", "kill_session": "ask", "isolate_node": "ask", "release_node": "run",
-    },
-    "self-heal": {
-        "block_address": "ask", "unblock_address": "run", "remove_authorized_key": "ask", "restore_authorized_key": "run",
-        "lock_account": "ask", "unlock_account": "run", "kill_session": "ask", "isolate_node": "ask", "release_node": "run",
-    },
+    # In every other mode a person approves each one, the rollbacks included: they let someone in again.
+    **{mode: dict.fromkeys(RESPONSES, "ask") for mode in ("recommend", "confirm", "self-heal")},
 }
 
 

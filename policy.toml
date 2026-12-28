@@ -148,6 +148,24 @@ mode = "recommend"
 action = "block_address"
 mode = "recommend"
 
+# Lifting a block, a lock or an isolation, or putting a key back, lets someone in again that a
+# person shut out, so a person approves that too. Blocks and isolation also end by themselves.
+[[rule]]
+action = "unblock_address"
+mode = "recommend"
+
+[[rule]]
+action = "restore_authorized_key"
+mode = "recommend"
+
+[[rule]]
+action = "unlock_account"
+mode = "recommend"
+
+[[rule]]
+action = "release_node"
+mode = "recommend"
+
 # Example: with mode = "self-heal" above, let the agent restart the lab's services on
 # its own, and only recommend anything else.
 # [[rule]]
