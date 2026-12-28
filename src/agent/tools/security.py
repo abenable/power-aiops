@@ -1,9 +1,13 @@
-"""Read-only security tools: SSH logins and privilege changes from the nodes' journals in Loki, and containers nobody expected.
+"""Security tools: SSH logins and privilege changes from the nodes' journals in Loki, containers
+nobody expected, each node's access inventory, and the responses (block an address, remove a
+key, lock an account, end a session, isolate a node) with their rollbacks.
 
-They return parsed fields, never raw log lines: an SSH username is free text that anyone who
+The read tools return parsed fields, never raw log lines: an SSH username is free text that anyone who
 can reach port 22 writes into the journal, so a name sshd calls invalid comes back hashed
 (``unknown#<6 hex>``). The alert rules the monitor polls (``log_rules``) live here too.
-See docs/tool-plans/security.md, phase 1.
+The responses are actions: the policy decides whether each runs, and the protect rules
+below refuse anything that could cut off the agent, ctl or an operator, whatever the mode.
+See docs/tool-plans/security.md.
 """
 
 import asyncio
@@ -11,16 +15,18 @@ import base64
 import fnmatch
 import hashlib
 import ipaddress
+import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx2 as httpx
 from langchain_core.tools import tool
 
 from agent.config.settings import settings
 from agent.scrub import hash_user, scrub
-from agent.tools import docker, loki
+from agent.tools import docker, loki, network, nodes
 
 # sshd runs as ssh.service (Debian, Ubuntu) or sshd.service, and logs as `sshd` or, from
 # OpenSSH 9.8, `sshd-session`. The unit is set by journald, so a local `logger` cannot fake it.
@@ -362,3 +368,535 @@ async def unexpected_containers(node: str = "") -> str:
     )
     out = [] if expected else ["(EXPECTED_CONTAINERS is not set, so every container is listed.)"]
     return "\n".join(out + [line for lines in results for line in lines])[:4000]
+
+
+# --- The access inventory and the responses (plan phases 3 and 4): on one node, over SSH. ---
+# The agent logs in to the nodes as `admin` over Tailscale SSH. Root commands run as
+# `sudo -n <fixed argv>`, every argument checked here first; nothing is a shell string built
+# from what the model sent. ponytail: no forced-command wrapper or `power-aiops` user yet
+# (plan, section 4), so these checks and the protect rules are the limit. They bind a mistaken
+# or misled model, not someone who controls ctl.
+
+USER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+# logind's session ids: numeric with an audit session, `c<N>` without (Tailscale SSH's, on pi2).
+SESSION_ID = re.compile(r"c?[0-9]{1,10}")
+TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+LOOPBACK = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
+MAX_MINUTES = 1440  # blocks and isolation expire within a day at most, in the kernel
+_HELPER = Path(__file__).with_name("security_node.py").read_text()
+
+# One nftables table of the agent's own; it never touches ufw's, Docker's or Tailscale's.
+# Blocks and isolation are elements of `flags timeout` sets, so the kernel lifts them on time
+# even if the agent dies; a reboot clears them too. Isolation is the element 0.0.0.0/0 (::/0),
+# which every address matches while it lasts.
+TABLE = "inet power_aiops"
+TAILSCALE_PORT = 41641  # tailscaled's default UDP port
+# tailscaled marks its own sockets (DERP, control, its UDP) with 0x80000; seen on pi2 as fwmark:0x80000.
+TAILSCALE_MARK = "0x80000"
+
+
+def _chain(name: str, hook: str, priority: str, *rules: str) -> list[str]:
+    return [
+        f"add chain {TABLE} {name} {{ type filter hook {hook} priority {priority}; policy accept; }}",
+        f"flush chain {TABLE} {name}",
+        *(f"add rule {TABLE} {name} {rule}" for rule in rules),
+    ]
+
+
+_NFT_SETS = {
+    "blocked4": "type ipv4_addr; flags timeout;",
+    "blocked6": "type ipv6_addr; flags timeout;",
+    "isolated4": "type ipv4_addr; flags interval, timeout;",
+    "isolated6": "type ipv6_addr; flags interval, timeout;",
+    "keep4": "type ipv4_addr; flags interval;",  # kept through isolation: ctl, operators, the agent's own path
+    "keep6": "type ipv6_addr; flags interval;",
+    "dns4": "type ipv4_addr;",  # the node's gateways, for DNS through isolation
+    "dns6": "type ipv6_addr;",
+}
+_TAILSCALE_OUT = f"meta mark & {TAILSCALE_MARK} == {TAILSCALE_MARK} accept"
+# Created if missing, the same at every call: chains are flushed and refilled, sets keep their elements.
+NFT_TABLE = [
+    f"add table {TABLE}",
+    *(f"add set {TABLE} {name} {{ {spec} }}" for name, spec in _NFT_SETS.items()),
+    # A block drops what comes from an address and what goes to it, ahead of Docker's DNAT, so
+    # published ports are covered too. Tailscale's own traffic passes: replies to the node's own
+    # connections (tailscaled's to DERP and control) and its UDP port.
+    *_chain(
+        "block_in", "prerouting", "mangle",
+        "ct direction reply accept", f"udp dport {TAILSCALE_PORT} accept",
+        "ip saddr @blocked4 drop", "ip6 saddr @blocked6 drop",
+    ),
+    *_chain("block_out", "output", "mangle", _TAILSCALE_OUT, "ip daddr @blocked4 drop", "ip6 daddr @blocked6 drop"),
+    *_chain("block_fwd", "forward", "mangle", "ip daddr @blocked4 drop", "ip6 daddr @blocked6 drop"),
+    # Isolation keeps loopback, flows already open, ctl and the protected addresses, Tailscale,
+    # DHCP and IPv6 neighbour discovery (or the node loses its address), DNS to its gateway,
+    # and traffic between the node and its own containers.
+    *_chain(
+        "iso_in", "input", "filter",
+        "iif lo accept", "ct state established,related accept",
+        "ip saddr @keep4 accept", "ip6 saddr @keep6 accept",
+        f"udp dport {TAILSCALE_PORT} accept",
+        "udp sport 67 udp dport 68 accept", "udp sport 547 udp dport 546 accept",
+        "icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } accept",
+        'iifname "docker0" accept', 'iifname "br-*" accept',
+        "ip saddr @isolated4 drop", "ip6 saddr @isolated6 drop",
+    ),
+    *_chain(
+        "iso_out", "output", "filter",
+        "oif lo accept", "ct state established,related accept", _TAILSCALE_OUT,
+        "ip daddr @keep4 accept", "ip6 daddr @keep6 accept",
+        f"udp sport {TAILSCALE_PORT} accept",
+        "ip daddr @dns4 meta l4proto { tcp, udp } th dport 53 accept",
+        "ip6 daddr @dns6 meta l4proto { tcp, udp } th dport 53 accept",
+        "udp sport 68 udp dport 67 accept", "udp sport 546 udp dport 547 accept",
+        "icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept",
+        'oifname "docker0" accept', 'oifname "br-*" accept',
+        "ip daddr @isolated4 drop", "ip6 daddr @isolated6 drop",
+    ),
+    *_chain(
+        "iso_fwd", "forward", "filter",
+        "ct state established,related accept",
+        'iifname "docker0" oifname "docker0" accept', 'iifname "br-*" oifname "br-*" accept',
+        "ip saddr @keep4 accept", "ip daddr @keep4 accept", "ip6 saddr @keep6 accept", "ip6 daddr @keep6 accept",
+        "ip saddr @isolated4 drop", "ip6 saddr @isolated6 drop",
+    ),
+]  # fmt: skip
+
+
+def _upsert(name: str, element: str, minutes: int) -> list[str]:
+    """Add ``element`` to a timeout set for ``minutes``, replacing any earlier timeout (add first, so the delete cannot fail)."""
+    return [
+        f"add element {TABLE} {name} {{ {element} }}",
+        f"delete element {TABLE} {name} {{ {element} }}",
+        f"add element {TABLE} {name} {{ {element} timeout {minutes}m }}",
+    ]
+
+
+def _remove(name: str, element: str) -> list[str]:
+    return [f"add element {TABLE} {name} {{ {element} }}", f"delete element {TABLE} {name} {{ {element} }}"]
+
+
+async def _nft(node: str, commands: list[str]) -> None:
+    """The table (created if missing) and ``commands`` in one nft transaction: all of it or none."""
+    rc, out, err = await nodes.run_on_node(node, ["sudo", "-n", "nft", "; ".join(NFT_TABLE + commands)])
+    if rc:
+        raise RuntimeError(f"nft on `{node}` failed (exit {rc}): {(err or out).strip()[:500]}")
+
+
+async def _helper(node: str, verb: str, *args: str, root: bool = True) -> dict:
+    """One verb of security_node.py on the node; its JSON. RuntimeError if it fails or refuses."""
+    argv = [*(["sudo", "-n"] if root else []), "python3", "-I", "-c", _HELPER, verb, *args]
+    rc, out, err = await nodes.run_on_node(node, argv, timeout=60)
+    try:
+        data = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise RuntimeError(f"the security helper on `{node}` failed (exit {rc}): {(err or out).strip()[:300]}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"the security helper on `{node}` gave no result")  # noqa: TRY004 - a bad answer, not a bad type
+    if "error" in data:
+        raise RuntimeError(f"on `{node}`: {data['error']}")
+    return data
+
+
+def _ip(value) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(str(value).split("%")[0])
+    except ValueError:
+        return None
+
+
+def _unknown(node: str) -> str:
+    return "" if node in docker.docker_nodes() else f"no node named exactly '{node}'; use a name from list_nodes"
+
+
+def _minutes_ok(minutes) -> str:
+    ok = isinstance(minutes, int) and not isinstance(minutes, bool) and 1 <= minutes <= MAX_MINUTES
+    return "" if ok else f"minutes must be a whole number from 1 to {MAX_MINUTES}, which is 24 hours"
+
+
+def protected_networks() -> tuple[list, str]:
+    """What no response may touch, from the settings: loopback, ctl (AGENT_SOURCE_ADDRESSES), the
+    router (ROUTER_HOST) and PROTECTED_ADDRESSES (operators' devices). ``([], reason)`` if one does not parse."""
+    extra = network._protected_networks(settings.router_host, settings.protected_addresses)
+    if extra is None:
+        return [], "ROUTER_HOST or PROTECTED_ADDRESSES has an entry that is not an address, so nothing can be checked against it"
+    return [*LOOPBACK, *extra, *(ipaddress.ip_network(a) for a in agent_addresses())], ""
+
+
+def _node_ips() -> tuple[set, str]:
+    """Every NODES address but the agent's own socket; ``(set(), reason)`` if one is a host name."""
+    out = set()
+    for name, target in docker.docker_nodes().items():
+        if target.startswith("unix://"):
+            continue
+        if (ip := _ip(urlparse(target).hostname or "")) is None:
+            return set(), f"NODES names `{name}` by host name, so its address cannot be checked; use IP addresses in NODES"
+        out.add(ip)
+    return out, ""
+
+
+def _own_host(node: str) -> str:
+    """Why ``node`` is, or may be, the host the agent runs on (ctl); "" if it is another."""
+    target = docker.docker_nodes().get(node, "")
+    if target.startswith("unix://"):
+        return f"`{node}` is the host the agent runs on"
+    ip = _ip(urlparse(target).hostname or "")
+    if ip is None:
+        return f"NODES names `{node}` by host name, so the agent cannot tell it from its own host"
+    if ip.is_loopback or str(ip) in agent_addresses():
+        return f"`{node}` is reached at one of the agent's own addresses"
+    return ""
+
+
+def login_users(node: str) -> set[str]:
+    """admin and the account the agent logs in as: each keeps at least one key."""
+    login = urlparse(docker.docker_nodes().get(node, "")).username
+    return {"admin", settings.node_ssh_user, login or ""} - {""}
+
+
+def protected_users(node: str) -> set[str]:
+    """Accounts never locked: root, admin, and the one the agent logs in as."""
+    return {"root"} | login_users(node)
+
+
+def protected_keys() -> set[str]:
+    return known_fingerprints() | ({own} if (own := agent_fingerprint()) else set())
+
+
+async def _facts(node: str) -> tuple[dict, str]:
+    """The node's gateways, own addresses and the address the agent reaches it from; ``({}, reason)`` if they cannot be read."""
+    try:
+        facts = await _helper(node, "facts", root=False)
+    except (RuntimeError, ValueError, TimeoutError, OSError) as exc:
+        return {}, f"could not read `{node}`'s routes and addresses ({exc})"
+    gateways = [ip for g in facts.get("gateways") or [] if (ip := _ip(g))]
+    if not gateways:
+        return {}, f"could not find `{node}`'s default gateway"
+    client = _ip(facts.get("client") or "")
+    if client is None:
+        return {}, f"could not tell which address the agent reaches `{node}` from"
+    own = [ip for a in facts.get("addresses") or [] if (ip := _ip(a))]
+    return {"gateways": gateways, "client": client, "own": own}, ""
+
+
+def _refuse_block(ip, node: str, facts: dict) -> str:
+    """Why ``ip`` may not be blocked on ``node``; "" if it may."""
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+        return f"{ip} is not a host's address (loopback, multicast, link-local or reserved)"
+    if ip.version == 4 and ip == ipaddress.ip_address("255.255.255.255") or ip.version == 6 and ip.ipv4_mapped:
+        return f"{ip} is not a host's address"
+    if any(ip in net for net in TAILNET):
+        return (
+            f"{ip} is on the tailnet (100.64.0.0/10 or fd7a:115c:a1e0::/48), which carries ctl's and the "
+            "operators' access; a tailnet device is shut out by a tailnet ACL change, never by a block on a node"
+        )
+    protected, reason = protected_networks()
+    if reason:
+        return reason
+    if any(ip in net for net in protected):
+        return f"{ip} is protected: ctl (AGENT_SOURCE_ADDRESSES), the router or PROTECTED_ADDRESSES"
+    node_ips, reason = _node_ips()
+    if reason:
+        return reason
+    if ip in node_ips:
+        return f"{ip} is a node's address; isolate a node that misbehaves instead"
+    if ip in facts["gateways"]:
+        return f"{ip} is `{node}`'s default gateway"
+    if ip == facts["client"]:
+        return f"{ip} is the address the agent reaches `{node}` from"
+    if ip in facts["own"]:
+        return f"{ip} is `{node}`'s own address"
+    return ""
+
+
+def _until(minutes: int) -> str:
+    return (datetime.now(UTC) + timedelta(minutes=minutes)).strftime("%H:%M UTC")
+
+
+@tool
+async def block_address(node: str, address: str, minutes: int = 60) -> str:
+    """Drop all traffic from and to one IP address on one node for `minutes` (1 to 1440, default 60), e.g. a source of failed SSH logins seen by ssh_logins. The kernel lifts it when the time is up, or at a reboot. Refused for loopback, tailnet addresses (100.64.0.0/10), ctl, the router, protected addresses, other nodes, the node's own gateway and addresses, and the address the agent reaches the node from. Tailscale's own traffic is never dropped. Give the node name from list_nodes and one plain address, not a network. Undo with unblock_address."""
+    if reason := _unknown(node) or _minutes_ok(minutes):
+        return f"(refused: {reason})"
+    ip = _ip(address)
+    if ip is None or str(ip) != address:
+        return f"(refused: `{address}` is not one IP address written plainly, e.g. 192.0.2.10; networks are never blocked)"
+    if reason := _refuse_block(ip, node, {"gateways": [], "client": None, "own": []}):
+        return f"(refused: {reason})"  # before any SSH: the checks that need nothing from the node
+    facts, reason = await _facts(node)
+    if reason or (reason := _refuse_block(ip, node, facts)):
+        return f"(refused: {reason})"
+    await _nft(node, _upsert(f"blocked{ip.version}", str(ip), minutes))
+    return (
+        f"Blocked {ip} on `{node}` for {minutes} min, until {_until(minutes)}; it lifts itself then, or at a reboot. "
+        f'Undo with unblock_address(node="{node}", address="{ip}").'
+    )
+
+
+@tool
+async def unblock_address(node: str, address: str) -> str:
+    """Lift a block that block_address put on one node, before it expires. Give the node and the address as block_address had them. Undo with block_address."""
+    if reason := _unknown(node):
+        return f"(refused: {reason})"
+    ip = _ip(address)
+    if ip is None or str(ip) != address:
+        return f"(refused: `{address}` is not one IP address written plainly)"
+    await _nft(node, _remove(f"blocked{ip.version}", str(ip)))
+    return f'Unblocked {ip} on `{node}`. Undo with block_address(node="{node}", address="{ip}").'
+
+
+def _comment(text: str) -> str:
+    """A key's comment, shown only when it is a plain name of one or two words: anyone who can add a key writes it."""
+    plain = len(text) <= 40 and re.fullmatch(r"[\w.@+-]+( [\w.@+-]+)?", text)
+    return text if plain else ("(comment hidden)" if text else "")
+
+
+@tool
+async def node_access_inventory(node: str) -> str:
+    """Who can get into one node (read-only, run as root over SSH): accounts with a login shell and their password state, members of sudo, docker, adm and wheel, every authorized_keys and authorized_keys2 key by fingerprint (root's too; keys not in the protect list are flagged), keys held in quarantine by remove_authorized_key, sshd's password, root and key login settings, sockets listening on non-loopback addresses with their process, and login sessions with where each comes from. Use the exact node name from list_nodes."""
+    if reason := _unknown(node):
+        return f"({reason})"
+    try:
+        inv = await _helper(node, "inventory")
+    except (RuntimeError, TimeoutError, OSError) as exc:
+        return f"(could not read `{node}`: {exc})"
+    protected, own = protected_keys(), agent_fingerprint()
+    out = [f"Access on `{node}`:", "Accounts with a login shell:"]
+    for u in inv.get("users", []):
+        flags = [f"password {u.get('password')}"] + (["EXPIRED"] if u.get("expired") else [])
+        if u.get("password") == "EMPTY":
+            flags[0] = "EMPTY PASSWORD"
+        out.append(f"- {_account(str(u.get('name')))} (uid {u.get('uid')}, {u.get('shell')}): {', '.join(flags)}")
+    groups = inv.get("groups") or {}
+    out.append("Admin groups: " + ("; ".join(f"{g}: {', '.join(_account(m) for m in ms) or 'none'}" for g, ms in groups.items()) or "none"))
+    out.append("Authorized keys:" if inv.get("keys") else "Authorized keys: none")
+    for k in inv.get("keys", []):
+        if k.get("error"):
+            out.append(f"- {_account(str(k.get('user')))}: could not read ({str(k['error'])[:100]})")
+            continue
+        fp = str(k.get("fp"))
+        flag = " [THE AGENT'S KEY]" if fp == own else "" if fp in protected else " [NOT IN KNOWN_KEY_FINGERPRINTS]"
+        extra = " with options" if k.get("options") else ""
+        comment = _comment(str(k.get("comment") or ""))
+        out.append(f"- {_account(str(k.get('user')))} {k.get('file')}: {k.get('type')} {fp}{' ' + comment if comment else ''}{extra}{flag}")
+    if q := inv.get("quarantined"):
+        out.append("In quarantine (restore with restore_authorized_key): " + "; ".join(f"{e['user']} {e['fp']}" for e in q))
+    sshd = inv.get("sshd") or {}
+    if sshd:
+        warn = " [PASSWORD LOGIN ON]" if sshd.get("passwordauthentication") == "yes" else ""
+        out.append("sshd: " + ", ".join(f"{k} {v}" for k, v in sshd.items()) + warn)
+    else:
+        out.append("sshd: not installed or its settings could not be read")
+    listening = inv.get("listening") or []
+    out.append("Listening beyond loopback: " + (", ".join(f"{s['proto']} {s['local']} {s['process'] or '?'}" for s in listening) or "nothing"))
+    nets, _ = protected_networks()
+    out.append("Sessions:" if inv.get("sessions") else "Sessions: none")
+    for s in inv.get("sessions", []):
+        host = s.get("RemoteHost") or ""
+        where = f"from {host}" if s.get("Remote") == "yes" else "local"
+        mark = " [protected address]" if (ip := _ip(host)) and any(ip in n for n in nets) else ""
+        out.append(f"- {s.get('Id')}: {_account(s.get('Name') or '?')} {where} via {s.get('Service') or '?'} ({s.get('Class')}, {s.get('State')}){mark}")
+    return "\n".join(out)[:4000]
+
+
+async def _inventory(node: str) -> tuple[dict, str]:
+    try:
+        return await _helper(node, "inventory"), ""
+    except (RuntimeError, TimeoutError, OSError) as exc:
+        return {}, f"could not read `{node}`'s accounts and keys ({exc})"
+
+
+def _bad_user(user: str) -> str:
+    return "" if USER_NAME.fullmatch(user) else f"`{user}` is not an account name (lowercase letters, digits, _ and -)"
+
+
+@tool
+async def remove_authorized_key(node: str, user: str, fingerprint: str) -> str:
+    """Take one SSH key away from one account on one node: its lines in the account's authorized_keys and authorized_keys2 move to a root-only quarantine, so it no longer logs in over OpenSSH (Tailscale SSH logins use no keys). Refused for the agent's key, keys in KNOWN_KEY_FINGERPRINTS and the last key of admin or of the account the agent logs in as. `fingerprint` is the SHA256:... value node_access_inventory or ssh_logins shows. Undo with restore_authorized_key."""
+    if reason := _unknown(node) or _bad_user(user):
+        return f"(refused: {reason})"
+    if not _FINGERPRINT.fullmatch(fingerprint):
+        return "(refused: the fingerprint must be SHA256: and 43 base64 characters, as ssh-keygen -l shows it)"
+    if fingerprint in protected_keys():
+        return f"(refused: {fingerprint} is the agent's key or in KNOWN_KEY_FINGERPRINTS)"
+    inv, reason = await _inventory(node)
+    if reason:
+        return f"(refused: {reason})"
+    held = {k.get("fp") for k in inv.get("keys", []) if k.get("user") == user and not k.get("error")}
+    if fingerprint not in held:
+        return f"(`{user}` on `{node}` has no key {fingerprint}; see node_access_inventory)"
+    keep = 1 if user in login_users(node) else 0  # root may lose its last key: it is not how anyone gets in
+    if keep and len(held) <= 1:
+        return f"(refused: {fingerprint} is `{user}`'s last key, and {user} must keep one)"
+    try:  # the helper checks the count again as it edits, in case the file changed meanwhile
+        done = await _helper(node, "remove", user, fingerprint, str(keep))
+    except RuntimeError as exc:
+        if "refused:" in str(exc):
+            return f"({exc})"
+        raise
+    return (
+        f"Moved {done.get('removed')} line(s) with key {fingerprint} out of `{user}`'s authorized keys on `{node}` "
+        f"into quarantine; {done.get('left')} other key(s) left. "
+        f'Undo with restore_authorized_key(node="{node}", user="{user}", fingerprint="{fingerprint}").'
+    )
+
+
+@tool
+async def restore_authorized_key(node: str, user: str, fingerprint: str) -> str:
+    """Put a key that remove_authorized_key quarantined back into the account's key file on one node. Undo with remove_authorized_key."""
+    if reason := _unknown(node) or _bad_user(user):
+        return f"(refused: {reason})"
+    if not _FINGERPRINT.fullmatch(fingerprint):
+        return "(refused: the fingerprint must be SHA256: and 43 base64 characters)"
+    done = await _helper(node, "restore", user, fingerprint)
+    if not done.get("restored"):
+        return f"(nothing in `{node}`'s quarantine for `{user}` with key {fingerprint}; nothing changed)"
+    return (
+        f"Restored {done['restored']} line(s) with key {fingerprint} to `{user}`'s authorized keys on `{node}`. "
+        f'Undo with remove_authorized_key(node="{node}", user="{user}", fingerprint="{fingerprint}").'
+    )
+
+
+@tool
+async def lock_account(node: str, user: str) -> str:
+    """Stop new logins to one account on one node: its password is locked and the account expired, which also stops key logins. Sessions already open stay; end one with kill_session. Refused for root, admin, the account the agent logs in as, system accounts (uid below 1000) and any account holding a key in KNOWN_KEY_FINGERPRINTS. Undo with unlock_account."""
+    if reason := _unknown(node) or _bad_user(user):
+        return f"(refused: {reason})"
+    if user in protected_users(node):
+        return f"(refused: `{user}` is root, admin or the account the agent logs in as)"
+    inv, reason = await _inventory(node)
+    if reason:
+        return f"(refused: {reason})"
+    account = next((u for u in inv.get("users", []) if u.get("name") == user), None)
+    if account is None:
+        return f"(`{user}` is not an account with a login shell on `{node}`; see node_access_inventory)"
+    if not isinstance(account.get("uid"), int) or account["uid"] < 1000:
+        return f"(refused: `{user}` is a system account, uid {account.get('uid')})"
+    keys = {k.get("fp") for k in inv.get("keys", []) if k.get("user") == user}
+    if bad := keys & protected_keys():
+        return f"(refused: `{user}` holds {', '.join(sorted(bad))}, the agent's key or one in KNOWN_KEY_FINGERPRINTS)"
+    if any(k.get("error") for k in inv.get("keys", []) if k.get("user") == user):
+        return f"(refused: `{user}`'s key files could not be read, so its keys cannot be checked)"
+    if account.get("password") == "locked" and account.get("expired"):
+        return f"(`{user}` on `{node}` is already locked; nothing changed)"
+    rc, out, err = await nodes.run_on_node(node, ["sudo", "-n", "usermod", "--lock", "--expiredate", "1", user])
+    if rc:
+        raise RuntimeError(f"usermod on `{node}` failed (exit {rc}): {(err or out).strip()[:300]}")
+    return f'Locked `{user}` on `{node}` (password locked, account expired). Undo with unlock_account(node="{node}", user="{user}").'
+
+
+@tool
+async def unlock_account(node: str, user: str) -> str:
+    """Let an account that lock_account locked log in again on one node: its password lock is lifted and it no longer expires. Undo with lock_account."""
+    if reason := _unknown(node) or _bad_user(user):
+        return f"(refused: {reason})"
+    rc, out, err = await nodes.run_on_node(node, ["sudo", "-n", "usermod", "--unlock", "--expiredate", "", user])
+    if rc:
+        raise RuntimeError(f"usermod on `{node}` failed (exit {rc}): {(err or out).strip()[:300]}")
+    return f'Unlocked `{user}` on `{node}`. Undo with lock_account(node="{node}", user="{user}").'
+
+
+@tool
+async def kill_session(node: str, session: str) -> str:
+    """End one remote login session on one node and every process in it, e.g. an intruder's. This cannot be undone. Refused for local sessions (someone at the node's keyboard), sessions from ctl, the router, a protected address or the node's gateway, and the agent's own. `session` is the id node_access_inventory lists (e.g. 12 or c34)."""
+    if reason := _unknown(node):
+        return f"(refused: {reason})"
+    if not SESSION_ID.fullmatch(session):
+        return f"(refused: `{session}` is not a session id such as 12 or c34)"
+    facts, reason = await _facts(node)
+    if reason:
+        return f"(refused: {reason})"
+    props = ["Id", "Name", "Remote", "RemoteHost", "Class", "State"]
+    rc, out, err = await nodes.run_on_node(node, ["loginctl", "show-session", session, *[f"--property={p}" for p in props]])
+    shown = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if rc or shown.get("Id") != session:
+        return f"(no session {session} on `{node}`: {(err or out).strip()[:200]}; see node_access_inventory)"
+    if shown.get("Remote") != "yes":
+        return f"(refused: session {session} is local, not a remote login)"
+    host = _ip(shown.get("RemoteHost") or "")
+    if host is None:
+        return f"(refused: session {session} does not say where it comes from)"
+    protected, reason = protected_networks()
+    if reason:
+        return f"(refused: {reason})"
+    if host == facts["client"]:
+        return f"(refused: session {session} comes from {host}, where the agent itself reaches `{node}` from)"
+    if host in facts["gateways"] or any(host in net for net in protected):
+        return f"(refused: session {session} comes from {host}: ctl, the router, the gateway or a protected address)"
+    rc, out, err = await nodes.run_on_node(node, ["sudo", "-n", "loginctl", "terminate-session", session])
+    if rc:
+        raise RuntimeError(f"loginctl on `{node}` failed (exit {rc}): {(err or out).strip()[:300]}")
+    who = _account(shown.get("Name") or "?")
+    return f"Ended session {session} ({who} from {host}) on `{node}` and its processes. This cannot be undone."
+
+
+def _keep(facts: dict) -> tuple[dict[int, list], str]:
+    """What isolation keeps, by IP version: loopback, ctl, the router, PROTECTED_ADDRESSES and the agent's own path."""
+    protected, reason = protected_networks()
+    if reason:
+        return {}, reason
+    nets = [*protected, ipaddress.ip_network(facts["client"])]
+    return {v: list(ipaddress.collapse_addresses(n for n in nets if n.version == v)) for v in (4, 6)}, ""
+
+
+@tool
+async def isolate_node(node: str, minutes: int = 30) -> str:
+    """Cut one node off the network for `minutes` (1 to 1440, default 30), e.g. one that looks compromised: it keeps only loopback, connections already open, ctl, the router and protected addresses, Tailscale (so it stays on the tailnet and reachable), DHCP, DNS to its gateway, and its own containers. The kernel lifts it when the time is up, or at a reboot. Refused for ctl, the host the agent runs on. Use the exact node name from list_nodes. Undo with release_node."""
+    if reason := _unknown(node) or _minutes_ok(minutes) or _own_host(node):
+        return f"(refused: {reason})"
+    facts, reason = await _facts(node)
+    if reason:
+        return f"(refused: {reason})"
+    keep, reason = _keep(facts)
+    if reason:
+        return f"(refused: {reason})"
+    commands = [f"flush set {TABLE} {s}" for s in ("keep4", "keep6", "dns4", "dns6")]
+    for v in (4, 6):
+        if keep[v]:
+            commands.append(f"add element {TABLE} keep{v} {{ {', '.join(map(str, keep[v]))} }}")
+        if dns := sorted({str(g) for g in facts["gateways"] if g.version == v}):
+            commands.append(f"add element {TABLE} dns{v} {{ {', '.join(dns)} }}")
+    commands += _upsert("isolated4", "0.0.0.0/0", minutes) + _upsert("isolated6", "::/0", minutes)
+    await _nft(node, commands)
+    until = _until(minutes)
+    try:  # a fresh login, as the agent's next call will make
+        rc, _, err = await nodes.run_on_node(node, ["true"])
+    except (TimeoutError, OSError, ValueError) as exc:
+        rc, err = 255, str(exc)
+    if rc:
+        return (
+            f"Isolated `{node}` until {until}, but it did not answer a new login afterwards ({err.strip()[:200]}). "
+            f'It lifts itself at {until}; try release_node(node="{node}") meanwhile.'
+        )
+    kept = ", ".join(str(n) for v in (4, 6) for n in keep[v])
+    return (
+        f"Isolated `{node}` for {minutes} min, until {until}; it lifts itself then, or at a reboot. Kept: {kept}, "
+        f"Tailscale, DHCP, DNS to {', '.join(map(str, facts['gateways']))}, open connections and its containers. "
+        f'Undo with release_node(node="{node}").'
+    )
+
+
+@tool
+async def release_node(node: str) -> str:
+    """Lift isolate_node's isolation of one node before it expires. Undo with isolate_node."""
+    if reason := _unknown(node):
+        return f"(refused: {reason})"
+    await _nft(node, _remove("isolated4", "0.0.0.0/0") + _remove("isolated6", "::/0"))
+    return f'Released `{node}` from isolation. Undo with isolate_node(node="{node}").'
+
+
+SECURITY_ACTION_TOOLS = [
+    block_address,
+    unblock_address,
+    remove_authorized_key,
+    restore_authorized_key,
+    lock_account,
+    unlock_account,
+    kill_session,
+    isolate_node,
+    release_node,
+]
+# Responses that cut access and do not expire, or cut a whole node: a person approves every call,
+# whatever the mode or the rules (plan, section 3). block_address asks by a rule in policy.toml instead,
+# since it is bounded and expires, so Able can raise it to confirm once he has reviewed its tests.
+SECURITY_APPROVAL_ONLY = {"remove_authorized_key", "lock_account", "kill_session", "isolate_node"}

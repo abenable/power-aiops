@@ -266,7 +266,7 @@ def test_observe_gives_the_agent_no_actions_and_says_why_it_cannot_act():
         "the equivalent command an operator could run by hand",
         "an admin can change the mode on the web app's Actions page (Discord `/mode` shows the current mode)",
         "none of which you can call now: `restart_container`,",
-        "`update_packages`, `exclude_node`, `include_node`, `reboot_node`.",
+        "`update_packages`, `exclude_node`, `include_node`, `reboot_node`, `block_address`,",
     ):
         assert text in observing, text
     assert "read-only" not in observing and "{" + "step3}" not in observing and "{actions}" not in observing
@@ -293,18 +293,19 @@ def test_self_heal_runs_a_named_action_and_logs_it(monkeypatch):
     assert {r["actor"] for r in policy.audit_log("heal")} == {"user:discord:42"}
 
 
-SHARED = set(ACTIONS) | {t.name for t in network.NETWORK_TOOLS} | {"write_memory"}
+SHARED = set(ACTIONS) | {t.name for t in network.NETWORK_TOOLS} | {"write_memory", "node_access_inventory"}
 
 
 def test_a_shared_discord_channel_is_offered_no_action_and_no_network_tool(monkeypatch):
     _set_policy('mode = "recommend"')
     monkeypatch.setattr(network.settings, "prometheus_url", "http://prom")  # network_status is bound
+    monkeypatch.setattr(network.settings, "nodes", "ctl=unix:///var/run/docker.sock pi2=100.110.92.62")  # so are the node tools
     seen: list[set] = []
     use_fake_llm(monkeypatch, ToolsSeenLLM(seen))
     for surface in ("discord-channel", "discord-dm", "web", "schedule", "api"):
         asyncio.run(investigate.investigate("status?", f"t-{surface}", surface=surface))
     channel, dm, *others = seen
-    assert {"restart_container", "network_status", "docker_status"} <= dm
+    assert {"restart_container", "network_status", "docker_status", "node_access_inventory", "isolate_node"} <= dm
     assert channel == dm - SHARED and "docker_status" in channel
     assert all(o == dm for o in others)  # the same tools as configured_tools() binds, and the policy decides
 
@@ -718,7 +719,8 @@ def test_each_node_action_targets_its_node_or_unit(action):
 
 
 def test_node_action_reversibility():
-    assert {a for a in actions.NODE_ACTIONS if ACTIONS[a]} == {"exclude_node", "include_node"}
+    assert {a for a in actions.NODE_ACTIONS if not ACTIONS[a]} == {
+        "restart_unit", "vacuum_journal", "prune_images", "update_packages", "reboot_node", "kill_session"}
 
 
 def _shipped(mode, *extra):
