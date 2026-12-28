@@ -8,7 +8,7 @@ import { WEB_THREAD } from '@/lib/transcript'
 import type { AgentNode } from '@/components/node-table'
 import type { PowerState } from '@/components/power-card'
 import { MODES } from '@/lib/policy'
-import type { AgentEvent, AuditEntry, Halt, Policy } from '@/lib/policy'
+import type { AgentEvent, AuditEntry, Halt, InboxEvent, Policy, Schedule } from '@/lib/policy'
 import { ROLES, can, modePermission } from '@/lib/roles'
 import type { Role } from '@/lib/roles'
 import { AgentApiError, agentJson } from './agent-api.server'
@@ -120,6 +120,10 @@ export const getDigest = createServerFn()
 
 export const listNodes = createServerFn().handler(
   async () => (await agentJson<{ nodes: Array<AgentNode> }>('/nodes')).nodes,
+)
+
+export const listSchedules = createServerFn().handler(async () =>
+  agentJson<{ schedules: Array<Schedule>; waiting: Array<InboxEvent> }>(`/schedules${await dmQuery()}`),
 )
 
 export const listContainers = createServerFn().handler(

@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router'
 import {
+  CalendarClockIcon,
   ChevronRightIcon,
   ClipboardListIcon,
   HistoryIcon,
@@ -78,6 +79,14 @@ export function NavMain() {
             </CollapsibleContent>
           </SidebarMenuItem>
         </Collapsible>
+        <SidebarMenuItem>
+          <SidebarMenuButton asChild tooltip="Upcoming">
+            <Link to="/upcoming" activeProps={{ 'data-active': true }}>
+              <CalendarClockIcon />
+              <span>Upcoming</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
         <SidebarMenuItem>
           <SidebarMenuButton asChild tooltip="Nodes">
             <Link to="/nodes" activeProps={{ 'data-active': true }}>

@@ -17,6 +17,7 @@ import { Route as LoginRouteImport } from './routes/login'
 import { Route as NodesRouteImport } from './routes/nodes'
 import { Route as ReportsRouteImport } from './routes/reports'
 import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as UpcomingRouteImport } from './routes/upcoming'
 import { Route as UsersRouteImport } from './routes/users'
 import { Route as ApiChatRouteImport } from './routes/api/chat'
 import { Route as CThreadIdRouteImport } from './routes/c/$threadId'
@@ -64,6 +65,11 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const UpcomingRoute = UpcomingRouteImport.update({
+  id: '/upcoming',
+  path: '/upcoming',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const UsersRoute = UsersRouteImport.update({
   id: '/users',
   path: '/users',
@@ -104,6 +110,7 @@ export interface FileRoutesByFullPath {
   '/nodes': typeof NodesRoute
   '/reports': typeof ReportsRoute
   '/settings': typeof SettingsRoute
+  '/upcoming': typeof UpcomingRoute
   '/users': typeof UsersRoute
   '/api/chat': typeof ApiChatRoute
   '/c/$threadId': typeof CThreadIdRoute
@@ -120,6 +127,7 @@ export interface FileRoutesByTo {
   '/nodes': typeof NodesRoute
   '/reports': typeof ReportsRoute
   '/settings': typeof SettingsRoute
+  '/upcoming': typeof UpcomingRoute
   '/users': typeof UsersRoute
   '/api/chat': typeof ApiChatRoute
   '/c/$threadId': typeof CThreadIdRoute
@@ -137,6 +145,7 @@ export interface FileRoutesById {
   '/nodes': typeof NodesRoute
   '/reports': typeof ReportsRoute
   '/settings': typeof SettingsRoute
+  '/upcoming': typeof UpcomingRoute
   '/users': typeof UsersRoute
   '/api/chat': typeof ApiChatRoute
   '/c/$threadId': typeof CThreadIdRoute
@@ -155,6 +164,7 @@ export interface FileRouteTypes {
     | '/nodes'
     | '/reports'
     | '/settings'
+    | '/upcoming'
     | '/users'
     | '/api/chat'
     | '/c/$threadId'
@@ -171,6 +181,7 @@ export interface FileRouteTypes {
     | '/nodes'
     | '/reports'
     | '/settings'
+    | '/upcoming'
     | '/users'
     | '/api/chat'
     | '/c/$threadId'
@@ -187,6 +198,7 @@ export interface FileRouteTypes {
     | '/nodes'
     | '/reports'
     | '/settings'
+    | '/upcoming'
     | '/users'
     | '/api/chat'
     | '/c/$threadId'
@@ -204,6 +216,7 @@ export interface RootRouteChildren {
   NodesRoute: typeof NodesRoute
   ReportsRoute: typeof ReportsRoute
   SettingsRoute: typeof SettingsRoute
+  UpcomingRoute: typeof UpcomingRoute
   UsersRoute: typeof UsersRoute
   ApiChatRoute: typeof ApiChatRoute
   CThreadIdRoute: typeof CThreadIdRoute
@@ -270,6 +283,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/upcoming': {
+      id: '/upcoming'
+      path: '/upcoming'
+      fullPath: '/upcoming'
+      preLoaderRoute: typeof UpcomingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/users': {
       id: '/users'
       path: '/users'
@@ -324,6 +344,7 @@ const rootRouteChildren: RootRouteChildren = {
   NodesRoute: NodesRoute,
   ReportsRoute: ReportsRoute,
   SettingsRoute: SettingsRoute,
+  UpcomingRoute: UpcomingRoute,
   UsersRoute: UsersRoute,
   ApiChatRoute: ApiChatRoute,
   CThreadIdRoute: CThreadIdRoute,
